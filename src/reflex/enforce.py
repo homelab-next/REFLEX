@@ -1,0 +1,357 @@
+"""PROMOTE, EXPIRE and ROLL BACK: with the shadow writes in apply.py, the only code that writes a
+firewall object, and it runs under the apply role, which can touch only the product's own two rule
+groups and two IP sets. Nothing here blocks unless the customer's policy says `enforce` and the halt
+parameter is not set; with the install default (`observe`) this module makes no firewall call at all.
+
+Every write: a snapshot first, the lock token, a ledger row after, and the same drift rule as the
+shadow writes (a hand edit stops writing to that object; the product never overwrites a person)."""
+import json
+from datetime import datetime, timedelta, timezone
+
+from . import apply as ap
+from . import events as ev
+from . import rulebuilder as rb
+from .aws_io import Aws, LockTokenMismatch
+from .config import Config
+from .untrusted import is_special_address, overlaps_any, parse_network
+
+FMT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def _dt(iso):
+    return datetime.strptime(iso, FMT).replace(tzinfo=timezone.utc)
+
+
+def _iso(dt):
+    return dt.strftime(FMT)
+
+
+class Drifted(Exception):
+    """The object was changed outside the product; writing to it is stopped."""
+
+
+def effective_mode(aws: Aws, cfg: Config, policy):
+    """The policy's mode, unless the halt parameter (written only by the kill switch) says halted."""
+    if cfg.halt_param and aws.get_parameter_or_none(cfg.halt_param) == "halted":
+        return "halted"
+    return policy["mode"]
+
+
+# ---- one write to a rule group or an IP set, with snapshot, lock token, drift and digest --------
+def _guard(aws, cfg, name):
+    if ap.drift_marker(aws, cfg, name):
+        raise Drifted(f"{name} was changed outside the product; writing is stopped")
+
+
+def _drift(aws, cfg, name, now):
+    aws.put_item(cfg.ledger_table, {"pk": ap._drift_pk(name), "sk": ap.DRIFT_SK, "state": "drift_stopped",
+                                    "updated": now, "detail": "lock token mismatch"})
+    raise Drifted(f"{name} was changed outside the product; writing is stopped")
+
+
+def update_group(aws, cfg, arn, name, mutate, now, op):
+    """mutate(list of rules) -> new list. Returns (snapshot key, hash before, hash after)."""
+    _guard(aws, cfg, name)
+    group, token = aws.get_rule_group(arn)
+    old = group.get("Rules", [])
+    before = rb.digest(old)
+    snap = ap._snapshot(aws, cfg, name, f"rulegroup-{op}", {"rule_group": group, "digest": before}, now)
+    rules = mutate(list(old))
+    bodies = rb.response_bodies(rules)
+    if rb.digest(rules) == before and bodies == (group.get("CustomResponseBodies") or {}):
+        return snap, before, before
+    needed = aws.check_capacity(cfg.names.scope, rules)
+    if needed > group.get("Capacity", 0):
+        raise ValueError(f"capacity: rules need {needed}, the group has {group.get('Capacity')}")
+    try:
+        aws.update_rule_group(arn, group, rules, token, bodies=bodies)
+    except LockTokenMismatch:
+        _drift(aws, cfg, name, now)
+    after = rb.digest(rules)
+    ap.record_write(aws, cfg, name, after, now)
+    return snap, before, after
+
+
+def update_set(aws, cfg, arn, name, mutate, now, op):
+    _guard(aws, cfg, name)
+    ipset, token = aws.get_ip_set(arn)
+    old = sorted(ipset["Addresses"])
+    before = rb.digest(old)
+    snap = ap._snapshot(aws, cfg, name, f"ipset-{op}", {"ip_set": {"Name": ipset["Name"], "Addresses": old}, "digest": before}, now)
+    new = sorted(mutate(set(old)))
+    if new == old:
+        return snap, before, before
+    try:
+        aws.update_ip_set(arn, new, token)
+    except LockTokenMismatch:
+        _drift(aws, cfg, name, now)
+    after = rb.digest(new)
+    ap.record_write(aws, cfg, name, after, now)
+    return snap, before, after
+
+
+# ---- who may be promoted, and by whom -------------------------------------------------------
+def route(p, policy):
+    """'address', 'decoy' (the agent may do it alone) or 'person'. A rate limit, a fingerprint, a
+    wider range or anything a model proposed always waits for a person."""
+    a = policy["autonomy"]
+    src = p["source"]
+    if src["type"] != "heuristic":
+        return "person"                    # reading closest to the safety rules: a model's proposal is never blocked alone
+    if p["kind"] == "watch_address":
+        net = parse_network(p["fields"]["address"])
+        if net is None or net.prefixlen < policy["widest_range_v4_prefix"]:
+            return "person"
+        return "address" if a["block_decoy_hit_address" if src["name"] == "decoy_hit" else "promote_address"] else "person"
+    if p["kind"] == "decoy_path":
+        return "decoy" if a["promote_decoy"] else "person"
+    return "person"
+
+
+def refusal(p, policy, never):
+    """The checks VALIDATE made, made again at the moment of blocking, against the current policy
+    and the current never-block set."""
+    if p["kind"] == "watch_address":
+        net = parse_network(p["fields"]["address"])
+        if net is None or net.version != 4:
+            return "address does not parse or is not IPv4"
+        if is_special_address(net):
+            return "private, loopback, link-local or reserved address"
+        if overlaps_any(net, list(policy["never_block"]) + list(policy["proxy_list"]) + list(policy["known_good"]) + list(never)):
+            return "overlaps the never-block, proxy or known-good list"
+    elif p["kind"] == "decoy_path":
+        path = p["fields"]["path"]
+        if path not in policy["decoy_paths"]["confirmed"]:
+            return "path is no longer on the confirmed decoy list"
+        if any(path == q or path.startswith(q.rstrip("/") + "/") for q in policy["protected_paths"]):
+            return "path is under a protected path"
+    return None
+
+
+def expiry_of(p, policy, now):
+    e = policy["expiry"]
+    v = e["address_hours"] if p["kind"] == "watch_address" else e["pattern_days"]
+    if v == "never":
+        return "never"
+    return _iso(_dt(now) + (timedelta(hours=v) if p["kind"] == "watch_address" else timedelta(days=v)))
+
+
+def counts(aws, cfg, now):
+    """Blocks made in the last hour and in total, pattern rules in the last day and in total.
+    'In total' means in force now; an expired or rolled-back block no longer counts."""
+    hour, day = _iso(_dt(now) - timedelta(hours=1)), _iso(_dt(now) - timedelta(days=1))
+    c = {"addr_hour": 0, "addr_total": 0, "pat_day": 0, "pat_total": 0}
+    for state in ("promoted", "expired", "rolled_back"):
+        for r in aws.query_state(cfg.ledger_table, state, limit=500):
+            at = r.get("promoted_at", "")
+            addr = r.get("kind") == "watch_address"
+            if at >= hour and addr:
+                c["addr_hour"] += 1
+            if at >= day and not addr:
+                c["pat_day"] += 1
+            if state == "promoted":
+                c["addr_total" if addr else "pat_total"] += 1
+    return c
+
+
+def _alert(key, severity, title, desc, now, data=None):
+    return {"key": key, "time": now, "severity": severity, "title": title, "desc": desc, "type": "cap",
+            "category": "self", "data": data or {}}
+
+
+def _emit(aws, cfg, events, now):
+    for f in events:
+        aws.put_object(cfg.work_bucket, f"findings/{now[:10]}/{ev.stable_id('finding', f['key'])}.json", json.dumps(f))
+
+
+# ---- promote ----------------------------------------------------------------------------------
+def promote(aws: Aws, cfg: Config, policy, now):
+    mode = effective_mode(aws, cfg, policy)
+    if mode != "enforce":                       # observe (the install default) and halted: not one firewall call
+        return {"promoted": 0, "mode": mode}
+    rows = sorted(aws.query_state(cfg.ledger_table, "scored", limit=200), key=lambda r: r["updated"])
+    rows = [r for r in rows if r.get("score", {}).get("verdict") == "pass" and "proposal" in r]
+    if not rows:
+        return {"promoted": 0, "mode": mode}
+    never, _ = aws.get_ip_set(cfg.never_block_arn)
+    c, caps = counts(aws, cfg, now), policy["caps"]
+    addr, decoy, events, waiting = [], [], [], 0
+    for r in rows:
+        p = r["proposal"]
+        why = refusal(p, policy, never["Addresses"])
+        if why:
+            ap.write_state(aws, cfg, r, "rejected", now, "promote", "refused at promotion: " + why)
+            continue
+        where = route(p, policy)
+        if where == "person":
+            ap.write_state(aws, cfg, r, "waiting", now, "promote", "waits for a person (not an action the agent may take alone)")
+            waiting += 1
+        elif where == "address":
+            if c["addr_hour"] >= caps["blocks_per_hour"] or c["addr_total"] >= caps["blocks_total"]:
+                events.append(_alert(f"cap|address|{now[:13]}", "high", "Cap reached: no more addresses blocked",
+                                     "The per-hour or total cap on blocked addresses was reached; the agent stopped.", now))
+                continue
+            c["addr_hour"] += 1
+            c["addr_total"] += 1
+            addr.append((r, str(parse_network(p["fields"]["address"]))))
+        else:
+            if c["pat_day"] >= caps["pattern_rules_per_day"] or c["pat_total"] >= caps["pattern_rules_total"]:
+                events.append(_alert(f"cap|pattern|{now[:10]}", "high", "Cap reached: no more pattern rules promoted",
+                                     "The per-day or total cap on promoted pattern rules was reached; the agent stopped.", now))
+                continue
+            c["pat_day"] += 1
+            c["pat_total"] += 1
+            decoy.append((r, p["fields"]["path"]))
+    done = 0
+    if addr or decoy:
+        done = _execute(aws, cfg, policy, addr, decoy, now)
+    _emit(aws, cfg, events, now)
+    return {"promoted": done, "waiting": waiting, "capped": len(events), "mode": mode}
+
+
+def _fail(aws, cfg, items, now, state, detail):
+    for r, _ in items:
+        ap.write_state(aws, cfg, r, state, now, "promote", detail)
+
+
+def _execute(aws, cfg, policy, addr, decoy, now):
+    names, never = cfg.names, cfg.never_block_arn
+    block_rule = rb.build_block_rule(cfg.block_set_arn, never)
+    answers = {path: rb.build_answer_decoy_rule(path, never, policy["decoy_response"]) for _, path in decoy}
+    for rule in [block_rule, *answers.values()]:
+        bad = rb.enforce_rule_problems(rule, cfg.block_set_arn, never)
+        if bad:                         # the builder and its self-check disagree: write nothing
+            raise RuntimeError(f"{rule['Name']}: " + "; ".join(bad))
+
+    def add_rules(rules):
+        have = {r["Name"] for r in rules}
+        nxt = max([r["Priority"] for r in rules], default=-1) + 1
+        for rule in ([block_rule] if addr else []) + list(answers.values()):
+            if rule["Name"] not in have:
+                rules.append(dict(rule, Priority=nxt))
+                nxt += 1
+        return rules
+    items = addr + decoy
+    try:
+        snap_e, before_e, after_e = update_group(aws, cfg, cfg.enforce_group_arn, names.enforce_group, add_rules, now, "promote")
+    except Drifted as e:
+        _fail(aws, cfg, items, now, "drift_stopped", str(e))
+        return 0
+    except ValueError as e:
+        _fail(aws, cfg, items, now, "apply_failed", str(e))
+        return 0
+    snap_b = before_b = after_b = None
+    if addr:
+        cidrs = {c for _, c in addr}
+        try:
+            snap_b, before_b, after_b = update_set(aws, cfg, cfg.block_set_arn, names.block_set, lambda s: s | cidrs, now, "promote")
+        except Drifted as e:
+            _fail(aws, cfg, addr, now, "drift_stopped", str(e))
+            addr = []
+    detail_notes = []
+    if addr:                                    # the address is blocked; now it no longer needs watching
+        try:
+            update_set(aws, cfg, cfg.watch_set_arn, names.watch_set, lambda s: s - {c for _, c in addr}, now, "promote")
+        except Drifted:
+            detail_notes.append("still in the watch set (changed outside the product)")
+    if decoy:                                   # the answering rule now stands; the counting rule goes
+        drop = {rb.decoy_rule_name(path) for _, path in decoy}
+        try:
+            update_group(aws, cfg, cfg.shadow_group_arn, names.shadow_group, lambda rules: [r for r in rules if r["Name"] not in drop], now, "promote")
+        except (Drifted, ValueError):
+            detail_notes.append("the counting rule is still in the shadow group")
+    done = 0
+    for r, what in addr + decoy:
+        p = r["proposal"]
+        is_addr = p["kind"] == "watch_address"
+        exp = expiry_of(p, policy, now)
+        ap.write_state(aws, cfg, r, "promoted", now, "promote",
+                       (f"{what} blocked in {names.block_set}" if is_addr else f"{what} answered by {names.enforce_group} ({policy['decoy_response']})")
+                       + f"; expires {exp}" + ("; " + "; ".join(detail_notes) if detail_notes else ""),
+                       hash_before=before_b if is_addr else before_e, hash_after=after_b if is_addr else after_e,
+                       snapshot_key=snap_b if is_addr else snap_e, promoted_at=now, expires_at=exp)
+        done += 1
+    return done
+
+
+# ---- expire -------------------------------------------------------------------------------------
+def expire(aws: Aws, cfg: Config, policy, now):
+    """Remove what has passed its expiry. Runs in every mode: taking a block away is always safe,
+    and the customer's expiry setting (including 'never') was recorded when each block was made."""
+    due = [r for r in aws.query_state(cfg.ledger_table, "promoted", limit=500)
+           if r.get("expires_at") not in (None, "never") and r["expires_at"] <= now]
+    if not due:
+        return {"expired": 0}
+    addr = [(r, str(parse_network(r["proposal"]["fields"]["address"]))) for r in due if r["kind"] == "watch_address"]
+    decoy = [(r, r["proposal"]["fields"]["path"]) for r in due if r["kind"] == "decoy_path"]
+    ok = []
+    if addr:
+        try:
+            update_set(aws, cfg, cfg.block_set_arn, cfg.names.block_set, lambda s: s - {c for _, c in addr}, now, "expire")
+            ok += addr
+        except Drifted as e:
+            _fail(aws, cfg, addr, now, "drift_stopped", str(e))
+    if decoy:
+        gone = {rb.answer_rule_name(path) for _, path in decoy}
+        try:
+            update_group(aws, cfg, cfg.enforce_group_arn, cfg.names.enforce_group, lambda rules: [r for r in rules if r["Name"] not in gone], now, "expire")
+            ok += decoy
+        except (Drifted, ValueError) as e:
+            _fail(aws, cfg, decoy, now, "drift_stopped", str(e))
+    for r, what in ok:
+        ap.write_state(aws, cfg, r, "expired", now, "expire", f"{what} removed: its expiry ({r['expires_at']}) passed")
+    return {"expired": len(ok)}
+
+
+# ---- roll back ------------------------------------------------------------------------------------
+class RollbackError(ValueError):
+    pass
+
+
+def rollback(aws: Aws, cfg: Config, snapshot_key, now, actor="person"):
+    """Restore one snapshot: 'one call to one function'. Only the product's own four objects can be
+    restored, whatever the key says. A person asks for this on purpose, so it does not stop for a
+    drift marker (and it clears it); it takes a snapshot of what it replaces, so it can be undone."""
+    n = cfg.names
+    own = {n.shadow_group: ("group", cfg.shadow_group_arn), n.enforce_group: ("group", cfg.enforce_group_arn),
+           n.watch_set: ("set", cfg.watch_set_arn), n.block_set: ("set", cfg.block_set_arn)}
+    parts = snapshot_key.split("/")
+    if len(parts) != 3 or parts[0] != "snapshots" or parts[1] not in own or ".." in snapshot_key:
+        raise RollbackError("not a snapshot of one of the product's own objects")
+    name = parts[1]
+    kind, arn = own[name]
+    snap = json.loads(aws.get_text(cfg.snapshot_bucket, snapshot_key))
+    if kind == "group":
+        if "rule_group" not in snap:
+            raise RollbackError("snapshot is not a rule group")
+        rules = rb.from_jsonable(snap["rule_group"]["Rules"])
+        bodies = snap["rule_group"].get("CustomResponseBodies") or {}
+        group, token = aws.get_rule_group(arn)
+        sn = ap._snapshot(aws, cfg, name, "rulegroup-rollback", {"rule_group": group, "digest": rb.digest(group.get("Rules", []))}, now)
+        try:
+            aws.update_rule_group(arn, group, rules, token, bodies=bodies)
+        except LockTokenMismatch as e:
+            raise RollbackError("changed while restoring; try again") from e
+        digest = rb.digest(rules)
+    else:
+        if "ip_set" not in snap:
+            raise RollbackError("snapshot is not an IP set")
+        addrs = sorted(snap["ip_set"]["Addresses"])
+        ipset, token = aws.get_ip_set(arn)
+        sn = ap._snapshot(aws, cfg, name, "ipset-rollback", {"ip_set": {"Name": ipset["Name"], "Addresses": sorted(ipset["Addresses"])},
+                                                              "digest": rb.digest(sorted(ipset["Addresses"]))}, now)
+        try:
+            aws.update_ip_set(arn, addrs, token)
+        except LockTokenMismatch as e:
+            raise RollbackError("changed while restoring; try again") from e
+        digest = rb.digest(addrs)
+    ap.record_write(aws, cfg, name, digest, now)
+    aws.put_item(cfg.ledger_table, {"pk": ap._drift_pk(name), "sk": ap.DRIFT_SK, "state": "cleared", "updated": now,
+                                    "detail": "a person restored a snapshot"}) if ap.drift_marker(aws, cfg, name) else None
+    marked = 0
+    for state in ("promoted", "shadow"):
+        for r in aws.query_state(cfg.ledger_table, state, limit=500):
+            if r.get("snapshot_key") == snapshot_key:
+                ap.write_state(aws, cfg, r, "rolled_back", now, actor, f"{name} restored from {snapshot_key}")
+                marked += 1
+    return {"restored": name, "undo_snapshot": sn, "rows": marked}

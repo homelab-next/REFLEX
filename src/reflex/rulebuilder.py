@@ -1,7 +1,10 @@
 """Builds the real WAF rule from a validated proposal's fields. The model never writes
-rule text; this file is the only place rule JSON is made. First slice: every rule it
-can build has the action Count, and every rule is 'the condition AND NOT in the
-never-block IP set'. There is no code path here that builds a Block."""
+rule text; this file is the only place rule JSON is made. Every rule is 'the condition AND NOT in
+the never-block IP set'. `build` makes only Count rules (the shadow group). The only Block rules
+are the two made by `build_block_rule` and `build_answer_decoy_rule`, which only the promotion
+code calls, for the enforce group; `enforce_rule_problems` is their self-check, and `to_count`
+turns any rule back into a Count rule (the kill switch)."""
+import copy
 import base64
 import hashlib
 import ipaddress
@@ -10,6 +13,17 @@ import json
 from .names import Names
 
 WATCH_RULE = "reflex-watch-set"
+BLOCK_RULE = "reflex-block-set"
+ANSWER_PREFIX = "reflex-answer-"
+# Fixed responses for an answering decoy (design Q8). Shipped text, never model-written, nothing in
+# them looks like a credential. The size limit of a custom response body (4 KB as I know it) is a "check".
+DECOY_RESPONSES = {
+    "not_found": {"code": 404, "key": "reflex-decoy-404",
+                  "body": {"ContentType": "TEXT_PLAIN", "Content": "Not Found"}},
+    "inert_page": {"code": 200, "key": "reflex-decoy-page",
+                   "body": {"ContentType": "TEXT_HTML",
+                            "Content": "<!doctype html><html><head><title>Index</title></head><body><h1>Index</h1><p>Nothing to see here.</p></body></html>"}},
+}
 DECOY_PREFIX = "reflex-decoy-"
 RULE_WCU_ESTIMATE = {"watch": 4, "decoy": 5, "rate": 10}      # approximate; WAF's CheckCapacity is the authority (check)
 
@@ -38,6 +52,48 @@ def build_watch_rule(watch_arn, never_arn, priority=0):
     return {"Name": WATCH_RULE, "Priority": priority,
             "Statement": _wrap({"IPSetReferenceStatement": {"ARN": watch_arn}}, never_arn),
             "Action": {"Count": {}}, "VisibilityConfig": _vis(WATCH_RULE)}
+
+
+def answer_rule_name(path):
+    return ANSWER_PREFIX + hashlib.sha256(path.encode()).hexdigest()[:12]
+
+
+def build_block_rule(block_arn, never_arn, priority=0):
+    """Enforce group: block what the block IP set lists, except the never-block set."""
+    return {"Name": BLOCK_RULE, "Priority": priority,
+            "Statement": _wrap({"IPSetReferenceStatement": {"ARN": block_arn}}, never_arn),
+            "Action": {"Block": {}}, "VisibilityConfig": _vis(BLOCK_RULE)}
+
+
+def build_answer_decoy_rule(path, never_arn, response="not_found", priority=0):
+    """Enforce group: the answering decoy. WAF's Block with a custom response of a fixed code and
+    a fixed body, so the attacker spends its budget on a dead end."""
+    r = DECOY_RESPONSES[response]
+    name = answer_rule_name(path)
+    cond = {"ByteMatchStatement": {
+        "SearchString": path.encode("utf-8"), "FieldToMatch": {"UriPath": {}},
+        "TextTransformations": [{"Priority": 0, "Type": "NONE"}], "PositionalConstraint": "EXACTLY"}}
+    return {"Name": name, "Priority": priority, "Statement": _wrap(cond, never_arn),
+            "Action": {"Block": {"CustomResponse": {"ResponseCode": r["code"], "CustomResponseBodyKey": r["key"]}}},
+            "VisibilityConfig": _vis(name)}
+
+
+def response_bodies(rules):
+    """The custom response bodies the rules refer to (and nothing else), from the fixed table."""
+    out = {}
+    for r in rules:
+        k = r.get("Action", {}).get("Block", {}).get("CustomResponse", {}).get("CustomResponseBodyKey")
+        for d in DECOY_RESPONSES.values():
+            if d["key"] == k:
+                out[k] = dict(d["body"])
+    return out
+
+
+def to_count(rule):
+    """The same rule as a Count rule (the kill switch's form)."""
+    r = copy.deepcopy(rule)
+    r["Action"] = {"Count": {}}
+    return r
 
 
 def build_decoy_rule(path, never_arn, priority=0):
@@ -124,6 +180,32 @@ def rule_problems(rule, names: Names, watch_arn, never_arn):
     for arn in refs:
         if arn not in (watch_arn, never_arn):
             p.append("rule names an IP set that is not the product's own")
+    if refs.count(never_arn) != 1:
+        p.append("never-block set must be referenced exactly once")
+    return p
+
+
+def enforce_rule_problems(rule, block_arn, never_arn):
+    """The self-check for a rule in the enforce group: Block (with at most a fixed custom
+    response), 'condition AND NOT never-block set', and no IP set but the product's own."""
+    p = []
+    act = rule.get("Action")
+    if act == {"Block": {}}:
+        pass
+    elif isinstance(act, dict) and set(act) == {"Block"} and set(act["Block"]) == {"CustomResponse"}:
+        cr = act["Block"]["CustomResponse"]
+        if not [d for d in DECOY_RESPONSES.values() if cr == {"ResponseCode": d["code"], "CustomResponseBodyKey": d["key"]}]:
+            p.append("custom response is not one of the fixed responses")
+    else:
+        p.append("action must be Block")
+    if any(k in n for n in _walk(rule) for k in ("Allow", "Captcha", "Challenge")):
+        p.append("an Allow/Captcha/Challenge appears in the rule")
+    st = rule.get("Statement", {}).get("AndStatement", {}).get("Statements", [])
+    if len(st) != 2 or st[1] != _not_never(never_arn):
+        p.append("rule is not 'condition AND NOT never-block set'")
+    refs = [n["IPSetReferenceStatement"]["ARN"] for n in _walk(rule) if "IPSetReferenceStatement" in n]
+    if any(a not in (block_arn, never_arn) for a in refs):
+        p.append("rule names an IP set that is not the product's own")
     if refs.count(never_arn) != 1:
         p.append("never-block set must be referenced exactly once")
     return p

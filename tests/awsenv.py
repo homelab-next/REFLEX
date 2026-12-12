@@ -21,6 +21,8 @@ def make_env(with_watch_rule=True):
     rules = [rb.build_watch_rule(watch["ARN"], never["ARN"], 0)] if with_watch_rule else []
     g = waf.create_rule_group(Name=NAMES.shadow_group, Scope="REGIONAL", Capacity=100, Rules=rules,
                               VisibilityConfig=VIS)["Summary"]
+    block = waf.create_ip_set(Name=NAMES.block_set, Scope="REGIONAL", IPAddressVersion="IPV4", Addresses=[])["Summary"]
+    enforce = waf.create_rule_group(Name=NAMES.enforce_group, Scope="REGIONAL", Capacity=100, VisibilityConfig=VIS)["Summary"]
     for t in ("example-ledger", "example-first-seen"):
         gsi = {"GlobalSecondaryIndexes": [{"IndexName": "state-index", "KeySchema": [
             {"AttributeName": "gsi_state", "KeyType": "HASH"}, {"AttributeName": "updated", "KeyType": "RANGE"}],
@@ -36,5 +38,6 @@ def make_env(with_watch_rule=True):
                  snapshot_bucket="example-snap", archive_bucket="example-archive",
                  ledger_table="example-ledger", first_seen_table="example-first-seen",
                  policy_param="/example-fw/policy", shadow_group_arn=g["ARN"], watch_set_arn=watch["ARN"],
-                 never_block_arn=never["ARN"], topic_arn="", shadow_capacity=100)
+                 never_block_arn=never["ARN"], topic_arn="", shadow_capacity=100,
+                 enforce_group_arn=enforce["ARN"], block_set_arn=block["ARN"], halt_param=NAMES.halt_param)
     return Aws(region="us-east-1"), cfg

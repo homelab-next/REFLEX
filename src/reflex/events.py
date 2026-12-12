@@ -14,6 +14,7 @@ CLASSES = {"detection_finding": (2004, "Detection Finding", 2, "Findings"),
 HEURISTIC_SEVERITY = {"decoy_hit": "medium", "probing": "medium", "loud_address": "low",
                       "path_mutation": "medium", "rotating_actor": "medium"}
 STATE_ACTIVITY = {"shadow": (1, "Create"), "scored": (3, "Update"), "discarded": (4, "Delete"),
+                  "promoted": (3, "Update"), "expired": (4, "Delete"), "rolled_back": (3, "Update"), "waiting": (3, "Update"),
                   "validated": (3, "Update"), "rejected": (99, "Other"),
                   "drift_stopped": (99, "Other"), "apply_failed": (99, "Other")}
 
@@ -26,9 +27,15 @@ def stable_id(*parts):
     return hashlib.sha256("|".join(str(x) for x in parts).encode()).hexdigest()[:32]
 
 
-def render_rule(p):
-    """The rule as fixed code renders it, never the model's or heuristic's own description."""
+def render_rule(p, enforced=False):
+    """The rule as fixed code renders it, never the model's or heuristic's own description.
+    `enforced` is true for a rule in the enforce group (promoted)."""
     f = p["fields"]
+    if enforced and p["kind"] == "decoy_path":
+        return (f'ANSWER requests whose URI path is exactly "{clean_text(f["path"], 200)}" with a fixed response '
+                "(blocks them; excludes the never-block set)")
+    if enforced and p["kind"] == "watch_address":
+        return f'BLOCK requests from {clean_text(f["address"], 50)} (excludes the never-block set)'
     if p["kind"] == "decoy_path":
         return f'COUNT requests whose URI path is exactly "{clean_text(f["path"], 200)}" (never blocks; excludes the never-block set)'
     if p["kind"] == "watch_address":
@@ -76,14 +83,15 @@ def entity_from_ledger_row(row, account, region):
     """row: a STATE ledger row that carries the proposal."""
     p = row.get("proposal")
     act = STATE_ACTIVITY.get(row["state"], (99, "Other"))
-    sev = "high" if row["state"] == "drift_stopped" else ("info" if row["state"] in ("shadow", "scored", "validated") else "low")
+    sev = ("high" if row["state"] in ("drift_stopped", "promoted") else
+           ("info" if row["state"] in ("shadow", "scored", "validated") else "low"))
     uid = stable_id("entity", row["pk"], row["state"], row.get("hash_after", ""), row["updated"])
     e = _base("entity_management", row["updated"], sev, row.get("detail", row["state"]), uid, account, region, act)
     u = {"state": row["state"], "proposal_id": row["pk"], "kind": row.get("kind"),
          "hash_before": row.get("hash_before"), "hash_after": row.get("hash_after"),
          "actor": row["actor"]["name"]}
     if p:
-        u.update({"rule_text": render_rule(p), "reason": clean_reason(p["reason"]), "reason_by": _reason_by(p)})
+        u.update({"rule_text": render_rule(p, row["state"] == "promoted"), "reason": clean_reason(p["reason"]), "reason_by": _reason_by(p)})
         e["entity"] = {"name": clean_text(p["id"], 64), "type": "waf_shadow_rule"}
     else:
         e["entity"] = {"name": clean_text(row["pk"], 64), "type": "waf_shadow_rule"}

@@ -31,7 +31,7 @@ EXPECTED_ACTIONS = {
     "ProposeRole": {"s3:GetObject", "s3:ListBucket", "s3:PutObject", "dynamodb:GetItem", "dynamodb:PutItem", "bedrock:InvokeModel", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
     "ValidateRole": {"s3:GetObject", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "wafv2:GetIPSet", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
     "ScoreRole": {"s3:GetObject", "s3:ListBucket", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
-    "ApplyRole": {"wafv2:GetRuleGroup", "wafv2:UpdateRuleGroup", "wafv2:GetIPSet", "wafv2:UpdateIPSet", "wafv2:CheckCapacity", "s3:PutObject", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "ApplyRole": {"wafv2:GetRuleGroup", "wafv2:UpdateRuleGroup", "wafv2:GetIPSet", "wafv2:UpdateIPSet", "wafv2:CheckCapacity", "s3:PutObject", "s3:GetObject", "ssm:GetParameter", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "logs:CreateLogStream", "logs:PutLogEvents"},
     "NormaliseRole": {"s3:GetObject", "s3:ListBucket", "s3:PutObject", "dynamodb:Query", "sns:Publish", "logs:CreateLogStream", "logs:PutLogEvents"},
     "DeliverRole": {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility", "secretsmanager:GetSecretValue", "logs:CreateLogStream", "logs:PutLogEvents"},
 }
@@ -73,19 +73,22 @@ def test_every_resource_type_is_one_the_design_names():
     assert {v["Type"] for v in R.values()} <= ALLOWED_TYPES
 
 
-def test_nothing_in_the_template_can_block_or_change_the_network():
+def test_the_template_creates_nothing_that_can_block_and_changes_no_network():
+    # the enforce group and block set exist, but start empty: no Block action anywhere in the template
     for n in walk(T["Resources"]):
         assert "Block" not in n, "a Block action"
     text = json.dumps(T["Resources"])
-    for forbidden in ("NetworkFirewall", "NetworkAcl", "enforce", "block-set", "${Prefix}-block", "Captcha", "Challenge"):
+    for forbidden in ("NetworkFirewall", "NetworkAcl", "Captcha", "Challenge"):
         assert forbidden not in text, forbidden
-    names = [json.dumps(v.get("Properties", {}).get("Name")) for v in R.values()]
-    assert not any("enforce" in n for n in names)
-    # the only IP sets: the watch set and the customer's never-block list
     ipsets = {k for k, v in R.items() if v["Type"] == "AWS::WAFv2::IPSet"}
-    assert ipsets == {"WatchIpSet", "NeverBlockIpSet"}
+    assert ipsets == {"WatchIpSet", "BlockIpSet", "NeverBlockIpSet"}
+    assert R["BlockIpSet"]["Properties"]["Addresses"] == []
     groups = {k for k, v in R.items() if v["Type"] == "AWS::WAFv2::RuleGroup"}
-    assert groups == {"ShadowRuleGroup"}
+    assert groups == {"ShadowRuleGroup", "EnforceRuleGroup"}
+    assert "Rules" not in R["EnforceRuleGroup"]["Properties"]            # it starts with no rules at all
+    # the policy default is observe, and the halt flag is not a template resource (a stack update must not un-halt)
+    assert json.loads(T["Parameters"]["PolicyDocument"]["Default"])["mode"] == "observe"
+    assert "halt" not in json.dumps({k: v for k, v in R.items() if v["Type"] == "AWS::SSM::Parameter"})
 
 
 def test_shadow_group_holds_only_count_rules_and_the_acl_forces_count():
@@ -93,9 +96,10 @@ def test_shadow_group_holds_only_count_rules_and_the_acl_forces_count():
         assert rule["Action"] == {"Count": {}}
     acl = R["TestWebAcl"]["Properties"]
     refs = [r for r in acl["Rules"] if "RuleGroupReferenceStatement" in r["Statement"]]
-    assert len(refs) == len(acl["Rules"]) == 1
-    assert refs[0]["OverrideAction"] == {"Count": {}} and "Action" not in refs[0]
-    assert refs[0]["Statement"]["RuleGroupReferenceStatement"]["Arn"] == {"Fn::GetAtt": ["ShadowRuleGroup", "Arn"]}
+    assert len(refs) == len(acl["Rules"]) == 2
+    for r in refs:     # the test ACL forces BOTH groups to Count, so nothing in it can block whatever the policy says
+        assert r["OverrideAction"] == {"Count": {}} and "Action" not in r
+    assert {r["Statement"]["RuleGroupReferenceStatement"]["Arn"]["Fn::GetAtt"][0] for r in refs} == {"ShadowRuleGroup", "EnforceRuleGroup"}
     assert R["TestWebAcl"]["Condition"] == "CreateTestAcl"
     # every shadow rule exempts the never-block set
     for rule in R["ShadowRuleGroup"]["Properties"]["Rules"]:
@@ -134,9 +138,12 @@ def test_only_the_apply_role_can_write_a_firewall_object():
             if st["Effect"] == "Allow":
                 acts |= set(cfn.as_list(st["Action"]))
         writes = {a for a in acts if a.startswith("wafv2:") and a.split(":")[1].startswith(("Update", "Create", "Delete", "Put", "Associate"))}
-        assert writes == (set() if role != "ApplyRole" else {"wafv2:UpdateRuleGroup", "wafv2:UpdateIPSet"}), role
+        assert writes == (set() if role not in WRITERS else {"wafv2:UpdateRuleGroup", "wafv2:UpdateIPSet"}), role
     # nobody else can even read the rule group; the validator reads only the never-block set
     assert EXPECTED_ACTIONS["ValidateRole"] & {"wafv2:GetRuleGroup"} == set()
+
+
+WRITERS = {"ApplyRole"}      # the roles that may write a firewall object (the kill role joins in step 13)
 
 
 def design_apply_role():
@@ -147,8 +154,6 @@ def design_apply_role():
 
 
 def test_apply_role_matches_design_section_8():
-    def keep(res):
-        return [r for r in cfn.as_list(res) if "example-fw-enforce" not in r and "example-fw-block/" not in r]
     ours = {s["Sid"]: s for s in cfn.role_statements(T, "ApplyRole") if "Sid" in s}
     seen = set()
     for d in design_apply_role():
@@ -159,11 +164,11 @@ def test_apply_role_matches_design_section_8():
         seen.add(d["Sid"])
         assert o["Effect"] == d["Effect"]
         assert cfn.as_list(o["Action"]) == cfn.as_list(d["Action"]), d["Sid"]
-        assert cfn.as_list(o["Resource"]) == keep(d["Resource"]), d["Sid"]
+        assert cfn.as_list(o["Resource"]) == cfn.as_list(d["Resource"]), d["Sid"]      # now including the enforce group and the block set
     assert seen == {"OwnWafRuleGroupsOnly", "OwnIpSetsOnly", "ReadNeverBlock", "CapacityCheck", "NeverTheCustomersObjects"}
     # beyond the design's JSON, "write access to the snapshot bucket and the ledger table": exactly these
     extras = {s["Sid"] for s in ours.values()} - seen
-    assert extras == {"WriteSnapshots", "LedgerReadWrite", "OwnLogs"}
+    assert extras == {"WriteSnapshots", "ReadSnapshotsForRollback", "WriteCapAlerts", "ReadPolicyAndHaltFlag", "LedgerReadWrite", "OwnLogs"}
 
 
 # ---- the write role cannot touch anything but the product's own objects ----------------------
@@ -181,7 +186,18 @@ W = "arn:aws:wafv2:us-east-1:111122223333:regional/"
     ("wafv2:UpdateRuleGroup", W + "rulegroup/customer-rules/abc", False),
     ("wafv2:UpdateRuleGroup", W + "rulegroup/example-fw-shadow-evil/abc", False),
     ("wafv2:UpdateRuleGroup", "arn:aws:wafv2:us-east-1:" + "9" * 12 + ":regional/rulegroup/example-fw-shadow/abc", False),
-    ("wafv2:UpdateRuleGroup", W + "rulegroup/example-fw-enforce/abc", False),  # no enforce group in this slice
+    ("wafv2:UpdateRuleGroup", W + "rulegroup/example-fw-enforce/abc", True),
+    ("wafv2:GetRuleGroup", W + "rulegroup/example-fw-enforce/abc", True),
+    ("wafv2:UpdateRuleGroup", W + "rulegroup/example-fw-enforce-evil/abc", False),
+    ("wafv2:UpdateIPSet", W + "ipset/example-fw-block/abc", True),
+    ("wafv2:UpdateIPSet", W + "ipset/example-fw-block-evil/abc", False),
+    ("wafv2:DeleteRuleGroup", W + "rulegroup/example-fw-enforce/abc", False),
+    ("wafv2:DeleteIPSet", W + "ipset/example-fw-block/abc", False),
+    ("wafv2:UpdateWebACL", W + "webacl/customer-acl/abc", False),
+    ("wafv2:AssociateWebACL", W + "webacl/customer-acl/abc", False),
+    ("ssm:PutParameter", "arn:aws:ssm:us-east-1:111122223333:parameter/example-fw/halt", False),
+    ("ssm:GetParameter", "arn:aws:ssm:us-east-1:111122223333:parameter/example-fw/halt", True),
+    ("ssm:GetParameter", "arn:aws:ssm:us-east-1:111122223333:parameter/customer/other", False),
     ("wafv2:UpdateWebACL", W + "webacl/customer-acl/abc", False),
     ("wafv2:UpdateWebACL", W + "webacl/example-fw-test/abc", False),
     ("wafv2:AssociateWebACL", W + "webacl/customer-acl/abc", False),
@@ -194,7 +210,7 @@ W = "arn:aws:wafv2:us-east-1:111122223333:regional/"
     ("wafv2:DeleteLoggingConfiguration", W + "webacl/customer-acl/abc", False),
     ("wafv2:PutPermissionPolicy", "*", False),
     ("ssm:PutParameter", "arn:aws:ssm:us-east-1:111122223333:parameter/example-fw/policy", False),
-    ("ssm:GetParameter", "arn:aws:ssm:us-east-1:111122223333:parameter/example-fw/policy", False),
+    ("ssm:GetParameter", "arn:aws:ssm:us-east-1:111122223333:parameter/example-fw/policy", True),
     ("bedrock:InvokeModel", "*", False),
     ("iam:PassRole", "*", False),
     ("iam:PutRolePolicy", "*", False),

@@ -71,12 +71,15 @@ class Aws:
         r = self.c("wafv2").get_rule_group(ARN=arn)
         return r["RuleGroup"], r["LockToken"]
 
-    def update_rule_group(self, arn, group, rules, lock_token):
+    def update_rule_group(self, arn, group, rules, lock_token, bodies=None):
+        """`bodies` are the group's custom response bodies; None keeps the ones it has."""
         p = parse_waf_arn(arn)
+        bodies = group.get("CustomResponseBodies") if bodies is None else bodies
+        extra = {"CustomResponseBodies": bodies} if bodies else {}
         try:
             self.c("wafv2").update_rule_group(
                 Name=p["name"], Scope=p["scope"], Id=p["id"], Rules=rules,
-                VisibilityConfig=group["VisibilityConfig"], LockToken=lock_token)
+                VisibilityConfig=group["VisibilityConfig"], LockToken=lock_token, **extra)
         except ClientError as e:
             if e.response["Error"]["Code"] == "WAFOptimisticLockException":
                 raise LockTokenMismatch(arn) from e
@@ -169,6 +172,22 @@ class Aws:
     # ---- Parameter Store, Secrets Manager, SNS -------------------------------
     def get_parameter(self, name):
         return self.c("ssm").get_parameter(Name=name)["Parameter"]["Value"]
+
+    def get_parameter_or_none(self, name):
+        try:
+            return self.get_parameter(name)
+        except ClientError as e:
+            if e.response["Error"]["Code"] == "ParameterNotFound":
+                return None
+            raise
+
+    def put_parameter(self, name, value):
+        self.c("ssm").put_parameter(Name=name, Value=value, Type="String", Overwrite=True)
+
+    def invoke_function(self, name, payload):
+        """Synchronous call of one function by name or ARN (the circuit breaker pulls the kill switch)."""
+        r = self.c("lambda").invoke(FunctionName=name, InvocationType="RequestResponse", Payload=json.dumps(payload).encode())
+        return json.loads(r["Payload"].read() or b"null")
 
     def get_secret(self, arn):
         return self.c("secretsmanager").get_secret_value(SecretId=arn)["SecretString"]

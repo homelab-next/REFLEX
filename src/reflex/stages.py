@@ -6,6 +6,7 @@ import json
 from datetime import datetime, timedelta, timezone
 
 from . import apply as apply_mod
+from . import enforce
 from . import events as ev
 from . import first_seen as fs
 from . import agent, heuristics, validate as val
@@ -40,12 +41,7 @@ def _recent_summaries(aws, cfg, kind, since_dt):
     return [(k, aws.get_json(cfg.work_bucket, k)) for k in keys]
 
 
-def _write_state(aws, cfg, row, state, now, actor, detail, **extra):
-    base = {k: row[k] for k in ("pk", "kind", "proposal", "summary_key", "hash_before", "hash_after",
-                                "snapshot_key") if k in row}
-    base.update(state=state, actor={"type": "system", "name": actor}, updated=now, detail=detail[:500], **extra)
-    aws.put_item(cfg.ledger_table, dict(base, sk="STATE"))
-    aws.put_item(cfg.ledger_table, dict(base, sk=f"EVENT#{now}#{state}"))
+_write_state = apply_mod.write_state
 
 
 # ---- 1. summarise ---------------------------------------------------------------
@@ -197,15 +193,22 @@ def score_stage(aws, cfg, now):
 
 # ---- 6. apply -------------------------------------------------------------------------------
 def apply_stage(aws, cfg, now):
+    """Expiry first (taking a block away is always safe), then the shadow writes, then promotion,
+    which does nothing at all unless the policy says enforce and the kill switch has not been pulled."""
+    policy = get_policy(aws, cfg)
+    expired = enforce.expire(aws, cfg, policy, now)["expired"]
     rows = aws.query_state(cfg.ledger_table, "cleared")
     props = [r["proposal"] for r in rows if not check_proposal(r["proposal"]) and r["proposal"]["id"] == r["pk"]]
     results = apply_mod.apply_validated(aws, cfg, props, now) if props else []
-    return {"applied": sum(1 for r in results if r["state"] == "shadow"), "results": len(results)}
+    promo = enforce.promote(aws, cfg, policy, now)
+    return {"applied": sum(1 for r in results if r["state"] == "shadow"), "results": len(results),
+            "expired": expired, "promoted": promo["promoted"], "waiting": promo.get("waiting", 0)}
 
 
 # ---- 7. normalise: ledger and findings to OCSF events, archive, fan-out -----------------------------
-SCAN_STATES = ("proposed", "validated", "cleared", "rejected", "shadow", "scored", "drift_stopped", "apply_failed")
-EMIT_ENTITY = ("rejected", "shadow", "scored", "drift_stopped", "apply_failed")
+SCAN_STATES = ("proposed", "validated", "cleared", "rejected", "shadow", "scored", "drift_stopped", "apply_failed",
+               "waiting", "promoted", "expired", "rolled_back")
+EMIT_ENTITY = ("rejected", "shadow", "scored", "drift_stopped", "apply_failed", "waiting", "promoted", "expired", "rolled_back")
 
 
 def normalise(aws, cfg, now):

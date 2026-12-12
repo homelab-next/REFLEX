@@ -24,3 +24,21 @@ def setup(env, monkeypatch, policy, logs=(), **cfg_changes):
 
 def ledger(aws, cfg, state):
     return {r["pk"]: r for r in aws.query_state(cfg.ledger_table, state)}
+
+
+T1, T2, T3, T4 = "2026-12-12T10:16:00Z", "2026-12-12T10:20:00Z", "2026-12-13T10:30:00Z", "2026-12-13T10:40:00Z"
+
+
+def drive(aws, cfg):
+    """Logs in, through summarise, propose, validate, replay, shadow writes, and both scoring passes:
+    the proposals end up 'scored' (and, in enforce mode, the apply stage at T3 may promote them)."""
+    from reflex import stages
+    stages.summarise(aws, cfg, T1)
+    stages.propose(aws, cfg, T1)
+    stages.validate(aws, cfg, T1)
+    stages.score_stage(aws, cfg, T1)
+    stages.apply_stage(aws, cfg, T2)
+    boto3.client("s3").put_object(Bucket=cfg.log_bucket, Key=BASE.replace("10/00/", "10/30/") + "z.log.gz",
+                                  Body=gzip.compress((FIX / "waf_after_shadow.jsonl").read_bytes()))
+    stages.score_stage(aws, cfg, "2026-12-12T10:40:00Z")
+    stages.score_stage(aws, cfg, T3)

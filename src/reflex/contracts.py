@@ -98,7 +98,7 @@ def check_proposal(p):
 
 # ---- ledger record --------------------------------------------------------
 STATES = ("proposed", "validated", "cleared", "rejected", "shadow", "scored", "discarded",
-          "drift_stopped", "apply_failed")
+          "drift_stopped", "apply_failed", "waiting", "promoted", "expired", "rolled_back")
 ACTOR_TYPES = ("heuristic", "model", "person", "system")
 
 
@@ -107,7 +107,8 @@ def check_ledger_record(r):
         return ["ledger record must be an object"]
     e = []
     allowed = {"pk", "sk", "state", "kind", "actor", "proposal_hash", "hash_before",
-               "hash_after", "snapshot_key", "updated", "detail", "score", "proposal", "summary_key", "gsi_state"}
+               "hash_after", "snapshot_key", "updated", "detail", "score", "proposal", "summary_key", "gsi_state",
+               "promoted_at", "expires_at"}
     if set(r) - allowed:
         e.append(f"unknown keys {sorted(set(r) - allowed)}")
     if not (isinstance(r.get("pk"), str) and ID_RE.match(r["pk"])):
@@ -128,6 +129,10 @@ def check_ledger_record(r):
         e.append("updated must be an ISO-8601 UTC time")
     if "detail" in r and not (isinstance(r["detail"], str) and len(r["detail"]) <= 500):
         e.append("detail must be a string of at most 500 characters")
+    if "promoted_at" in r and not (isinstance(r["promoted_at"], str) and TS_RE.match(r["promoted_at"])):
+        e.append("promoted_at must be an ISO-8601 UTC time")
+    if "expires_at" in r and not (r["expires_at"] == "never" or (isinstance(r["expires_at"], str) and TS_RE.match(r["expires_at"]))):
+        e.append("expires_at must be an ISO-8601 UTC time or 'never'")
     if "score" in r and not isinstance(r["score"], dict):
         e.append("score must be an object")
     return e
@@ -172,13 +177,17 @@ def default_policy():
                        "rotation_min_addresses": 5, "rotation_min_user_agents": 5, "rotation_min_requests": 20,
                        "rotation_min_path_overlap": 0.6, "rate_limit_requests": 30, "rate_limit_window_s": 300},
         "caps": {"proposals_per_run": 20, "shadow_decoys_total": 20, "watch_addresses_total": 1000,
-                 "shadow_rate_rules_total": 10},
+                 "shadow_rate_rules_total": 10,
+                 "blocks_per_hour": 20, "blocks_total": 200, "pattern_rules_per_day": 2, "pattern_rules_total": 10},
         "widest_range_v4_prefix": 32,
         "shadow": {"min_minutes_address": 15, "min_hours_pattern": 24, "min_matches": 1},
         "scoring": {"established_days": 3, "pattern_established_max_share": 0.001,
                     "breadth_requests_max_share": 0.02, "breadth_clients_max_share": 0.01,
                     "protected_path_max_clients": 5},
         "expiry": {"address_hours": 24, "pattern_days": 7},
+        "autonomy": {"promote_address": True, "promote_decoy": True, "block_decoy_hit_address": True},
+        "decoy_response": "not_found",
+        "breaker": {"enabled": True, "threshold_share": 0.05, "window_minutes": 10, "min_requests": 50},
         "model_limits": {"tokens_in_per_run": 12000, "tokens_out_per_run": 2000, "tokens_per_day": 100000,
                          "tokens_per_month": 1500000, "max_proposals": 5, "include_text": False},
         "first_seen": {"learning_days": 7, "port22_alerts_during_learning": True,
@@ -191,7 +200,8 @@ _POLICY_SHAPE = {
     "version": int, "mode": str, "model": str, "never_block": list, "known_good": list,
     "proxy_list": list, "protected_paths": list, "decoy_paths": dict, "thresholds": dict,
     "caps": dict, "widest_range_v4_prefix": int, "shadow": dict, "scoring": dict,
-    "expiry": dict, "first_seen": dict, "model_limits": dict,
+    "expiry": dict, "first_seen": dict, "model_limits": dict, "autonomy": dict,
+    "decoy_response": str, "breaker": dict,
 }
 
 
@@ -225,16 +235,21 @@ def check_policy(doc):
             for p in d.get(lst, []):
                 if not (isinstance(p, str) and p.startswith("/") and len(p) <= 200):
                     e.append(f"decoy_paths.{lst} entries must be paths starting with /")
-    for sect in ("thresholds", "caps", "shadow", "scoring", "expiry", "first_seen", "model_limits"):
+    for sect in ("thresholds", "caps", "shadow", "scoring", "expiry", "first_seen", "model_limits", "autonomy", "breaker"):
         if isinstance(doc.get(sect), dict):
             for k, v in doc[sect].items():
                 if k not in base[sect]:
                     e.append(f"unknown key {sect}.{k}")
+                elif sect == "expiry":       # the customer's choice, including "never"; zero would mean at once
+                    if not (v == "never" or (isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0)):
+                        e.append(f"{sect}.{k} must be a positive number or \"never\"")
                 elif isinstance(base[sect][k], bool):
                     if not isinstance(v, bool):
                         e.append(f"{sect}.{k} must be a boolean")
                 elif not isinstance(v, (int, float)) or isinstance(v, bool) or v < 0:
                     e.append(f"{sect}.{k} must be a non-negative number")
+    if doc.get("decoy_response", "not_found") not in ("not_found", "inert_page"):
+        e.append("decoy_response must be not_found or inert_page")
     if isinstance(doc.get("widest_range_v4_prefix"), int) and not 24 <= doc["widest_range_v4_prefix"] <= 32:
         e.append("widest_range_v4_prefix must be 24..32")
     return e

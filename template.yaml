@@ -1,9 +1,10 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
 Description: >-
-  REFLEX first slice. Watches WAF logs and VPC Flow Logs, proposes rules, and writes them
-  only into a Count-only shadow rule group and a watch IP set. It blocks nothing: there is
-  no enforce group, no block IP set, no network firewall or NACL change. Never deployed.
+  REFLEX. Watches WAF logs and VPC Flow Logs, proposes rules, and writes them into a Count-only
+  shadow rule group and a watch IP set. It can block only through an enforce rule group and a block
+  IP set that start EMPTY, only when the policy says enforce (the install default is observe) and the
+  kill switch has not been pulled. No network firewall or NACL change. Never deployed.
 
 Parameters:
   Prefix:
@@ -22,6 +23,12 @@ Parameters:
     MinValue: 10
     MaxValue: 1500
     Description: WCU of the shadow rule group; fixed when it is created.
+  EnforceCapacity:
+    Type: Number
+    Default: 100
+    MinValue: 10
+    MaxValue: 1500
+    Description: WCU of the enforce rule group; fixed when it is created.
   PolicyDocument:
     Type: String
     Default: '{"version":1,"mode":"observe","model":"off"}'
@@ -87,6 +94,9 @@ Globals:
         TOPIC_ARN: !Ref EventsTopic
         SHADOW_CAPACITY: !Ref ShadowCapacity
         MODEL_ID: !Ref ModelId
+        ENFORCE_GROUP_ARN: !GetAtt EnforceRuleGroup.Arn
+        BLOCK_SET_ARN: !GetAtt BlockIpSet.Arn
+        HALT_PARAM: !Sub "/${Prefix}/halt"
 
 Resources:
   # ---------------------------------------------------------------- buckets
@@ -254,6 +264,14 @@ Resources:
       Scope: !Ref Scope
       IPAddressVersion: IPV4
       Addresses: []
+  BlockIpSet:
+    Type: AWS::WAFv2::IPSet
+    Properties:
+      Name: !Sub "${Prefix}-block"
+      Scope: !Ref Scope
+      IPAddressVersion: IPV4
+      Addresses: []
+      Description: Starts empty. Only the apply role and the kill switch write it.
   NeverBlockIpSet:
     Type: AWS::WAFv2::IPSet
     Properties:
@@ -281,6 +299,14 @@ Resources:
                 - NotStatement:
                     Statement:
                       IPSetReferenceStatement: {Arn: !GetAtt NeverBlockIpSet.Arn}
+  EnforceRuleGroup:
+    Type: AWS::WAFv2::RuleGroup
+    Properties:
+      Name: !Sub "${Prefix}-enforce"
+      Scope: !Ref Scope
+      Capacity: !Ref EnforceCapacity
+      Description: Starts with no rules so nothing in it can block. Promotion adds rules only when the policy says enforce.
+      VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: !Sub "${Prefix}-enforce"}
   TestWebAcl:
     Type: AWS::WAFv2::WebACL
     Condition: CreateTestAcl
@@ -296,6 +322,12 @@ Resources:
           VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: reflex-shadow-group}
           Statement:
             RuleGroupReferenceStatement: {Arn: !GetAtt ShadowRuleGroup.Arn}
+        - Name: reflex-enforce-group
+          Priority: 1
+          OverrideAction: {Count: {}}
+          VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: reflex-enforce-group}
+          Statement:
+            RuleGroupReferenceStatement: {Arn: !GetAtt EnforceRuleGroup.Arn}
   TestWebAclLogging:
     Type: AWS::WAFv2::LoggingConfiguration
     Condition: CreateTestAcl
@@ -468,11 +500,13 @@ Resources:
                 Action: ["wafv2:GetRuleGroup", "wafv2:UpdateRuleGroup"]
                 Resource:
                   - !Sub ["arn:${AWS::Partition}:wafv2:${AWS::Region}:${AWS::AccountId}:${ArnScopePart}/rulegroup/${Prefix}-shadow/*", {ArnScopePart: !FindInMap [ScopeMap, !Ref Scope, Arn]}]
+                  - !Sub ["arn:${AWS::Partition}:wafv2:${AWS::Region}:${AWS::AccountId}:${ArnScopePart}/rulegroup/${Prefix}-enforce/*", {ArnScopePart: !FindInMap [ScopeMap, !Ref Scope, Arn]}]
               - Sid: OwnIpSetsOnly
                 Effect: Allow
                 Action: ["wafv2:GetIPSet", "wafv2:UpdateIPSet"]
                 Resource:
                   - !Sub ["arn:${AWS::Partition}:wafv2:${AWS::Region}:${AWS::AccountId}:${ArnScopePart}/ipset/${Prefix}-watch/*", {ArnScopePart: !FindInMap [ScopeMap, !Ref Scope, Arn]}]
+                  - !Sub ["arn:${AWS::Partition}:wafv2:${AWS::Region}:${AWS::AccountId}:${ArnScopePart}/ipset/${Prefix}-block/*", {ArnScopePart: !FindInMap [ScopeMap, !Ref Scope, Arn]}]
               - Sid: ReadNeverBlock
                 Effect: Allow
                 Action: "wafv2:GetIPSet"
@@ -508,6 +542,9 @@ Resources:
                   - "bedrock:*"
                 Resource: "*"
               - {Sid: WriteSnapshots, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${SnapshotBucket.Arn}/snapshots/*"}
+              - {Sid: ReadSnapshotsForRollback, Effect: Allow, Action: "s3:GetObject", Resource: !Sub "${SnapshotBucket.Arn}/snapshots/*"}
+              - {Sid: WriteCapAlerts, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/findings/*"}
+              - {Sid: ReadPolicyAndHaltFlag, Effect: Allow, Action: "ssm:GetParameter", Resource: [!Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy", !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/halt"]}
               - {Sid: LedgerReadWrite, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query"], Resource: [!GetAtt LedgerTable.Arn, !Sub "${LedgerTable.Arn}/index/state-index"]}
               - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${ApplyLogs.Arn}:*"}
 
@@ -662,6 +699,11 @@ Resources:
             FunctionResponseTypes: [ReportBatchItemFailures]
 
 Outputs:
+  EnforceRuleGroupArn:
+    Value: !GetAtt EnforceRuleGroup.Arn
+    Description: Add this to your web ACL by hand, WITHOUT the override to Count, only when you set the policy mode to enforce (the agent never has that permission). It starts empty.
+  BlockIpSetArn:
+    Value: !GetAtt BlockIpSet.Arn
   ShadowRuleGroupArn:
     Value: !GetAtt ShadowRuleGroup.Arn
     Description: Add this to your web ACL by hand with the override set to Count (the agent never has that permission).

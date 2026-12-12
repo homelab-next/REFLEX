@@ -22,6 +22,18 @@ class Names:
         return f"{self.prefix}-watch"
 
     @property
+    def enforce_group(self):
+        return f"{self.prefix}-enforce"
+
+    @property
+    def block_set(self):
+        return f"{self.prefix}-block"
+
+    @property
+    def halt_param(self):
+        return f"/{self.prefix}/halt"
+
+    @property
     def never_block_set(self):
         return f"{self.prefix}-never-block"
 

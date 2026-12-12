@@ -3,7 +3,7 @@ run one stage, return counts only (never bodies or secrets)."""
 import json
 import logging
 
-from . import config, stages, webhook
+from . import config, enforce, stages, webhook
 from .aws_io import Aws, now_iso
 
 log = logging.getLogger()
@@ -25,7 +25,20 @@ first_seen_handler = _run(stages.first_seen)
 propose_handler = _run(stages.propose)
 validate_handler = _run(stages.validate)
 score_handler = _run(stages.score_stage)
-apply_handler = _run(stages.apply_stage)
+_apply_timer = _run(stages.apply_stage)
+
+
+def apply_handler(event=None, context=None):
+    """The timer runs the stage. A person restores a snapshot with {"action": "rollback", "snapshot_key": "..."}
+    (one call to one function). Nothing else in the event is read."""
+    if isinstance(event, dict) and event.get("action") == "rollback":
+        cfg = config.from_env()
+        out = enforce.rollback(Aws(), cfg, str(event.get("snapshot_key", "")), now_iso())
+        log.info(json.dumps({"stage": "rollback", "rows": out["rows"]}))
+        return out
+    return _apply_timer(event, context)
+
+
 normalise_handler = _run(stages.normalise)
 
 

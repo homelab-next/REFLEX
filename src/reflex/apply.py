@@ -16,7 +16,30 @@ def _drift_pk(name):
 
 
 def drift_marker(aws: Aws, cfg: Config, name):
-    return aws.get_item(cfg.ledger_table, _drift_pk(name), DRIFT_SK)
+    r = aws.get_item(cfg.ledger_table, _drift_pk(name), DRIFT_SK)
+    return r if r and r.get("state") == "drift_stopped" else None
+
+
+LAST_SK = "LASTWRITE"
+
+
+def record_write(aws: Aws, cfg: Config, name, digest, now):
+    """What the product last wrote to one of its objects; the drift check compares the live object to it."""
+    aws.put_item(cfg.ledger_table, {"pk": _drift_pk(name), "sk": LAST_SK, "digest": digest, "updated": now})
+
+
+def last_write(aws: Aws, cfg: Config, name):
+    r = aws.get_item(cfg.ledger_table, _drift_pk(name), LAST_SK)
+    return r["digest"] if r else None
+
+
+def write_state(aws, cfg, row, state, now, actor, detail, **extra):
+    """A new current-state row and one history row, carrying over what the old row knew."""
+    base = {k: row[k] for k in ("pk", "kind", "proposal", "summary_key", "hash_before", "hash_after",
+                                "snapshot_key", "promoted_at", "expires_at", "score") if k in row}
+    base.update(state=state, actor={"type": "system", "name": actor}, updated=now, detail=detail[:500], **extra)
+    aws.put_item(cfg.ledger_table, dict(base, sk="STATE"))
+    aws.put_item(cfg.ledger_table, dict(base, sk=f"EVENT#{now}#{state}"))
 
 
 def _row(pid, state, kind, actor, now, seq, **extra):
@@ -112,6 +135,7 @@ def _apply_rules(aws, cfg, items, now):
         _fail_all(aws, cfg, added, now, "apply_failed", str(e), results, name)
         return results
     after = rb.digest(rules)
+    record_write(aws, cfg, name, after, now)
     for i, (p, rule) in enumerate(added):
         _record(aws, cfg, _row(p["id"], "shadow", p["kind"], "apply", now, i, proposal_hash=rb.digest(p),
                                hash_before=before, hash_after=after, snapshot_key=snap,
@@ -144,6 +168,7 @@ def _apply_addresses(aws, cfg, items, now):
         _fail_all(aws, cfg, added, now, "drift_stopped", f"{name} was changed outside the product; writing is stopped", results, name)
         return results
     after = rb.digest(new)
+    record_write(aws, cfg, name, after, now)
     for i, (p, c) in enumerate(added):
         _record(aws, cfg, _row(p["id"], "shadow", p["kind"], "apply", now, i, proposal_hash=rb.digest(p),
                                hash_before=before, hash_after=after, snapshot_key=snap,

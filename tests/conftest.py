@@ -30,5 +30,16 @@ def env(monkeypatch):
         return sum(4 if r["Name"] == "reflex-watch-set" else 5 for r in rules)
 
     monkeypatch.setattr(Aws, "check_capacity", fake_capacity)
+    # moto treats "no rules" and "no response bodies" in an update as "leave as they are"; the real service
+    # replaces both (the kill switch empties the enforce group), so the fake is made to match.
+    from moto.wafv2 import models as wafm
+    real = wafm.WAFV2Backend.update_rule_group
+
+    def update_rule_group(self, name, scope, id, description, rules, visibility_config, lock_token, custom_response_bodies):
+        group = real(self, name, scope, id, description, rules, visibility_config, lock_token, custom_response_bodies)
+        group.rules = [wafm.FakeRule(**{wafm.camelcase_to_underscores(k): v for k, v in r.items()}) for r in (rules or [])]
+        group.custom_response_bodies = custom_response_bodies or {}
+        return group
+    monkeypatch.setattr(wafm.WAFV2Backend, "update_rule_group", update_rule_group)
     with mock_aws():
         yield awsenv.make_env()

@@ -17,6 +17,10 @@ class Config:
     shadow_group_arn: str = ""
     watch_set_arn: str = ""
     never_block_arn: str = ""
+    enforce_group_arn: str = ""
+    block_set_arn: str = ""
+    halt_param: str = ""            # written by the kill switch only; a person resumes by changing it
+    kill_function: str = ""         # name or ARN, invoked by the circuit breaker
     topic_arn: str = ""
     webhook_secret_arn: str = ""
     shadow_capacity: int = 100
@@ -37,6 +41,8 @@ def from_env(env=None):
         ledger_table=g("LEDGER_TABLE", ""), first_seen_table=g("FIRST_SEEN_TABLE", ""),
         policy_param=g("POLICY_PARAM", ""), shadow_group_arn=g("SHADOW_GROUP_ARN", ""),
         watch_set_arn=g("WATCH_SET_ARN", ""), never_block_arn=g("NEVER_BLOCK_ARN", ""),
+        enforce_group_arn=g("ENFORCE_GROUP_ARN", ""), block_set_arn=g("BLOCK_SET_ARN", ""),
+        halt_param=g("HALT_PARAM", ""), kill_function=g("KILL_FUNCTION", ""),
         topic_arn=g("TOPIC_ARN", ""), webhook_secret_arn=g("WEBHOOK_SECRET_ARN", ""),
         shadow_capacity=int(g("SHADOW_CAPACITY", "100")), window_minutes=int(g("WINDOW_MINUTES", "15")),
         lookback_hours=int(g("LOOKBACK_HOURS", "96")), max_log_objects=int(g("MAX_LOG_OBJECTS", "200")), model_id=g("MODEL_ID", "none"))
