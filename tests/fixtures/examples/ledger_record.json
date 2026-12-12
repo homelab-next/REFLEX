@@ -1,0 +1,7 @@
+{"pk": "p-20261212-0001", "sk": "STATE", "state": "shadow", "kind": "decoy_path",
+ "actor": {"type": "system", "name": "apply"},
+ "proposal_hash": "0000000000000000000000000000000000000000000000000000000000000001",
+ "hash_before": "0000000000000000000000000000000000000000000000000000000000000002",
+ "hash_after": "0000000000000000000000000000000000000000000000000000000000000003",
+ "snapshot_key": "snapshots/example-fw-shadow/2026-12-12T10:05:00Z.json",
+ "updated": "2026-12-12T10:05:00Z", "detail": "written to the shadow group"}

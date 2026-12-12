@@ -1,0 +1,6 @@
+{"id": "p-20261212-0001", "kind": "decoy_path",
+ "fields": {"path": "/.env", "mode": "count"},
+ "reason": "Client requested the decoy path /.env, which nothing legitimate asks for.",
+ "source": {"type": "heuristic", "name": "decoy_hit"},
+ "evidence": [{"table": "decoy_hits", "key": "203.0.113.50 /.env"}],
+ "created": "2026-12-12T10:00:00Z"}

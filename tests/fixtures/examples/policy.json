@@ -1,0 +1,4 @@
+{"version": 1, "mode": "observe", "model": "off",
+ "never_block": ["198.51.100.0/24"], "known_good": [], "proxy_list": [],
+ "protected_paths": ["/checkout"],
+ "decoy_paths": {"suggested": ["/.env", "/backup.zip", "/admin/debug"], "confirmed": ["/.env", "/backup.zip"]}}
