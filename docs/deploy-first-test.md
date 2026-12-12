@@ -1,6 +1,6 @@
 # Deploying REFLEX for a first test, in observe mode, into an account that already runs other things
 
-This is the guide for version 0.4.1, checked name by name against `template.yaml` of that release (parameters, outputs, policy keys). It described 0.3.1 before. It is written for someone who does not know AWS well. It tells you what to type, what each step does and how to undo it. **REFLEX has never run in a real account.** That is the reason for this test, and the reason the test is built so that it cannot block anything and touches nothing it did not create, with one exception that is named in section 5 and undone in section 9.
+This is the guide for version 0.4.2, checked name by name against `template.yaml` of that release (parameters, outputs, policy keys). It described 0.3.1 before. It is written for someone who does not know AWS well. **The commands are written for bash** (if your shell is zsh, type `bash` first; the prompts use `printf` and `read -r`, which work in both, but the rest was only written with bash in mind). It tells you what to type, what each step does and how to undo it. **REFLEX has never run in a real account.** That is the reason for this test, and the reason the test is built so that it cannot block anything and touches nothing it did not create, with one exception that is named in section 5 and undone in section 9.
 
 How long it takes: about an hour to set up, then 7 days of watching (a few minutes a day), then half an hour to remove everything. About what it costs: REFLEX itself is about $20 to $30 a month (the risk scorer and the fast lane add a little, see section 3.2), so about $5 to $8 for a week; the load balancer in section 5 is about $0.55 to $0.75 a day; WAF's own charges are a few dollars. Call it **$10 to $20 for the week** (a little more with the fast lane of section 7b), on top of what your instance already costs. These are list prices as I know them and they differ by region. Read every figure as "about".
 
@@ -9,7 +9,7 @@ How long it takes: about an hour to set up, then 7 days of watching (a few minut
 **1.1 A billing alarm, first.** If something is left running by mistake, this is what tells you. AWS only keeps the bill estimate in `us-east-1`. In the console: Billing and Cost Management, Billing preferences, tick "Receive CloudWatch billing alerts". Then, in a terminal:
 
 ```
-read -r -p "Your email address: " ME
+printf 'Your email address: '; read -r ME
 TOPIC=$(aws sns create-topic --region us-east-1 --name billing-alarm --query TopicArn --output text)
 aws sns subscribe --region us-east-1 --topic-arn "$TOPIC" --protocol email --notification-endpoint "$ME"
 aws cloudwatch put-metric-alarm --region us-east-1 --alarm-name bill-over-50-usd \
@@ -21,6 +21,17 @@ aws cloudwatch put-metric-alarm --region us-east-1 --alarm-name bill-over-50-usd
 Click the confirmation link AWS emails you. Pick a threshold that is a bit above what the account costs now (50 dollars here is only an example). The alarm counts the whole account.
 
 **1.2 Credentials: use the strong ones once.** Deploying creates IAM roles, so it needs administrator-level rights. Use them only for the deploy (section 3) and the clean-up (section 9). Everything in between, including approving a proposal, uses the narrow role REFLEX creates, `$PREFIX-approver`. Do not leave the strong keys in your shell afterwards: close the terminal, or run `unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN`.
+
+To act as the approver (not needed in observe mode, where nothing waits for a person), assume the role from your ordinary identity. **Its trust names the account root, which means any identity in this account that has been allowed `sts:AssumeRole` on it** (an administrator can, and so can anyone you give that permission): the trust does not name you, and it is the permission you hold that decides. Give the session a name that says who you are, because CloudTrail records it:
+
+```
+CREDS=$(aws sts assume-role --role-arn "arn:aws:iam::$ACCOUNT:role/$PREFIX-approver" --role-session-name "approver-$(whoami)" \
+  --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' --output text)
+export AWS_ACCESS_KEY_ID=$(echo "$CREDS" | cut -f1) AWS_SECRET_ACCESS_KEY=$(echo "$CREDS" | cut -f2) AWS_SESSION_TOKEN=$(echo "$CREDS" | cut -f3)
+aws sts get-caller-identity --query Arn --output text
+```
+
+The last line must name `assumed-role/$PREFIX-approver`. The session lasts an hour by default; `unset` the three variables when you are done. With it, `aws lambda invoke --function-name $PREFIX-approve ...` (the command in each approval alert) works, and the role can read the ledger and the approval records and do nothing else. Only the approve function (and the signed link, if you turned it on) can write an approval record; no other REFLEX role can.
 
 **1.3 Tools.** The AWS CLI v2, the AWS SAM CLI, and either Python 3.13 or Docker. Check:
 
@@ -75,11 +86,12 @@ wc -l before.txt
 
 ## 2. Get REFLEX and check it
 
-Put the four release files (`reflex-0.4.1-source.tar.gz`, `reflex-0.4.1-lambda.zip`, `reflex-0.4.1-template.yaml` and `SHA256SUMS`) in one folder and run `sha256sum -c SHA256SUMS`. Every line must say `OK`. Then unpack the source and read `template.yaml` (it is the only thing that creates anything; the roles section says what each function may do):
+Put the four release files (`reflex-0.4.2-source.tar.gz`, `reflex-0.4.2-lambda.zip`, `reflex-0.4.2-template.yaml` and `SHA256SUMS`) in one folder and run `sha256sum -c SHA256SUMS`. Every line must say `OK`. **What each file is for:** the source archive is the only one you deploy from (`sam build` and `sam deploy` below read the unpacked source folder, not the other two); `reflex-0.4.2-template.yaml` is the same `template.yaml`, there so you can read it before you unpack anything (and `diff` it with the one in the source folder); `reflex-0.4.2-lambda.zip` is the function code alone, for anyone who wants to read or hash it. `sam build` makes its own package, so its bytes will not equal that zip. Then unpack the source and read `template.yaml` (it is the only thing that creates anything; the roles section says what each function may do):
 
 ```
-tar xzf reflex-0.4.1-source.tar.gz
-cd reflex-0.4.1
+tar xzf reflex-0.4.2-source.tar.gz
+cd reflex-0.4.2
+export SRC_DIR="$PWD"        # later sections come back here (section 7c, and `sam deploy` always runs here)
 ```
 
 ## 3. Deploy
@@ -96,7 +108,7 @@ The two defaults reserve **1200 of the web ACL's 1500 WCU, leaving 300** for you
 **3.2 Turn on the risk scorer and the fast lane now, in observe.** Both are off by default and cost a little (the risk scorer: a function, a table and a queue, a few dollars a month at test volumes; the fast lane: CloudWatch Logs and Firehose per gigabyte, **check**). Neither can block anything in the policy below. Turning them on in the first deploy means the core signals run from the first request.
 
 ```
-read -r -p "Email for alerts (or press Enter for none): " ALERT_EMAIL
+printf 'Email for alerts (or press Enter for none): '; read -r ALERT_EMAIL
 sam build
 sam deploy --stack-name "$STACK" --resolve-s3 --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND \
   --parameter-overrides Prefix="$PREFIX" Scope=REGIONAL CreateTestWebAcl=true UseGuardDuty=false AlertEmail="$ALERT_EMAIL" \
@@ -106,6 +118,7 @@ sam deploy --stack-name "$STACK" --resolve-s3 --capabilities CAPABILITY_NAMED_IA
 What the parameters mean here:
 
 - `CreateTestWebAcl=true` makes a **new** web ACL named `$PREFIX-test` that already contains REFLEX's two rule groups, with both forced to Count, and with its logs going to REFLEX's own bucket (to the fast lane's log group once `FastLane=true`). It is attached to nothing yet. This is why you do not need to edit any of your existing web ACLs.
+- **What the logs keep.** WAF logs every request header, names and values, unless told to redact them (it does not skip Cookie or Authorization on its own). The test web ACL's logging therefore redacts the `cookie` header and, with the default `RedactAuthorizationHeader=true`, the `authorization` header: the header's name is still logged, its value becomes `REDACTED` (**check** on a real log line, section 7c). REFLEX reads header names, user agents, paths and the query's parameter names; it never reads a cookie's value. The one thing it reads from an Authorization value is four weak markers for an unsigned `alg:none` token; with the redaction on they match only in the URL. Pass `RedactAuthorizationHeader=false` to keep them (the log bucket then holds the credentials your clients send). If you log a web ACL of your own, add the same redaction there by hand.
 - `UseGuardDuty=false` for the first test. If GuardDuty is already switched on in the account, `true` is harmless (REFLEX adds a rule that copies findings into a queue). Do not switch GuardDuty on just for this.
 - `Risk=true` creates the `risk` function, its table and its queue. It does nothing until the policy says `risk.mode: observe` (3.3). It **observes only**: it proposes nothing and blocks nothing in this version.
 - `FastLane=true` creates the `$PREFIX-fast` function, its log group, subscription filters and a Firehose stream. It acts only if the policy says `fast_lane.mode`, below in `observe`.
@@ -126,7 +139,7 @@ The first must print `CREATE_COMPLETE`, the second must show `"mode":"observe"`,
 **3.3 The policy for this test: risk in observe, the fast lane in observe, one decoy, one honeytoken, tool tokens on count, and the asset map.** Replace the `ASSET`, instance id and paths with your own (a honeytoken path nothing on your site uses; do not copy this one):
 
 ```
-read -r -p "Instance id of your HTTP server (starts with i-): " INSTANCE_ID
+printf 'Instance id of your HTTP server (starts with i-): '; read -r INSTANCE_ID
 cat > policy.json <<JSON
 {"version": 1, "mode": "observe", "model": "off",
  "decoy_paths": {"confirmed": ["/.env"]},
@@ -154,7 +167,7 @@ Flow logs record which machine opened a connection to where; REFLEX uses them to
 Find the VPC of your instance, then give it to the stack. This **adds** a flow log; it changes nothing in the VPC:
 
 ```
-read -r -p "Instance id of your HTTP server (starts with i-): " INSTANCE_ID
+printf 'Instance id of your HTTP server (starts with i-): '; read -r INSTANCE_ID
 VPC_ID=$(aws ec2 describe-instances --instance-ids "$INSTANCE_ID" --query 'Reservations[0].Instances[0].VpcId' --output text)
 echo "$VPC_ID"
 sam deploy --stack-name "$STACK" --resolve-s3 --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND \
@@ -186,7 +199,7 @@ Remove that one in section 9 with `aws ec2 delete-flow-logs`.
 **5.1 The facts.**
 
 ```
-read -r -p "The port your service listens on (an ordinary web port such as 80 or 8080, or 8787 for a container that publishes its service there): " APP_PORT
+printf 'The port your service listens on (an ordinary web port such as 80 or 8080, or 8787 for a container that publishes its service there): '; read -r APP_PORT
 INSTANCE_SG=$(aws ec2 describe-instances --instance-ids "$INSTANCE_ID" --query 'Reservations[0].Instances[0].SecurityGroups[0].GroupId' --output text)
 aws ec2 describe-subnets --filters "Name=vpc-id,Values=$VPC_ID" --query 'Subnets[].[SubnetId,AvailabilityZone,MapPublicIpOnLaunch]' --output table
 ```
@@ -196,8 +209,8 @@ aws ec2 describe-subnets --filters "Name=vpc-id,Values=$VPC_ID" --query 'Subnets
 An internet-facing ALB needs two **public** subnets in **different** availability zones (the table shows the zones; a public subnet is one whose route table sends 0.0.0.0/0 to an internet gateway; `MapPublicIpOnLaunch` of True is a good hint). Choose two:
 
 ```
-read -r -p "First public subnet id: " SUBNET_A
-read -r -p "Second public subnet id, in a different zone: " SUBNET_B
+printf 'First public subnet id: '; read -r SUBNET_A
+printf 'Second public subnet id, in a different zone: '; read -r SUBNET_B
 ```
 
 **5.2 A security group for the ALB that admits only you.** The test site should be reachable from your address, not the world. The traffic script in section 6 runs from a machine you choose; use that machine's public address (and yours, if different):
@@ -257,7 +270,7 @@ The instance's own security group still admits `APP_PORT` only from `$ALB_SG`, s
 **5.8 An HTTPS listener (needs a domain).** An ACM certificate needs a domain name you control. Request one in the ALB's region, validate it by DNS, point a name at `$ALB_DNS`, then add a second listener (and open port 443 on `$ALB_SG` the same way as 5.7):
 
 ```
-read -r -p "ACM certificate ARN: " CERT_ARN
+printf 'ACM certificate ARN: '; read -r CERT_ARN
 aws ec2 authorize-security-group-ingress --group-id "$ALB_SG" --protocol tcp --port 443 --cidr "$MYIP/32"
 aws elbv2 create-listener --load-balancer-arn "$ALB" --protocol HTTPS --port 443 --certificates "CertificateArn=$CERT_ARN" \
   --ssl-policy ELBSecurityPolicy-TLS13-1-2-2021-06 --default-actions "Type=forward,TargetGroupArn=$TG"
@@ -304,7 +317,7 @@ aws ssm put-parameter --name "/$PREFIX/policy" --type String --overwrite --value
 curl -s -o /dev/null -w '%{http_code}\n' "http://$ALB_DNS/.env"
 ```
 
-(A later `sam deploy` resets the policy to the default unless you pass the same `PolicyDocument`; the default is `observe`, which is the safe direction.) Within two or three cycles the request appears as a **decoy hit**, the address goes into the watch set (counting only), and a counting rule appears in the shadow group:
+(A later `sam deploy` does not touch what you put here as long as the `PolicyDocument` it passes, or its default, is the same as in the deploy before: CloudFormation changes only properties that changed. It does overwrite the policy when you pass a different `PolicyDocument`, or when a new release changes the default. Read it back with `aws ssm get-parameter` after every deploy. **Check** this on your own stack the first time.) Within two or three cycles the request appears as a **decoy hit**, the address goes into the watch set (counting only), and a counting rule appears in the shadow group:
 
 ```
 aws wafv2 get-rule-group --scope REGIONAL --name "$PREFIX-shadow" --id "$(aws wafv2 list-rule-groups --scope REGIONAL --query "RuleGroups[?Name=='$PREFIX-shadow'].Id" --output text)" --query 'RuleGroup.Rules[].Name' --output text
@@ -339,9 +352,10 @@ aws ssm put-parameter --name "/$PREFIX/policy" --type String --overwrite --value
 
 The fast lane is a second, quick reaction beside the chain above: one decoy hit, a honeytoken or a High GuardDuty finding, and it would block one address within seconds. **In `observe` it blocks nothing.** It writes one ledger row per address, trigger kind and hour that says "would have blocked 203.0.113.9/32 (decoy), 4.2 seconds after the request", which is the first real measurement of REFLEX's own reaction time (`docs/timing.md`, steps 1 to 4; every figure there marked **check** is still an estimate). Section 3 already deployed it with `FastLane=true` and put `fast_lane.mode: observe` in the policy (3.3), so the first two steps below are done; do the checks after sections 3 to 7 work. A `put-parameter` of a policy REPLACES the whole policy: when you write one later (sections 7 and 7b show smaller ones), include the risk, asset and tool-token parts of 3.3 again.
 
-**What changes in the account.** `FastLane=true` creates the `$PREFIX-fast` function, a CloudWatch Logs group `aws-waf-logs-$PREFIX-fast`, two subscription filters on it and a Firehose stream that keeps the slow lane's log bucket fed. A web ACL has **one** logging destination, so the test web ACL now logs to that group instead of straight to S3; this is a change of the stack's own web ACL only. Extra cost: CloudWatch Logs and Firehose charges per gigabyte (about $0.53 per GB against about $0.25 for the S3 route, **check**): nothing at test volumes. If you did not pass `FastLane=true` in section 3, deploy with the strong credentials again, then put them away:
+**What changes in the account.** `FastLane=true` creates the `$PREFIX-fast` function, a CloudWatch Logs group `aws-waf-logs-$PREFIX-fast`, two subscription filters on it and a Firehose stream that keeps the slow lane's log bucket fed. A web ACL has **one** logging destination, so the test web ACL now logs to that group instead of straight to S3; this is a change of the stack's own web ACL only. Extra cost: CloudWatch Logs and Firehose charges per gigabyte (about $0.53 per GB against about $0.25 for the S3 route, **check**): nothing at test volumes. If you did not pass `FastLane=true` in section 3, deploy with the strong credentials again (from the source folder), then put them away:
 
 ```
+cd "$SRC_DIR"
 sam deploy --stack-name "$STACK" --resolve-s3 --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND \
   --parameter-overrides Prefix="$PREFIX" Scope=REGIONAL CreateTestWebAcl=true UseGuardDuty=false AlertEmail="$ALERT_EMAIL" TestVpcId="$VPC_ID" ShadowCapacity=650 EnforceCapacity=550 Risk=true FastLane=true
 ```
@@ -386,7 +400,8 @@ To switch the lane off again, set `"fast_lane": {"mode": "off"}` (or remove the 
 Everything REFLEX has been tested on is invented: the sample logs in `tests/fixtures/` were written from AWS's documentation. The most valuable thing the first test can give back is a few **real** lines, so the parsers and fixtures can be checked against what AWS really writes. Collect a handful (10 to 30 lines of each kind is plenty), redact them, and compare. Do not send or publish a real line before you have read the redacted file yourself.
 
 ```
-mkdir -p ~/reflex-test/sample && cd ~/reflex-test/sample
+export SAMPLE_DIR=~/reflex-test/sample
+mkdir -p "$SAMPLE_DIR" && cd "$SAMPLE_DIR"
 # WAF log files (S3 route) or the Firehose-fed copy: take the two newest objects of each kind
 for KIND in WAFLogs vpcflowlogs; do
   for K in $(aws s3api list-objects-v2 --bucket "aws-waf-logs-$PREFIX-$ACCOUNT" --prefix "AWSLogs/$ACCOUNT/$KIND/" --query 'sort_by(Contents,&LastModified)[-2:].Key' --output text); do
@@ -396,14 +411,15 @@ done
 # if the ALB has access logging switched on to a bucket of yours, add the same for elasticloadbalancing/ (optional)
 ```
 
-Redact with a small script, which keeps every field **name** and the shape of every value, and replaces what identifies you: public addresses become documentation addresses (the same address always becomes the same replacement), your account id becomes `111122223333`, the ALB, web ACL and instance names and host names become invented ones, and the User-Agent and the query string are cut to their first 12 characters.
+Redact with a small script, which keeps every field **name** and the shape of every value, and replaces what identifies you: public addresses become documentation addresses (the same address always becomes the same replacement), your account id becomes `111122223333`, the ALB, web ACL and instance names and host names become invented ones, the User-Agent and the query string of a WAF line are cut to their first 12 characters, and the `cookie` and `authorization` headers are dropped from it altogether (the test web ACL already redacts them, 3.2; this makes sure of lines from a web ACL that does not).
 
 ```
 export ACCOUNT
 python3 - <<'PY'
-import ipaddress, re, itertools, os
+import ipaddress, json, re, itertools, os
 acct = os.environ["ACCOUNT"]
 seen, pool = {}, itertools.cycle(f"203.0.113.{i}" for i in range(1, 250))
+DROP = {"cookie", "authorization"}
 def ip(m):
     s = m.group(0)
     try:
@@ -413,28 +429,50 @@ def ip(m):
     if a.is_private:
         return s                      # keep private addresses: their shape matters, and they are not yours alone
     return seen.setdefault(s, next(pool))
+def waf_line(line):
+    """Cut the user agent and the query string to 12 characters and drop the cookie and authorization headers. A line that is not JSON is kept as it is."""
+    try:
+        d = json.loads(line)
+        req = d["httpRequest"]
+    except (ValueError, KeyError, TypeError):
+        return line
+    keep = []
+    for h in req.get("headers") or []:
+        n = str(h.get("name", "")).lower()
+        if n in DROP:
+            continue
+        if n == "user-agent":
+            h = dict(h, value=str(h.get("value", ""))[:12])
+        keep.append(h)
+    req["headers"] = keep
+    if isinstance(req.get("args"), str):
+        req["args"] = req["args"][:12]
+    return json.dumps(d, separators=(",", ":"))
 for kind in ("WAFLogs", "vpcflowlogs"):
-    t = open(f"raw-{kind}.txt").read().replace(acct, "111122223333")
+    lines = open(f"raw-{kind}.txt").read().splitlines()
+    t = "\n".join(waf_line(l) for l in lines) if kind == "WAFLogs" else "\n".join(lines)
+    t = t.replace(acct, "111122223333")
     t = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", ip, t)
     t = re.sub(r"(i|eni|vpc|sg|subnet)-[0-9a-f]{8,17}", lambda m: m.group(1) + "-0123456789abcdef0", t)
     t = re.sub(r'("(?:Host|host)","value":")[^"]*', r"\1www.example.com", t)
-    open(f"redacted-{kind}.txt", "w").write(t)
+    open(f"redacted-{kind}.txt", "w").write(t + "\n")
 PY
 ```
 
-Read both `redacted-*.txt` files with your own eyes. Look for anything that still names you: a host name in a header (cookies and authorization headers are **not** logged by WAF unless you configured it, but check), a path with a customer id in it, a query string with a token. Delete those lines. Then compare with REFLEX's own reading of them (run from the unpacked source folder; this only reads the files and prints counts):
+Read both `redacted-*.txt` files with your own eyes. Look for anything that still names you: a host name in a header (the script drops the cookie and authorization headers and cuts the user agent and query string, but it cannot know what else names you: WAF logs every other header, so look at the rest), a path with a customer id in it, a query string with a token. Delete those lines. Then compare with REFLEX's own reading of them (run from the unpacked source folder, so `cd` back to it first; this only reads the files and prints counts):
 
 ```
+cd "$SRC_DIR"       # the unpacked source folder of section 2
 PYTHONPATH=src python3 - <<'PY'
-import json, collections
+import json, collections, os
 from reflex.waf_summary import parse_waf_line
 from reflex.flow import parse_flow_lines
-w = open("sample/redacted-WAFLogs.txt").read().splitlines()
+w = open(os.environ["SAMPLE_DIR"] + "/redacted-WAFLogs.txt").read().splitlines()
 ok = [parse_waf_line(l) for l in w]
 print("WAF lines", len(w), "parsed", sum(1 for r in ok if r), "unparsed", sum(1 for r in ok if not r))
 keys = collections.Counter(k for l in w for k in json.loads(l) if l.startswith("{"))
 print("WAF top-level fields seen:", sorted(keys))
-f = open("sample/redacted-vpcflowlogs.txt").read().splitlines()
+f = open(os.environ["SAMPLE_DIR"] + "/redacted-vpcflowlogs.txt").read().splitlines()
 good = [r for r in parse_flow_lines(f) if r]
 print("flow lines", len(f), "parsed", len(good))
 PY
@@ -474,13 +512,14 @@ and compare with the header, rejecting a timestamp that is old.
 
 ## 9. Remove everything
 
-Do these in this order. Use your strong credentials again.
+Do these in this order, with your strong credentials again. The order matters: **a bucket that something is still writing to cannot be emptied for good**, and a stack whose bucket is not empty cannot be deleted. So first the things you made by hand, then everything that delivers into the buckets, then (just before the deletion) the buckets.
 
 ```
 # 1. detach and delete the things you made by hand in section 5
 aws wafv2 disassociate-web-acl --resource-arn "$ALB"
-LISTENER=$(aws elbv2 describe-listeners --load-balancer-arn "$ALB" --query 'Listeners[0].ListenerArn' --output text)
-aws elbv2 delete-listener --listener-arn "$LISTENER"
+for LISTENER in $(aws elbv2 describe-listeners --load-balancer-arn "$ALB" --query 'Listeners[].ListenerArn' --output text); do
+  aws elbv2 delete-listener --listener-arn "$LISTENER"          # both, if you made the HTTPS listener of 5.8
+done
 aws elbv2 delete-load-balancer --load-balancer-arn "$ALB"
 aws elbv2 wait load-balancers-deleted --load-balancer-arns "$ALB"
 aws elbv2 delete-target-group --target-group-arn "$TG"
@@ -488,30 +527,60 @@ aws ec2 revoke-security-group-ingress --group-id "$INSTANCE_SG" --protocol tcp -
 aws ec2 delete-security-group --group-id "$ALB_SG"
 ```
 
-If `delete-security-group` says the group is in use, wait a few minutes (the ALB's network interfaces take a little while to go) and run it again.
+If `delete-security-group` says the group is in use, wait a few minutes (the ALB's network interfaces take a little while to go) and run it again. Disassociating the web ACL (the first line) already stops the requests from being logged.
 
 ```
-# 2. empty REFLEX's four buckets. Two of them keep old versions, so those go too.
+# 2. stop what delivers into the buckets, so nothing refills them (the stack would remove these itself; they are stopped first so that the buckets stay empty)
+#    the flow log (the stack's own, or the one you made by hand in section 4)
+FL=$(aws ec2 describe-flow-logs --filter Name=resource-id,Values="$VPC_ID" --query "FlowLogs[?LogDestination=='arn:aws:s3:::aws-waf-logs-$PREFIX-$ACCOUNT'].FlowLogId" --output text)
+[ -n "$FL" ] && aws ec2 delete-flow-logs --flow-log-ids $FL
+#    the test web ACL's logging (the stack's, so it is created again, empty, on a redeploy)
+aws wafv2 delete-logging-configuration --resource-arn "$ACL_ARN"
+#    the fast lane's tap into the log bucket: the subscription filters on its log group (their names are made by CloudFormation)
+for F in $(aws logs describe-subscription-filters --log-group-name "aws-waf-logs-$PREFIX-fast" --query 'subscriptionFilters[].filterName' --output text); do
+  aws logs delete-subscription-filter --log-group-name "aws-waf-logs-$PREFIX-fast" --filter-name "$F"
+done
+```
+
+The last block does nothing if you did not turn the fast lane on (the log group is not there; ignore that error). The functions on their 15-minute timers also write into the work and archive buckets, so do step 3 and step 4 **one right after the other**; a run that lands between them is why step 3 can be repeated.
+
+```
+# 3. empty REFLEX's four buckets, right before the deletion. Two of them keep old versions, so those go too.
+#    The loop is bounded (at most 200 rounds of 500 versions each) and shows errors instead of hiding them.
 empty_bucket() {
   B="$1"
-  aws s3 rm "s3://$B" --recursive --quiet
+  aws s3 rm "s3://$B" --recursive --only-show-errors || echo "WARNING: could not remove the current objects of $B" >&2
   for KIND in Versions DeleteMarkers; do
-    while : ; do
-      KEYS=$(aws s3api list-object-versions --bucket "$B" --max-items 500 --query "{Objects: $KIND[].{Key:Key,VersionId:VersionId}}" --output json)
+    for ROUND in $(seq 1 200); do
+      KEYS=$(aws s3api list-object-versions --bucket "$B" --max-items 500 --query "{Objects: $KIND[].{Key:Key,VersionId:VersionId}}" --output json) \
+        || { echo "ERROR: cannot list $KIND of $B" >&2; return 1; }
       case "$KEYS" in *'"Key"'*) ;; *) break ;; esac
-      aws s3api delete-objects --bucket "$B" --delete "$KEYS" --output text > /dev/null
+      aws s3api delete-objects --bucket "$B" --delete "$KEYS" --output text > /dev/null \
+        || { echo "ERROR: delete-objects failed on $B ($KIND, round $ROUND)" >&2; return 1; }
     done
   done
 }
-for B in "aws-waf-logs-$PREFIX-$ACCOUNT" "$PREFIX-work-$ACCOUNT" "$PREFIX-snapshots-$ACCOUNT" "$PREFIX-archive-$ACCOUNT"; do empty_bucket "$B"; done
+for B in "aws-waf-logs-$PREFIX-$ACCOUNT" "$PREFIX-work-$ACCOUNT" "$PREFIX-snapshots-$ACCOUNT" "$PREFIX-archive-$ACCOUNT"; do empty_bucket "$B" || echo "$B is NOT empty"; done
 ```
 
 ```
-# 3. delete the stack (this removes the test web ACL, both rule groups, the IP sets, the functions, roles, queues, tables, alarms and the flow log if the stack made it)
-sam delete --stack-name "$STACK"
+# 4. delete the stack at once (this removes the test web ACL, both rule groups, the IP sets, the functions, roles, queues, tables, alarms and the flow log if the stack made it)
+sam delete --stack-name "$STACK" --region "$AWS_REGION"
 ```
 
-If the stack deletion stops on a rule group, a web ACL that is not the test one still refers to it: remove that reference first (CloudFormation will not delete a rule group that is in use, which is better than a silent gap). If you made the flow log by hand: `aws ec2 delete-flow-logs --flow-log-ids "$(aws ec2 describe-flow-logs --filter Name=log-destination,Values=arn:aws:s3:::aws-waf-logs-$PREFIX-$ACCOUNT --query 'FlowLogs[].FlowLogId' --output text)"`.
+`sam delete` asks you to confirm. It also asks whether to delete the files it uploaded for this stack (answer yes; they are in the bucket `sam deploy --resolve-s3` made for you, a stack called `aws-sam-cli-managed-default`). **That managed bucket and its stack are shared by every SAM application you deploy in this region: `sam delete` keeps them. Delete that stack only if nothing else of yours uses it** (empty its bucket first; it is versioned, so the loop above works on it too), otherwise leave it: it costs next to nothing. `--no-prompts` answers yes to all of it, including the shared items it offers, so do not use it.
+
+**Things the stack does not own.** The kill switch creates the parameter `/$PREFIX/halt` by itself when it is pulled (and a test of it does too), outside the stack, so CloudFormation never deletes it. Remove it: `aws ssm delete-parameter --name "/$PREFIX/halt"` (`ParameterNotFound` means it was never made). The billing topic and alarm you made in section 1.1 stay until you delete them.
+
+**If `sam delete` ends in `DELETE_FAILED`.** The stack is not gone; read what stopped it and repeat the deletion:
+
+```
+aws cloudformation describe-stack-events --stack-name "$STACK" --query "StackEvents[?ResourceStatus=='DELETE_FAILED'].[LogicalResourceId,ResourceStatusReason]" --output text
+```
+
+- *"The bucket you tried to delete is not empty"* (or a bucket with versions): something wrote into it after step 3. Check that step 2 really stopped the deliveries, run step 3 again, and then `aws cloudformation delete-stack --stack-name "$STACK"` and `aws cloudformation wait stack-delete-complete --stack-name "$STACK"`.
+- *A rule group "is being used"*: a web ACL that is not the test one still refers to it. Remove that reference first (CloudFormation will not delete a rule group that is in use, which is better than a silent gap), then delete the stack again.
+- *A role or other item is "in use" or "cannot be deleted"*: read the reason, fix that one thing, delete the stack again. Deleting the stack again retries only what is left. If one resource keeps failing and you accept leaving it, `aws cloudformation delete-stack --stack-name "$STACK" --retain-resources LogicalId` finishes the rest (it leaves that one item in your account, named with your prefix, for you to remove by hand).
 
 Finally, prove nothing else changed:
 
