@@ -457,6 +457,8 @@ The agent can send a request for approval outward with no difficulty. The hard p
 
 **Mode A in detail.** The approve function takes `{proposal id, decision, content hash}`. Only the approver role may invoke it; the agent's own roles are explicitly denied. The content hash must equal the hash of the validated proposal, so what is approved is exactly what was shown. An approval cannot create or alter a rule: it can only release one already-validated proposal that is still inside the hard limits.
 
+**Where an approval is kept (0.4.2).** An approval is a record in its own table, `${Prefix}-approvals`, not a `state: approved` value on the ledger row. Only the approve function and the approval link (mode B) can write that table; the apply and NACL functions and the approver role can only read it; no other product role has any access to it. The record carries the proposal's content hash and the time of the ledger row it answers. Promotion (WAF, NACL and Network Firewall) skips a ledger row marked approved that has no matching record, so a product role that can write the ledger cannot approve by writing it. Before 0.4.2 this rested on the code alone. `tests/test_approval_records.py` reads the template and holds both halves.
+
 **Mode B in detail, with its weaknesses.**
 
 - The token is random, single-use, stored as a record bound to the proposal's hash, and expires (built in 0.2.0: default 15 minutes, at most 60; the first draft said 1 hour). The link also carries a signature made with a key in Secrets Manager, which the customer rotates.
