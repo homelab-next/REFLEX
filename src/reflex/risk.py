@@ -225,18 +225,20 @@ def list_last_hit(store, typ, val):
 
 
 def _brake(aws, cfg, policy, col, now, stats):
-    """The tool-token rule's own brake (design 4.0): a customer token set to `block` goes back to count when it matched more than 0.5% of the requests of a run of at
-    least 100, or any established client. REFLEX never edits the policy: the standing stage reads `risk/brake.json` and writes the token as Count only while the entry
-    is unchanged (a person who edits the entry lifts the brake). Returns nothing; a change is an alert."""
-    total = col.stats["waf_lines"]
+    """The tool-token rule's own brake (design 4.0, 0.4.0): a customer token set to `block` goes back to count when it matched HONEST traffic: an established client, or
+    BRAKE_MIN_ADDRS distinct entities that otherwise send ordinary requests (`WafCollector.honest_matchers`). It never trips on the number of requests, or on clients that only
+    send the token: whoever sends a token can make any amount of those, and so could turn the customer's `block` off at will. REFLEX never edits the policy: the standing stage reads
+    `risk/brake.json` and writes the token as Count only while the entry is unchanged (a person who edits the entry lifts the brake: that is how it is re-armed). A change
+    is an alert that says what was seen and how to put the block back."""
     brake = riskbrake.braked_tokens(aws, cfg, policy)
     new = {}
     for tk, t in col.tokens.items():
-        if not t["own"] or t["action"] != "block":
+        if not t["own"] or t["action"] != "block" or tk in brake:
             continue
-        n, est = col.token_hits.get(tk, 0), col.token_est.get(tk, set())
-        why = "an established client matched it" if est else (f"it matched {n} of {total} requests" if total >= 100 and n > 0.005 * total else None)
-        if why and tk not in brake:
+        honest = col.honest_matchers(tk)
+        est = [e for e, w in honest.items() if w == "established"]
+        why = "an established client matched it" if est else (f"{len(honest)} distinct addresses with otherwise ordinary traffic matched it" if len(honest) >= riskdetect.BRAKE_MIN_ADDRS else None)
+        if why:
             new[tk] = {"since": now, "why": why, "digest": riskbrake.entry_digest({k: v for k, v in t.items() if k != "own"})}
     if new:
         cur = riskbrake.raw(aws, cfg)
@@ -245,9 +247,10 @@ def _brake(aws, cfg, policy, col, now, stats):
         stats["tool_token_braked"] = len(new)
         alerts.emit(aws, cfg, [alerts.alert(
             f"tool-token-brake|{sorted(new)[0]}|{now[:13]}", "high", "An attack-tool token went back to count",
-            "A token set to block matched an established client, or more than 0.5% of the requests of a run, so it was returned to count: " + "; ".join(
+            "A token set to block matched honest traffic (an established client, or several addresses that otherwise send ordinary requests), so it was returned to count: " + "; ".join(
                 f"{clean_text(tk.split('|', 2)[2], 40)}: {v['why']}" for tk, v in sorted(new.items()))[:200] +
-            ". A person decides whether to set it to block again by editing the entry.", now, "tool_token_brake", {"tokens": str(len(new))})], now)
+            ". Requests from clients that only send the token never trip it. To put the block back, edit the entry in the policy (any change to it, even its note, re-arms the block) after a person has looked.",
+            now, "tool_token_brake", {"tokens": str(len(new))})], now)
 
 
 def _from_summary(s, policy, now):

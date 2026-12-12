@@ -23,6 +23,8 @@ MAX_ROUTE_KEYS = 3000
 MAX_ROUTE_EVENTS = 40
 MAX_JOINS_PER_REQUEST = 10
 SHARED_FINGERPRINTS = 8                         # distinct fingerprints from one address that make it "shared" (design 3.1)
+BRAKE_ORDINARY = 5                              # requests an address must send that match no token before it counts as honest traffic for the brake
+BRAKE_MIN_ADDRS = 3                             # distinct honest-looking entities (an established client alone is enough) before a token's block is taken away
 COMBO_WINDOW = 600
 ADAPT_SECONDS, ADAPT_MIN = 60, 3
 COMBO_POINTS = {2: 20, 3: 35, 4: 45}
@@ -111,6 +113,7 @@ class WafCollector:
         self.ip_ja4 = {}
         self.ipinfo = {}                        # ip -> what the cluster links read (design 3.2); bounded like the clients
         self.token_hits, self.token_est = {}, {}            # per token: requests that matched, established addresses that matched (the brake reads them)
+        self.ip_n, self.ip_tok_n = {}, {}                   # per address: requests, and those that matched any token (the brake needs the ordinary rest)
         self.stats = {"waf_lines": 0, "waf_unreadable": 0, "clients_dropped": 0, "listed_skipped": 0, "routes_dropped": 0}
         self._listed_cache, self._proxy_cache = {}, {}
 
@@ -191,9 +194,12 @@ class WafCollector:
             _span_t(c, "ai", ts)
         # the attack-tool tokens (one test for every token: match kind and case belong to the entry)
         tok_hit = False
+        self.ip_n[ip] = self.ip_n.get(ip, 0) + 1
         for tk, t in self.tokens.items():
             if risksignals.ua_matches(ua, t["token"], t["match"], t["case"]):
                 _span(c.tokens, tk, ts)
+                if not tok_hit:
+                    self.ip_tok_n[ip] = self.ip_tok_n.get(ip, 0) + 1
                 tok_hit = True
                 self.token_hits[tk] = self.token_hits.get(tk, 0) + 1
                 if ip in self.est:
@@ -263,6 +269,23 @@ class WafCollector:
             c.plain.append((ts, r["host"], clean_text(r["uri"].split("?", 1)[0], 100)))
             if len(c.plain) > 40:
                 del c.plain[:20]
+
+    def honest_matchers(self, tk):
+        """{entity: why} of the clients that matched token `tk` and look like honest traffic: an established client, or an address with at least BRAKE_ORDINARY requests
+        that matched no token, and nothing else that is attack-like (another token, a probe marker, an exploit label). A client that only sends the token never counts: the
+        sender of a token can make any number of such requests, and none of them is evidence of harm. Grouped by entity (an IPv6 /64 is one)."""
+        out = {}
+        for ip in sorted({ip for (ip, _), c in self.clients.items() if tk in c.tokens}):
+            ent = riskadapter._addr(ip) or ip
+            if ip in self.est:
+                out[ent] = "established"
+                continue
+            cs = [c for (i, _), c in self.clients.items() if i == ip]
+            if any(set(c.tokens) - {tk} or c.probes or c.exploit or c.suspects for c in cs):
+                continue
+            if self.ip_n.get(ip, 0) - self.ip_tok_n.get(ip, 0) >= BRAKE_ORDINARY and ent not in out:
+                out[ent] = "ordinary"
+        return out
 
     def _benign(self, typ, value):
         """The customer's `benign` entries exempt a value from the mismatch, script and fan-out traits (never from a deception or heavy signal)."""

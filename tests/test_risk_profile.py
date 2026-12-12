@@ -337,13 +337,55 @@ def test_the_brake_returns_a_block_token_to_count_when_an_established_client_mat
     assert alerts
 
 
-def test_the_brake_also_trips_on_a_wide_match_in_a_big_run(rig):
+def _brake_of(rig):
     aws, cfg, called = rig
+    try:
+        return json.loads(boto3.client("s3").get_object(Bucket=cfg.work_bucket, Key="risk/brake.json")["Body"].read())
+    except boto3.client("s3").exceptions.NoSuchKey:
+        return {}
+
+
+def ordinary(ip, n=6, t0=60):
+    return [waf_line(t0 + i, ip, "/", ua=BROWSER_UA, headers=BROWSER_HEADERS) for i in range(n)]
+
+
+def test_the_brake_does_not_trip_on_the_volume_of_requests_from_clients_that_only_send_the_token(rig):
+    """The attack on the brake: the sender of a token turns the customer's `block` off by sending it a lot, from one address or from very many (an IPv6 owner has any number)."""
     p = spol("block")
-    lines = [waf_line(60 + i % 50, f"198.51.100.{20 + i % 100}", "/", ua=BROWSER_UA, headers=BROWSER_HEADERS) for i in range(150)] + [waf_line(61 + i, "203.0.113.70", "/x", ua="MyTool/1") for i in range(5)]
+    lines = [waf_line(60 + i % 50, f"198.51.100.{20 + i % 100}", "/", ua=BROWSER_UA, headers=BROWSER_HEADERS) for i in range(150)]          # honest traffic, none of it matching
+    lines += [waf_line(61 + i % 40, "203.0.113.70", "/x", ua="MyTool/1") for i in range(800)]                                              # one address, 800 token requests
+    lines += [waf_line(70 + i % 30, f"2001:db8:{i:x}::1", "/x", ua="MyTool/1") for i in range(60)]                                         # 60 /64s that only send the token
     run(rig, lines, pol=p)
-    brake = json.loads(boto3.client("s3").get_object(Bucket=cfg.work_bucket, Key="risk/brake.json")["Body"].read())
-    assert risksignals.token_key(tok()) in brake and "matched" in brake[risksignals.token_key(tok())]["why"]
+    assert _brake_of(rig) == {}
+
+
+def test_the_brake_does_not_count_a_client_that_sends_the_token_and_something_attack_like(rig):
+    p = spol("block")
+    lines = []
+    for i in range(5):
+        lines += ordinary(f"203.0.113.{80 + i}", 6) + [waf_line(70, f"203.0.113.{80 + i}", "/x", ua="MyTool/1"), waf_line(71, f"203.0.113.{80 + i}", "/", ua="ArtEx/1.0")]
+    run(rig, lines, pol=p)
+    assert _brake_of(rig) == {}
+
+
+def test_the_brake_trips_when_several_distinct_addresses_with_ordinary_traffic_matched_it(rig):
+    p = spol("block")
+    lines = []
+    for i in range(3):
+        lines += ordinary(f"198.51.100.{30 + i}", 6) + [waf_line(70, f"198.51.100.{30 + i}", "/", ua="MyToolkit/2", headers=BROWSER_HEADERS)]
+    run(rig, lines, pol=p)
+    brake = _brake_of(rig)
+    key = risksignals.token_key(tok())
+    assert key in brake and "3 distinct addresses" in brake[key]["why"]
+
+
+def test_two_honest_looking_entities_are_not_yet_a_trip_and_one_slash_64_is_one_entity(rig):
+    p = spol("block")
+    lines = ordinary("198.51.100.30", 6) + [waf_line(70, "198.51.100.30", "/", ua="MyToolkit/2")]
+    for i in range(10):                                           # ten addresses of ONE /64 are one entity
+        lines += ordinary(f"2001:db8:aaaa:1::{i + 1:x}", 6) + [waf_line(70, f"2001:db8:aaaa:1::{i + 1:x}", "/", ua="MyToolkit/2")]
+    run(rig, lines, pol=p)
+    assert _brake_of(rig) == {}
 
 
 def test_feature_off_the_function_reads_no_signal(rig):
