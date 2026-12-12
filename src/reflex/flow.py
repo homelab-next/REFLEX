@@ -5,7 +5,7 @@ import re
 from collections import OrderedDict
 from datetime import datetime, timezone
 
-from .untrusted import is_special_address, parse_ip
+from .untrusted import is_digits, is_special_address, parse_ip
 
 # The custom format the template asks for (order is free; the header names the fields).
 FLOW_FORMAT = ("${version} ${account-id} ${interface-id} ${srcaddr} ${dstaddr} ${srcport} ${dstport} "
@@ -21,7 +21,7 @@ MAX_CANDIDATES = 200000
 
 
 def _int(v, lo=0, hi=2 ** 32):
-    if isinstance(v, str) and v.isdigit() and len(v) <= 12:
+    if is_digits(v):
         n = int(v)
         if lo <= n <= hi:
             return n

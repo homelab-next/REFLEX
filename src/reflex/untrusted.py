@@ -15,6 +15,15 @@ _SPECIAL = [ipaddress.ip_network(n) for n in (
     "::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8")]
 
 
+# What one hostile line may raise in a parser; every per-line parser catches these, counts the line as invalid and goes on.
+LINE_ERRORS = (ValueError, RecursionError, TypeError, KeyError, IndexError, AttributeError, OverflowError, UnicodeError)
+
+
+def is_digits(v, maxlen=12):
+    """True only for 1..maxlen ASCII decimal digits (str.isdigit also accepts '\u00b2', which int() refuses)."""
+    return isinstance(v, str) and 0 < len(v) <= maxlen and v.isdecimal() and v.isascii()
+
+
 def clean_text(value, maxlen=80):
     """Control characters out, length cut. Always returns a str; never raises."""
     if not isinstance(value, str):

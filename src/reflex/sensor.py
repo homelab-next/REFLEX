@@ -18,7 +18,7 @@ import re
 from collections import Counter, OrderedDict
 from datetime import datetime, timezone
 
-from .untrusted import clean_reason, clean_text, is_special_address, parse_ip
+from .untrusted import LINE_ERRORS, clean_reason, is_digits, clean_text, is_special_address, parse_ip
 
 PREFIX = "sensors/"
 ZEEK_KINDS = ("conn", "dns", "http", "ssl", "notice")
@@ -44,7 +44,7 @@ def classify(key):
 def _int(v, lo=0, hi=2 ** 31):
     if isinstance(v, bool):
         return None
-    if isinstance(v, str) and v.isdigit() and len(v) <= 12:
+    if is_digits(v):
         v = int(v)
     if isinstance(v, int) and lo <= v <= hi:
         return v
@@ -53,8 +53,10 @@ def _int(v, lo=0, hi=2 ** 31):
 
 def _epoch(v):
     try:
+        if isinstance(v, str) and not v.isascii():
+            return None
         f = float(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return int(f) if 0 < f < 4102444800 else None
 
@@ -98,7 +100,7 @@ def _json_lines(lines):
             continue
         try:
             d = json.loads(ln)
-        except ValueError:
+        except (ValueError, RecursionError):
             yield None
             continue
         yield d if isinstance(d, dict) else None
@@ -177,15 +179,23 @@ def parse_zeek(kind, d):
     return None
 
 
+def _safe(fn, *args):
+    """One hostile line may raise anything in a parser; it is then a counted bad line and the stage goes on."""
+    try:
+        return fn(*args)
+    except LINE_ERRORS:
+        return None
+
+
 def records(kind, lines):
     """Yield (record or None) for each line of one object of a known kind ('suricata' or 'zeek:<kind>')."""
     if kind == "suricata":
         for d in _json_lines(lines):
-            yield parse_suricata(d) if d is not None else None
+            yield _safe(parse_suricata, d) if d is not None else None
     else:
         zk = kind.split(":", 1)[1]
         for d in _zeek_lines(iter(lines)):
-            yield parse_zeek(zk, d) if d is not None else None
+            yield _safe(parse_zeek, zk, d) if d is not None else None
 
 
 # ---- the summary ------------------------------------------------------------------------------------------

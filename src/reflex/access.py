@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from urllib.parse import urlsplit
 
-from .untrusted import clean_text, parse_ip
+from .untrusted import LINE_ERRORS, clean_text, is_digits, parse_ip
 
 ALB_MARKER = "/elasticloadbalancing/"
 CLOUDFRONT_PREFIX = "cloudfront/"
@@ -35,7 +35,7 @@ def classify(key):
 
 
 def _status(v):
-    if isinstance(v, str) and v.isdigit() and len(v) <= 3:
+    if is_digits(v, 3):
         n = int(v)
         if 100 <= n <= 599:
             return n
@@ -54,7 +54,14 @@ def _ts_iso(s):
 
 
 def parse_alb(line):
-    """One ALB access-log line to {ts_ms, ip, method, path, status} or None."""
+    """One ALB access-log line to {ts_ms, ip, method, path, status} or None. Never raises: a hostile line is a counted bad line."""
+    try:
+        return _parse_alb(line)
+    except LINE_ERRORS:
+        return None
+
+
+def _parse_alb(line):
     if not isinstance(line, str) or len(line) > 20000:
         return None
     t = _TOKEN.findall(line)
@@ -65,8 +72,8 @@ def parse_alb(line):
     req = t[12].strip('"').split(" ")
     if ip is None or status is None or ts is None or len(req) < 2:
         return None
-    path = urlsplit(req[1]).path or "/"
-    query = urlsplit(req[1]).query
+    u = urlsplit(req[1])
+    path, query = u.path or "/", u.query
     return {"ts": ts, "ip": ip, "method": clean_text(req[0], 10), "path": clean_text(path, 200), "query": clean_text(query, 200), "status": status}
 
 
@@ -88,18 +95,25 @@ def parse_cloudfront(lines):
         if header is None or len(v) != len(header) or len(ln) > 20000:
             yield None
             continue
-        d = dict(zip(header, v))
-        ip, status = parse_ip(d["c-ip"]), _status(d["sc-status"])
         try:
-            ts = int(datetime.strptime(d["date"] + " " + d["time"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp() * 1000)
-        except ValueError:
-            ts = None
-        if ip is None or status is None or ts is None or not d["cs-uri-stem"].startswith("/"):
-            yield None
-            continue
-        q = d.get("cs-uri-query", "-")
-        yield {"ts": ts, "ip": ip, "method": clean_text(d["cs-method"], 10), "path": clean_text(d["cs-uri-stem"], 200),
-               "query": "" if q == "-" else clean_text(q, 200), "status": status}
+            rec = _cloudfront_record(header, v)
+        except LINE_ERRORS:
+            rec = None
+        yield rec
+
+
+def _cloudfront_record(header, v):
+    d = dict(zip(header, v))
+    ip, status = parse_ip(d["c-ip"]), _status(d["sc-status"])
+    try:
+        ts = int(datetime.strptime(d["date"] + " " + d["time"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp() * 1000)
+    except ValueError:
+        ts = None
+    if ip is None or status is None or ts is None or not d["cs-uri-stem"].startswith("/"):
+        return None
+    q = d.get("cs-uri-query", "-")
+    return {"ts": ts, "ip": ip, "method": clean_text(d["cs-method"], 10), "path": clean_text(d["cs-uri-stem"], 200),
+            "query": "" if q == "-" else clean_text(q, 200), "status": status}
 
 
 def records(kind, lines):
