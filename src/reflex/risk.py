@@ -292,7 +292,7 @@ def risk_run(aws: Aws, cfg: Config, event, now, store=None):
     store = store or DynamoStore(aws, cfg.risk_table)
     t0 = time.monotonic()
     out = {k: 0 for k in ("objects", "objects_stale", "objects_refused", "flow_objects", "candidates", "invalid", "future", "too_late", "folded_skipped", "written",
-                          "write_denied", "objects_missing", "new_entities_dropped", "entities_scored", "events", "episodes_opened", "episodes_dropped", "normalise_called")}
+                          "write_denied", "objects_missing", "new_entities_dropped", "entities_scored", "events", "episodes_opened", "episodes_dropped", "episodes_evicted", "episodes_flooded", "normalise_called")}
     failures = []
     recs = (event or {}).get("Records") if isinstance(event, dict) else None
     is_sqs = isinstance(recs, list) and bool(recs)
@@ -438,17 +438,45 @@ def risk_run(aws: Aws, cfg: Config, event, now, store=None):
             eps[ent] = res["episode"]
     for res in active.values():
         _persist(store, res, now, events)
-    opening = [(max(r["scores"].values()), e, r) for e, r in opening.items()]
-    keep, dropped = riskepisode.select_openings([(s, e) for s, e, _ in opening], len(open_eps), 0, lim)
-    if keep:
-        grant = store.take_budget("opens-" + hour, len(keep), lim["opens_per_hour"], now)
-        keep, dropped = keep[:grant], dropped + len(keep) - grant
-    for s, e, res in opening:
-        if e in keep:
-            _persist(store, res, now, events)
-            out["episodes_opened"] += 1
+    cands, by_ent = [], {}
+    for e, r in opening.items():
+        rcpt = r["results"][r["fired"] or "10m"]["receipt"]["observations"]
+        top = max(rcpt, key=lambda x: (x["value"], x["rule"]))["rule"] if rcpt else "?"
+        cands.append({"entity": e, "score": max(r["scores"].values()), "reserved": riskepisode.is_reserved(e, r["episode"]), "rule": top})
+        by_ent[e] = r
+    plan = riskepisode.plan_openings(cands, [{"entity": e, "score": max((ep.get("scores") or {0: 0}).values()), "reserved": riskepisode.is_reserved(e, ep)}
+                                              for e, ep in open_eps.items() if ep.get("state") != "closed"], lim)
+    keep, dropped = plan["keep"], len(plan["dropped"])
+    res_h = int(lim["opens_per_hour"] * riskepisode.RESERVE_SHARE)
+    kr, kp = [k for k in keep if k["reserved"]], [k for k in keep if not k["reserved"]]
+    gr = store.take_budget("opens-" + hour, len(kr), lim["opens_per_hour"], now) if kr else 0
+    gp = store.take_budget("opens-" + hour, len(kp), lim["opens_per_hour"] - res_h, now) if kp else 0
+    granted = kr[:gr] + kp[:gp]
+    dropped += len(keep) - len(granted)
+    th = settings["thresholds"]
+    for k in granted:
+        if k["victim"]:                               # the lowest plain open episode makes room for a higher one
+            old = open_eps[k["victim"]]
+            closed = dict(old, state="closed", severity="info", updated=now, events=old["events"] + 1)
+            rec = riskepisode.evict_record(closed, now, th)
+            store.put_episode(closed, now)
+            store.put_episode_event(closed["id"], f"{now}#close", {"activity": "close", "score": rec["score"]}, now)
+            events.append(rec)
+            vs = store.get_state(k["victim"])
+            if vs:
+                store.put_state(k["victim"], dict(vs, episode=None), now)
+            out["episodes_evicted"] += 1
+        _persist(store, by_ent[k["entity"]], now, events)
+        out["episodes_opened"] += 1
+    for rule, ents in sorted(plan["flooded"].items()):
+        out["episodes_flooded"] += len(ents)
+        alerts.emit(aws, cfg, [alerts.alert(
+            f"risk-flood-group|{rule}|{hour}", "medium", "A flood of one kind of low-value episode was grouped",
+            f"{len(ents)} entities reached the open threshold in one run on the same rule ({clean_text(rule, 40)}) and none else; the best {riskepisode.FLOOD_KEEP} opened their own episodes and the rest are this "
+            f"one event (first of them: {', '.join(clean_text(x, 50) for x in sorted(ents)[:5])}). Their observations are in the ledger. Starting values, uncalibrated.", now, "risk_flood_group",
+            {"rule": clean_text(rule, 40), "count": str(len(ents))})], now)
     out["episodes_dropped"] = dropped
-    if dropped or out["new_entities_dropped"] or out["write_denied"] or out["objects_stale"]:
+    if dropped or out["new_entities_dropped"] or out["write_denied"] or out["objects_stale"] or out["episodes_evicted"]:
         alerts.emit(aws, cfg, [alerts.alert(
             f"risk-flood|{hour}", "high", "The risk scorer dropped some of what it saw",
             f"In this hour the risk scorer left out {out['new_entities_dropped']} new entities, {out['write_denied']} observations (hourly write budget) and "

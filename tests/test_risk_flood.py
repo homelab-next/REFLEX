@@ -1,0 +1,95 @@
+"""Flood order under load (risk-design 2.2, 11; 0.4.0): the caps on open and opened episodes keep room for the episodes that matter, a higher score evicts the lowest, and
+a flood of cheap same-rule episodes is one event. Moto only; the log read is replaced by a list of observations where the test is about what happens after it."""
+import json
+
+import pytest
+
+from reflex import risk, riskadapter, riskepisode
+from synth import at
+from test_risk_function import NOW, TABLE, policy, put_log, rig, risk_events, set_policy, sqs, table      # noqa: F401 - rig is a fixture
+
+
+def cheap(i, t=10):
+    """Two ordinary observations: 50 points, enough to open a medium episode and nothing more."""
+    e = f"addr:198.51.{i // 250}.{i % 250 + 1}"
+    return [riskadapter.make_observation(e, "probing", "path scan", at(t), at(t + 5), NOW), riskadapter.make_observation(e, "path_mutation", "path mutation", at(t), at(t + 5), NOW)]
+
+
+def instance(name="i-0abc"):
+    return [riskadapter.make_observation("inst:" + name, "exploit_callback", "to 198.51.100.7:4444", at(30), at(31), NOW)]
+
+
+def decoy(i=99):
+    return [riskadapter.make_observation(f"addr:203.0.113.{i}", "decoy_hit", "/.env", at(30), at(31), NOW)]
+
+
+def go(rig, monkeypatch, obs, now=NOW):
+    aws, cfg, called = rig
+    monkeypatch.setattr(risk, "observations_from_logs", lambda *a, **k: (obs, 0))
+    return risk.risk_run(aws, cfg, sqs(cfg, [put_log(cfg, "f" + now, "x")]), now)
+
+
+def opened(aws):
+    return {e["entity"]: e for e in table(aws).open_episodes()}
+
+
+def test_cheap_episodes_do_not_keep_an_instance_or_a_decoy_episode_out(rig, monkeypatch):
+    aws, cfg, called = rig
+    set_policy(cfg, policy(max_open_episodes=10, opens_per_hour=100))
+    out = go(rig, monkeypatch, [o for i in range(10) for o in cheap(i)])
+    assert out["episodes_opened"] == 8 and out["episodes_dropped"] == 2 and len(opened(aws)) == 8          # a quarter of the room (2 of 10) is held for the kinds that matter
+    out2 = go(rig, monkeypatch, instance() + decoy() + decoy(98), at(320))
+    ents = opened(aws)
+    assert {"inst:i-0abc", "addr:203.0.113.99", "addr:203.0.113.98"} <= set(ents), sorted(ents)
+    assert out2["episodes_opened"] == 3 and out2["episodes_evicted"] == 1 and len(ents) == 10
+
+
+def test_a_plain_episode_keeps_its_place_against_a_plain_one_of_lower_or_equal_score(rig, monkeypatch):
+    aws, cfg, called = rig
+    set_policy(cfg, policy(max_open_episodes=10, opens_per_hour=100))
+    go(rig, monkeypatch, [o for i in range(10) for o in cheap(i)])
+    before = set(opened(aws))
+    out = go(rig, monkeypatch, cheap(50), at(320))
+    assert set(opened(aws)) == before and out["episodes_opened"] == 0 and out["episodes_dropped"] == 1
+
+
+def test_a_higher_score_evicts_the_lowest_plain_episode_and_says_so(rig, monkeypatch):
+    aws, cfg, called = rig
+    set_policy(cfg, policy(max_open_episodes=10, opens_per_hour=100))
+    go(rig, monkeypatch, [o for i in range(10) for o in cheap(i)])
+    hot = [riskadapter.make_observation("addr:198.51.99.9", r, "e" + r, at(30), at(31), NOW) for r in ("probing", "path_mutation", "login_pressure")]         # 81: above the cheap ones, below escalate
+    out = go(rig, monkeypatch, hot, at(320))
+    ents = opened(aws)
+    assert "addr:198.51.99.9" in ents and out["episodes_evicted"] == 1 and len(ents) == 8
+    closed = [r for r in risk_events(aws, cfg) if r["activity"] == "close" and r.get("evicted")]
+    assert len(closed) == 1 and closed[0]["severity"] == "info"
+
+
+def test_a_flood_of_cheap_same_rule_episodes_is_one_flood_event_not_hundreds(rig, monkeypatch):
+    aws, cfg, called = rig
+    set_policy(cfg, policy(max_open_episodes=200, opens_per_hour=100))
+    out = go(rig, monkeypatch, [o for i in range(60) for o in cheap(i)] + decoy())
+    ents = opened(aws)
+    assert "addr:203.0.113.99" in ents and len(ents) <= 1 + riskepisode.FLOOD_KEEP
+    assert out["episodes_flooded"] == 60 - riskepisode.FLOOD_KEEP
+    flood = [json.loads(aws.get_text(cfg.work_bucket, k)) for k, _ in aws.list_keys(cfg.work_bucket, "findings/")]
+    fl = [f for f in flood if f["type"] == "risk_flood_group"]
+    assert len(fl) == 1 and fl[0]["data"]["count"] == str(60 - riskepisode.FLOOD_KEEP)
+
+
+def test_the_hourly_opening_budget_also_keeps_room_for_the_episodes_that_matter(rig, monkeypatch):
+    aws, cfg, called = rig
+    set_policy(cfg, policy(max_open_episodes=200, opens_per_hour=8))
+    go(rig, monkeypatch, [o for i in range(5) for o in cheap(i)])                          # 5 cheap ones, under the group-flood size
+    out = go(rig, monkeypatch, [o for i in range(10, 15) for o in cheap(i)], at(320))      # 5 more cheap: only 6 of the 8 are for the plain kind
+    assert len(opened(aws)) == 6
+    go(rig, monkeypatch, decoy() + instance(), at(330))
+    assert {"addr:203.0.113.99", "inst:i-0abc"} <= set(opened(aws))
+
+
+def test_plan_function_is_pure_and_orders_reserved_first():
+    lim = {"max_open_episodes": 4, "opens_per_hour": 100}
+    c = [{"entity": "a", "score": 90, "reserved": False, "rule": "r"}, {"entity": "b", "score": 10, "reserved": True, "rule": "r"}]
+    o = [{"entity": "x", "score": 55, "reserved": False}, {"entity": "y", "score": 60, "reserved": False}, {"entity": "z", "score": 52, "reserved": False}, {"entity": "w", "score": 95, "reserved": True}]
+    p = riskepisode.plan_openings(c, o, lim)
+    assert [k["entity"] for k in p["keep"]] == ["b", "a"] and sorted(k["victim"] for k in p["keep"]) == ["x", "z"] and p["dropped"] == []

@@ -76,7 +76,7 @@ def evaluate_entity(entity, observations, now, settings, episode=None, habits=fr
             return {"scores": scores, "results": results, "episode": None, "events": [], "fired": None}
         sev = "high" if (results[w]["alone"] or any(o["class"] == "deception" for o in observations)) else "medium"
         ep = {"id": episode_id(entity, now), "entity": entity, "state": "open", "severity": sev, "opened": now, "updated": now, "last_update_event": None,
-              "quiet_since": None, "scores": scores, "window": w, "alone": bool(results[w]["alone"]), "receipt": {"tactics_seen": _tactics(results[w]), "why": why},
+              "quiet_since": None, "scores": scores, "window": w, "alone": bool(results[w]["alone"]), "receipt": {"tactics_seen": _tactics(results[w]), "why": why, "deception": any(o["class"] == "deception" for o in observations)},
               "linked": [], "incident": None, "events": 1, "calibrated": False}
         if link:
             ep["incident"], ep["linked"] = link["incident"], list(link["linked"])
@@ -127,6 +127,62 @@ def select_openings(candidates, open_count, opened_this_hour, limits):
     room = max(0, min(limits["max_open_episodes"] - open_count, limits["opens_per_hour"] - opened_this_hour))
     ordered = sorted(candidates, key=lambda c: (-c[0], c[1]))
     return [e for _, e in ordered[:room]], max(0, len(ordered) - room)
+
+
+RESERVE_SHARE = 0.25            # of the open-episode cap, and of the hourly opening budget, held for the episodes that matter most
+FLOOD_MIN = 10                  # this many plain candidates of one rule in one run are a flood
+FLOOD_KEEP = 3                  # of a flood, the best few still open an episode of their own; the rest are one flood event
+
+
+def is_reserved(entity, ep):
+    """An episode that matters most and must never be crowded out by cheap ones: an instance's, one with a deception signal (a decoy, a honeytoken), an escalated one."""
+    return entity.startswith("inst:") or ep.get("state") == "escalated" or bool((ep.get("receipt") or {}).get("deception"))
+
+
+def plan_openings(candidates, open_eps, limits):
+    """Flood order for episodes (0.4.0). `candidates`: [{entity, score, reserved, rule}] to open; `open_eps`: [{entity, score, reserved}] already open.
+    A quarter of both caps is held for the reserved kind (instance, deception, escalated). Reserved candidates go first, highest score first; when the cap is full a candidate
+    may EVICT the lowest-scoring plain open episode (a reserved one always may; a plain one only if its score is higher). More than FLOOD_MIN plain candidates of one rule
+    are a flood: the best FLOOD_KEEP compete, the rest are returned in `flooded` for one event. Returns {keep: [{entity, victim|None, reserved}], dropped: [entity],
+    flooded: {rule: [entity]}}. The caller applies the hourly budget to `keep` in order and evicts only the victims of what it granted."""
+    mx = limits["max_open_episodes"]
+    plain_cap = mx - int(mx * RESERVE_SHARE)
+    plain_open = sorted((e for e in open_eps if not e["reserved"]), key=lambda e: (e["score"], e["entity"]))
+    total = len(open_eps)
+    plain_n = len(plain_open)
+    keep, dropped, flooded = [], [], {}
+    groups = {}
+    for c in candidates:
+        if not c["reserved"]:
+            groups.setdefault(c["rule"], []).append(c)
+    flood_ids = set()
+    for rule, g in sorted(groups.items()):
+        if len(g) > FLOOD_MIN:
+            g.sort(key=lambda c: (-c["score"], c["entity"]))
+            flooded[rule] = [c["entity"] for c in g[FLOOD_KEEP:]]
+            flood_ids |= set(flooded[rule])
+    order = sorted((c for c in candidates if c["entity"] not in flood_ids), key=lambda c: (not c["reserved"], -c["score"], c["entity"]))
+    for c in order:
+        victim = None
+        if total >= mx or (not c["reserved"] and plain_n >= plain_cap):
+            if plain_open and (c["reserved"] or plain_open[0]["score"] < c["score"]) and (total >= mx or plain_n >= plain_cap):
+                victim = plain_open.pop(0)["entity"]
+                total, plain_n = total - 1, plain_n - 1
+            else:
+                dropped.append(c["entity"])
+                continue
+        keep.append({"entity": c["entity"], "victim": victim, "reserved": c["reserved"]})
+        total += 1
+        plain_n += 0 if c["reserved"] else 1
+    return {"keep": keep, "dropped": dropped, "flooded": flooded}
+
+
+def evict_record(ep, now, th):
+    """The close event of an episode a higher-scoring one pushed out (the entity may open again when there is room)."""
+    scores = ep.get("scores") or {}
+    return {"episode": ep["id"], "entity": ep["entity"], "activity": "close", "time": now, "severity": "info", "window": ep.get("window") or "10m", "score": max(scores.values(), default=0),
+            "scores": scores, "alone": bool(ep.get("alone")), "receipt": ep.get("receipt") or {}, "threshold": dict(th), "incident": ep.get("incident"), "linked": list(ep.get("linked") or []),
+            "late_minutes": 0, "first_seen": ep["opened"], "last_seen": now, "calibrated": False, "evicted": True}
 
 
 def state_row(entity, results, scores, ep, prev, now):
