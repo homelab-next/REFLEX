@@ -264,3 +264,50 @@ def test_the_old_measure_would_have_tripped_on_the_botnet():
     cfg = type("C", (), {"names": type("N", (), {"enforce_group": "example-fw-enforce"})()})()
     recs = [breaker.parse_waf_line(x) for x in blocked + decoys]
     assert all(breaker.blocked_by_product(r, cfg) for r in recs)
+
+
+# ---- v0.1.1: the WAF steps come first, and one failing step does not stop the others -------------------------------------
+def _promoted(env, monkeypatch):
+    aws, cfg = scored(env, monkeypatch, policy())
+    assert stages.apply_stage(aws, cfg, T4)["promoted"] >= 2
+    return aws, cfg
+
+
+def test_if_the_halt_parameter_cannot_be_written_the_firewall_is_still_put_back_to_count(env, monkeypatch):
+    from botocore.exceptions import ClientError
+    aws, cfg = _promoted(env, monkeypatch)
+
+    def refuse(self, name, value):
+        raise ClientError({"Error": {"Code": "ThrottlingException", "Message": "slow down"}}, "PutParameter")
+    monkeypatch.setattr(Aws, "put_parameter", refuse)
+    out = kill.kill(aws, cfg, T5)
+    assert blocking(aws, cfg) == ([], [])                                  # nothing can block
+    assert out["halted"] == 0 and any("halt" in e and "ThrottlingException" in e for e in out["errors"])
+    alerts = [json.loads(aws.get_text(cfg.work_bucket, k)) for k, _ in aws.list_keys(cfg.work_bucket, "findings/")]
+    assert any("halt" in a["desc"] and "could not" in a["desc"] for a in alerts if a["title"].startswith("Kill switch"))
+
+
+def test_the_halt_parameter_is_written_after_the_firewall_steps(env, monkeypatch):
+    aws, cfg = _promoted(env, monkeypatch)
+    order = []
+    for fn in ("update_rule_group", "update_ip_set", "put_parameter"):
+        orig = getattr(Aws, fn)
+        monkeypatch.setattr(Aws, fn, lambda self, *a, _o=orig, _f=fn, **k: order.append(_f) or _o(self, *a, **k))
+    out = kill.kill(aws, cfg, T5)
+    assert order[-1] == "put_parameter" and "put_parameter" not in order[:-1] and out["halted"] == 1 and out["errors"] == []
+
+
+def test_one_failing_firewall_step_is_reported_and_the_rest_still_run(env, monkeypatch):
+    from botocore.exceptions import ClientError
+    aws, cfg = _promoted(env, monkeypatch)
+    orig = Aws.update_ip_set
+
+    def refuse_block(self, arn, *a, **k):
+        if arn == cfg.block_set_arn:
+            raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "UpdateIPSet")
+        return orig(self, arn, *a, **k)
+    monkeypatch.setattr(Aws, "update_ip_set", refuse_block)
+    out = kill.kill(aws, cfg, T5)
+    g, _ = enforce_state(aws, cfg)
+    assert g["Rules"] == [] and all(r["Action"] == {"Count": {}} for r in shadow_rules(aws, cfg))        # the rules still went to Count and out
+    assert out["halted"] == 1 and any("block set" in e for e in out["errors"])                             # and the flag was written; the failure is reported
