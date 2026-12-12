@@ -49,6 +49,9 @@ def _times(summary, ip):
     for a in summary.get("addresses", []):
         if isinstance(a, dict) and a.get("ip") == ip and a.get("first") and a.get("last"):
             return a["first"], a["last"]
+    for a in (summary.get("access") or {}).get("addresses", []):             # an access-log row carries its own first and last time
+        if isinstance(a, dict) and a.get("ip") == ip and a.get("first") and a.get("last"):
+            return a["first"], a["last"]
     w = summary.get("window") or {}
     if w.get("start") and w.get("end"):
         return w["start"], w["end"]

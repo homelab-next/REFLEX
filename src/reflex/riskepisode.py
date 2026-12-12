@@ -51,9 +51,11 @@ def _late_minutes(obs, now):
     return int(worst // 60) if worst > 600 else 0
 
 
-def evaluate_entity(entity, observations, now, settings, episode=None, habits=frozenset()):
+def evaluate_entity(entity, observations, now, settings, episode=None, habits=frozenset(), link=None):
     """Returns {scores, results, episode, events, fired}. `episode` is the entity's current (not closed) episode dict or None; the returned `episode` is the
-    new one (or the same, updated, or a closed one) or None when nothing is open. `events` is a list of event records (see events.finding_risk)."""
+    new one (or the same, updated, or a closed one) or None when nothing is open. `events` is a list of event records (see events.finding_risk).
+    `link` ({"incident", "linked": [episode ids]}) joins this episode to another entity's (design 3.4): both carry the incident id from their first event after the join,
+    and the join escalates (a new episode opens and escalates in the same evaluation; an open one escalates, or sends an update if it already had)."""
     results = riskscore.score_all(observations, now, settings, habits)
     scores = {w: results[w]["score"] for w in results}
     th = settings["thresholds"]
@@ -66,7 +68,7 @@ def evaluate_entity(entity, observations, now, settings, episode=None, habits=fr
         live = [o for o in observations if o["rule"] in riskdata.RULES]
         return {"episode": ep["id"], "entity": entity, "activity": activity, "time": now, "severity": severity, "window": window or "10m",
                 "score": r["score"], "scores": scores, "alone": bool(r["alone"]), "receipt": r["receipt"], "threshold": dict(th),
-                "late_minutes": _late_minutes(live, now), "first_seen": min((o["first"] for o in live), default=now),
+                "incident": ep.get("incident"), "linked": list(ep.get("linked") or []), "late_minutes": _late_minutes(live, now), "first_seen": min((o["first"] for o in live), default=now),
                 "last_seen": max((o["last"] for o in live), default=now), "calibrated": False, **(extra or {})}
 
     if episode is None:
@@ -76,8 +78,10 @@ def evaluate_entity(entity, observations, now, settings, episode=None, habits=fr
         ep = {"id": episode_id(entity, now), "entity": entity, "state": "open", "severity": sev, "opened": now, "updated": now, "last_update_event": None,
               "quiet_since": None, "scores": scores, "window": w, "alone": bool(results[w]["alone"]), "receipt": {"tactics_seen": _tactics(results[w]), "why": why},
               "linked": [], "incident": None, "events": 1, "calibrated": False}
+        if link:
+            ep["incident"], ep["linked"] = link["incident"], list(link["linked"])
         events.append(record("open", ep, sev, w))
-        if max(scores.values()) >= th["escalate"]:               # "escalates in that same evaluation"
+        if link or max(scores.values()) >= th["escalate"]:               # "escalates in that same evaluation"
             ep["state"], ep["severity"], ep["events"] = "escalated", "high", 2
             events.append(record("escalate", ep, "high", w))
         return {"scores": scores, "results": results, "episode": ep, "events": events, "fired": w}
@@ -93,6 +97,14 @@ def evaluate_entity(entity, observations, now, settings, episode=None, habits=fr
         return {"scores": scores, "results": results, "episode": ep, "events": events, "fired": None}
     ep["quiet_since"] = None
     win = w or ep["window"] or "10m"
+    if link and ep.get("incident") != link["incident"]:
+        ep["incident"], ep["linked"] = link["incident"], sorted(set(ep.get("linked") or []) | set(link["linked"]))
+        act = "update" if ep["state"] == "escalated" else "escalate"
+        if act == "escalate":
+            ep["state"], ep["severity"], ep["window"] = "escalated", "high", win
+        ep["events"] += 1
+        events.append(record(act, ep, ep["severity"], win))
+        return {"scores": scores, "results": results, "episode": ep, "events": events, "fired": win}
     if ep["state"] == "open" and max(scores.values()) >= th["escalate"]:
         ep["state"], ep["severity"], ep["window"], ep["events"] = "escalated", "high", win, ep["events"] + 1
         events.append(record("escalate", ep, "high", win))

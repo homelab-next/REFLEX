@@ -53,7 +53,7 @@ def run(rig, flows=(), waf=(), alb=(), name="a", now=NOW):
         keys.append(put_log(cfg, name, "\n".join(waf) + "\n"))
     if alb:
         keys.append(put_alb(cfg, name, list(alb)))
-    return risk.risk_run(aws, cfg, sqs(cfg, keys), now)
+    return risk.risk_run(aws, cfg, sqs(cfg, keys, t=now[:-1] + ".000Z"), now)
 
 
 def rules(aws, entity):

@@ -138,6 +138,10 @@ def answer_driven(seq, error_statuses, similarity, max_gap_ms):
     return errors, follow
 
 
+def _iso_ms(ms):
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def summarise_access(recs, policy, login_paths=()):
     """recs: records (or None). Returns the bounded `access` table that is added to the WAF summary."""
     a = policy["access"]
@@ -159,7 +163,8 @@ def summarise_access(recs, policy, login_paths=()):
             if len(addr) >= CAPS["tracked_addresses"]:
                 overflow += 1
                 continue
-            e = addr[r["ip"]] = {"requests": 0, "status": Counter(), "seq": []}
+            e = addr[r["ip"]] = {"requests": 0, "status": Counter(), "seq": [], "first": r["ts"], "last": r["ts"]}
+        e["first"], e["last"] = min(e["first"], r["ts"]), max(e["last"], r["ts"])
         e["requests"] += 1
         e["status"][r["status"] // 100] += 1
         if len(e["seq"]) < CAPS["sequence"]:
@@ -175,7 +180,8 @@ def summarise_access(recs, policy, login_paths=()):
         failed_logins = sum(c.get(ip, 0) for c in login.values())
         rows.append({"ip": ip, "requests": e["requests"], "errors": errors, "followups": follow,
                      "followup_share": round(follow / errors, 3) if errors else 0.0,
-                     "status": {f"{k}xx": n for k, n in sorted(e["status"].items())}, "failed_logins": failed_logins})
+                     "status": {f"{k}xx": n for k, n in sorted(e["status"].items())}, "failed_logins": failed_logins,
+                     "first": _iso_ms(e["first"]), "last": _iso_ms(e["last"])})
     rows.sort(key=lambda x: (-x["followups"], -x["failed_logins"], -x["requests"], x["ip"]))
     login_rows = []
     for path in sorted(login):

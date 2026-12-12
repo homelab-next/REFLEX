@@ -19,7 +19,7 @@ from urllib.parse import unquote_plus
 
 from botocore.exceptions import ClientError
 
-from . import alerts, heuristics, riskbrake, logread, riskadapter, riskcluster, riskdata, riskdetect, riskepisode, riskflow, risksignals
+from . import access, alerts, heuristics, riskbrake, logread, riskadapter, riskcluster, riskdata, riskdetect, riskepisode, riskflow, risklink, risksignals
 from . import riskcontracts as rc
 from .aws_io import Aws
 from .config import Config
@@ -121,6 +121,7 @@ def _read_each(aws, cfg, keys, budget, stats):
             stats["objects_missing"] = stats.get("objects_missing", 0) + 1
 
 
+BEHAVIOUR_RULES = ("probing", "path_mutation", "feedback_probing", "block_adapt")          # behaviour that, from a client WAF let through, joins it to the instance it reached
 ESTABLISHED_KEY = "established/clients.json"          # the list the slow lane's score stage keeps (read only: the function has no log access of its own to learn it)
 JOIN_HOURS = 2                                       # how many hourly join counters a callback looks back over
 
@@ -140,6 +141,8 @@ def observations_from_logs(aws, cfg, policy, keys, budget, now, stats=None, stor
     stats = stats if stats is not None else {}
     waf_keys = [k for k in keys if WAF_MARKER in k]
     cand, skipped, joins = [], 0, []
+    flow_keys, alb_keys = [k for k in keys if FLOW_MARKER in k], [k for k in keys if ALB_MARKER in k]
+    alb_lines = list(_read_each(aws, cfg, alb_keys, budget, stats)) if alb_keys else []
     if waf_keys:
         decoys = sorted(set(policy["decoy_paths"]["suggested"]) | set(policy["decoy_paths"]["confirmed"]))
         est = _established(aws, cfg)
@@ -150,8 +153,12 @@ def observations_from_logs(aws, cfg, policy, keys, budget, now, stats=None, stor
                 col.feed(ln)
                 yield ln
         s = summarise_waf(tee(_read_each(aws, cfg, waf_keys, budget, stats)), decoys, login_paths=policy["login_paths"])
+        if alb_lines and policy["access"]["enabled"]:         # the answer codes of the same requests: what lets answer-driven probing be seen in the burst path
+            s["access"] = access.summarise_access(access.records("alb", alb_lines), policy, policy["login_paths"])
         cand, skipped = _from_summary(s, policy, now)
         more, joins, hits, meta = col.observations(now)
+        behaving = {o["entity"] for o in cand if o["rule"] in BEHAVIOUR_RULES}          # a client WAF let through whose BEHAVIOUR is flagged is joined like an exploit signal (3.4)
+        joins = list(joins) + [(inst, ent, ts) for ent in sorted(behaving) for inst, ts in meta["plain"].get(ent, [])]
         more += riskdetect.fp_fanout(col, now, est)
         cres = riskcluster.build(col, est, meta["shared"])
         more += riskcluster.observations(cres, now, lambda c: (riskdetect._iso(min(col.ipinfo[a]["first"][0] for a in c["members"])),
@@ -163,11 +170,15 @@ def observations_from_logs(aws, cfg, policy, keys, budget, now, stats=None, stor
             cand += _joins(store, joins, now, stats)
             _list_hits(store, policy, hits, now)
             _brake(aws, cfg, policy, col, now, stats)
-    flow_keys, alb_keys = [k for k in keys if FLOW_MARKER in k], [k for k in keys if ALB_MARKER in k]
+    if alb_lines and not waf_keys and policy["access"]["enabled"]:
+        # an access-log file that arrives on its own (it usually does, later than the WAF object): the answer codes alone are enough for the answer-driven rules
+        s = summarise_waf([], sorted(set(policy["decoy_paths"]["suggested"]) | set(policy["decoy_paths"]["confirmed"])), login_paths=policy["login_paths"])
+        s["access"] = access.summarise_access(access.records("alb", alb_lines), policy, policy["login_paths"])
+        cand, skipped = _from_summary(s, policy, now)
     if (flow_keys or joins) and store is not None:
         cand = list(cand) + riskflow.observe(aws, store, policy, cfg.first_seen_table, _read_each(aws, cfg, flow_keys, budget, stats), joins, now, stats)
-    if alb_keys:
-        cand = list(cand) + riskflow.large_responses(_read_each(aws, cfg, alb_keys, budget, stats), now)
+    if alb_lines:
+        cand = list(cand) + riskflow.large_responses(alb_lines, now)
     return cand, skipped
 
 
@@ -373,27 +384,48 @@ def risk_run(aws: Aws, cfg: Config, event, now, store=None):
         touched |= set(open_eps)
     else:
         touched |= {e for e in open_eps if e in by_entity}
-    events, opening = [], []
-    for e in sorted(touched):
+    events, opening, active = [], {}, {}
+
+    def score(e, ep, link=None):
         rows = _cluster_union(store, e) if e.startswith("cl:") else store.observations(e)
-        res = riskepisode.evaluate_entity(e, rows, now, settings, episode=open_eps.get(e))
-        out["entities_scored"] += 1
-        if e in member_of and open_eps.get(e) is None:
+        res = riskepisode.evaluate_entity(e, rows, now, settings, episode=ep, link=link)
+        if e in member_of and ep is None:
             res = dict(res, episode=None, events=[])          # an address that belongs to a cluster has no episode of its own: its cluster has
         if e.startswith("cl:") and res["episode"] is not None:
             info = _cluster_receipt(store, e, cluster_info, member_of)
             res["episode"]["receipt"] = dict(res["episode"].get("receipt") or {}, cluster=info)
             for rec in res["events"]:
                 rec.update(cluster=info, member_count=info["members"])
+        return res
+    for e in sorted(touched):
+        res = score(e, open_eps.get(e))
+        out["entities_scored"] += 1
         if res["episode"] is not None and open_eps.get(e) is None:
-            opening.append((max(res["scores"].values()), e, res))
+            opening[e] = res
         elif res["episode"] is not None and (res["events"] or _moved(open_eps[e], res["episode"])):
-            _persist(store, res, now, events)
+            active[e] = res
         prev = store.get_state(e)
         st = riskepisode.state_row(e, res["results"], res["scores"], res["episode"], prev, now)
         st["cluster"] = member_of.get(e, st["cluster"])
         if prev is None or st["peaks"] != prev["peaks"] or st["episode"] != prev["episode"] or st["cluster"] != prev["cluster"]:
             store.put_state(e, st, now)
+    # the join of an inbound actor to the instance it reached (design 3.4): one incident, both episodes name each other, the join escalates both. Done before anything
+    # is stored or sent, so that every event of either episode carries the incident from its first
+    eps = dict(open_eps)
+    eps.update({e: r["episode"] for e, r in {**active, **opening}.items()})
+    for inbound, inst, incident in risklink.pairs(store, eps, member_of):
+        for ent, other in ((inst, inbound), (inbound, inst)):
+            if eps[ent].get("incident") == incident:
+                continue
+            res = score(ent, open_eps.get(ent), link={"incident": incident, "linked": [eps[other]["id"]]})
+            if ent in opening:
+                opening[ent] = res
+            else:
+                active[ent] = res
+            eps[ent] = res["episode"]
+    for res in active.values():
+        _persist(store, res, now, events)
+    opening = [(max(r["scores"].values()), e, r) for e, r in opening.items()]
     keep, dropped = riskepisode.select_openings([(s, e) for s, e, _ in opening], len(open_eps), 0, lim)
     if keep:
         grant = store.take_budget("opens-" + hour, len(keep), lim["opens_per_hour"], now)

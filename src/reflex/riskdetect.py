@@ -55,7 +55,7 @@ def exploit_class(label):
 
 class Client:
     """What one (address, fingerprint) pair did in this run."""
-    __slots__ = ("n", "first", "last", "uas", "platforms", "tokens", "probes", "exploit", "mismatch", "script", "ai", "listed", "suspects", "reach")
+    __slots__ = ("n", "first", "last", "uas", "platforms", "tokens", "probes", "exploit", "mismatch", "script", "ai", "listed", "suspects", "reach", "plain")
 
     def __init__(self):
         self.n, self.first, self.last = 0, None, None
@@ -64,6 +64,7 @@ class Client:
         self.mismatch = self.script = self.ai = None
         self.listed = False
         self.reach = []                         # [(ts, host, path)] of attack requests WAF let through
+        self.plain = []                         # the same for any other request WAF let through (the last 20): joined only if the client's BEHAVIOUR is flagged (design 3.4)
 
     def merge(self, o):
         self.n += o.n
@@ -84,6 +85,7 @@ class Client:
                 setattr(self, name, v if a is None else (min(a[0], v[0]), max(a[1], v[1]), v[2] if len(v) > 2 else None))
         self.listed = self.listed or o.listed
         self.reach = (self.reach + o.reach)[:20]
+        self.plain = sorted(self.plain + o.plain)[-40:]
 
 
 class WafCollector:
@@ -257,6 +259,10 @@ class WafCollector:
         # an attack request that WAF let through (joined to the instance it reached): allowed or counted, never one WAF blocked
         if r["action"] in ("ALLOW", "COUNT") and (tok_hit or strong_hit or exp_hit) and len(c.reach) < 20:
             c.reach.append((ts, r["host"], clean_text(r["uri"].split("?", 1)[0], 100)))
+        elif r["action"] in ("ALLOW", "COUNT"):
+            c.plain.append((ts, r["host"], clean_text(r["uri"].split("?", 1)[0], 100)))
+            if len(c.plain) > 40:
+                del c.plain[:20]
 
     def _benign(self, typ, value):
         """The customer's `benign` entries exempt a value from the mismatch, script and fan-out traits (never from a deception or heavy signal)."""
@@ -280,7 +286,7 @@ class WafCollector:
     def observations(self, now):
         """(observations, joins, hits, meta). `joins`: [(instance key, inbound entity, ts)]. `hits`: customer-list entries that hit ({(type,value)}).
         `meta`: {"shared": {addr: True}, "ja4_rare": ...} for the entity step."""
-        out, joins, hits = [], [], set()
+        out, joins, hits, plain = [], [], set(), {}
         by_ip = {}
         for (ip, ja4), c in self.clients.items():
             by_ip.setdefault(ip, {})[ja4] = c
@@ -311,8 +317,11 @@ class WafCollector:
             for ts, host, path in c.reach:
                 for inst in self._instances(host, path)[:MAX_JOINS_PER_REQUEST]:
                     joins.append((inst, ent, ts))
+            for ts, host, path in c.plain[-20:]:
+                for inst in self._instances(host, path)[:MAX_JOINS_PER_REQUEST]:
+                    plain.setdefault(ent, []).append((inst, ts))
         out += self._block_adapt(now, shared)
-        return out, joins, hits, {"shared": shared}
+        return out, joins, hits, {"shared": shared, "plain": plain}
 
     def _instances(self, host, path):
         found = []

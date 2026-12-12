@@ -169,12 +169,13 @@ def fanout(events, window=BUCKET):
 
 
 def callbacks(inst_entity, reach, newdsts, probers, shared_dsts, now):
+    # newdsts: [(dst, port, start, end)]: the record covers [start, end] (a 10-minute record says only that the connection began somewhere inside it)
     """`exploit_callback` observations. reach: [(first, last)] times of `reached_by_exploit` on the instance; newdsts: [(dst, port, start)] first connections to a public
     destination this instance never had; probers: {address: payload requests it sent this instance in the last hours}. A destination that 3 or more instances first contacted in
     the same run is a deploy or an update, not a callback (design 6.2)."""
     out = []
-    for dst, port, start in newdsts:
-        near = [r for r in reach if r[0] - 60 <= start <= r[1] + CALLBACK_AFTER]
+    for dst, port, start, end in newdsts:
+        near = [r for r in reach if r[0] - 60 <= end and start <= r[1] + CALLBACK_AFTER]
         if not near or dst in shared_dsts:
             continue
         prober = probers.get(dst, 0) >= PROBER_REQUESTS
@@ -321,7 +322,7 @@ def observe(aws, store, policy, first_seen_table, lines, joins, now, stats):
                 fs = view.seen_at(row, o["dst"], o["port"])
                 if fs is False or (fs is not None and _epoch(fs) < o["start"] - 60):
                     continue
-                store.add_counter(ent, f"nd#{o['start']:010d}#{o['dst']}|{o['port']}", {"n": 1}, _part(sid, o["dst"], o["port"], o["start"]), now, retention_days=2)
+                store.add_counter(ent, f"nd#{o['start']:010d}#{o['dst']}|{o['port']}", {"n": 1, "dur": max(0, o["end"] - o["start"])}, _part(sid, o["dst"], o["port"], o["start"]), now, retention_days=2)
                 writes += 1
         out += _callbacks(ent, sid, s, reach_run.get(sid, []), store, now)
     for sid in sorted(set(reach_run) - set(inst)):          # an exploit signal reached an instance with no flow in this run: a callback seen earlier may now be tied to it
@@ -392,10 +393,10 @@ def _callbacks(ent, sid, s, reach_run, store, now):
         if who.startswith("addr:") and "#" not in who:
             probers[who[5:]] += int(c.get("n", 0))
     news = []
-    for sk, _ in store.counters(ent, "nd#", 50):
+    for sk, c in store.counters(ent, "nd#", 50):
         t, dp = sk[3:].split("#", 1)
         dst, port = dp.rsplit("|", 1)
-        news.append((dst, int(port), int(t)))
+        news.append((dst, int(port), int(t), int(t) + int(c.get("dur", 0))))
     out = callbacks(ent, reach, news, probers, set(), now) if reach else []
     out += callback_to_prober(ent, [(o["dst"], o["port"], o["start"]) for o in s["out"] if o["opener"]], probers, now)
     return out
