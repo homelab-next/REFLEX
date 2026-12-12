@@ -4,6 +4,7 @@ import copy
 import json
 import re
 
+from . import riskdata
 from .untrusted import clean_text, parse_network
 
 # ---- proposal -------------------------------------------------------------
@@ -219,6 +220,15 @@ def default_policy():
         "access": {"enabled": False, "failed_statuses": [401, 403], "error_statuses": [403, 404, 500, 502, 503]},   # the join with ALB or CloudFront access logs (answer codes): off until the customer says so
         "sensors": {"enabled": False, "max_findings_per_run": 20},       # the optional sensor module (Suricata eve.json, Zeek logs under sensors/): off until the customer says so
         "decoy_response": "not_found",
+        # risk scoring (docs/risk-design.md): OFF until the customer says so here AND installs the template parameter `Risk`. `observe`: observations, scores,
+        # episodes and findings; nothing is proposed, nothing is blocked (a risk score only proposes, and in this version it does not even do that).
+        # Every number is a starting value, uncalibrated.
+        "risk": {"mode": "off", "episodes_per_week": 3,
+                 "thresholds": dict(riskdata.THRESHOLDS), "caps": dict(riskdata.CAPS),
+                 "half_life_hours": {w: v["half_life_hours"] for w, v in riskdata.WINDOWS.items() if v["half_life_hours"]},
+                 "write_budget_per_hour": riskdata.LIMITS["write_budget_per_hour"], "max_open_episodes": riskdata.LIMITS["max_open_episodes"],
+                 "opens_per_hour": riskdata.LIMITS["opens_per_hour"], "max_new_entities_per_run": riskdata.LIMITS["max_new_entities_per_run"],
+                 "max_queue_age_minutes": riskdata.LIMITS["max_queue_age_minutes"], "points": {}},
         # the fast lane (design section 19, added 2026-12-12): a reflex with three fixed triggers; OFF until the customer says so.
         # mode: off, observe (records "would have blocked, N seconds after the request") or enforce (still needs the policy mode `enforce`)
         "fast_lane": {"mode": "off", "max_age_seconds": 300, "decoy": True, "guardduty": True, "honeytoken": True,
@@ -251,7 +261,7 @@ _POLICY_SHAPE = {
     "proxy_list": list, "protected_paths": list, "decoy_paths": dict, "thresholds": dict,
     "caps": dict, "widest_range_v4_prefix": int, "shadow": dict, "scoring": dict,
     "expiry": dict, "first_seen": dict, "model_limits": dict, "autonomy": dict,
-    "decoy_response": str, "fast_lane": dict, "inline": dict, "egress_enforcement": str, "approval_link": dict, "graph": dict, "sensors": dict, "access": dict, "breaker": dict, "alerts": dict, "login_paths": list, "login": dict, "guardduty": dict, "heartbeat": dict,
+    "decoy_response": str, "risk": dict, "fast_lane": dict, "inline": dict, "egress_enforcement": str, "approval_link": dict, "graph": dict, "sensors": dict, "access": dict, "breaker": dict, "alerts": dict, "login_paths": list, "login": dict, "guardduty": dict, "heartbeat": dict,
     "log_quality": dict,
 }
 
@@ -363,10 +373,62 @@ def check_policy(doc):
         if isinstance(al.get("max_unsigned_per_ip_per_minute"), (int, float)) and not isinstance(al.get("max_unsigned_per_ip_per_minute"), bool) and not 1 <= al["max_unsigned_per_ip_per_minute"] <= 600:
             e.append("approval_link.max_unsigned_per_ip_per_minute must be 1..600")
     e += _check_fast_lane(doc)
+    e += _check_risk(doc)
     if doc.get("decoy_response", "not_found") not in ("not_found", "inert_page"):
         e.append("decoy_response must be not_found or inert_page")
     if isinstance(doc.get("widest_range_v4_prefix"), int) and not 24 <= doc["widest_range_v4_prefix"] <= 32:
         e.append("widest_range_v4_prefix must be 24..32")
+    return e
+
+
+def _num(v, lo, hi):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and lo <= v <= hi
+
+
+def _check_risk(doc):
+    """The `risk` section. A nested table is checked key by key; `propose` is refused (nothing in this version proposes from a score)."""
+    r = doc.get("risk")
+    if not isinstance(r, dict):
+        return []
+    base = default_policy()["risk"]
+    e = []
+    for k in r:
+        if k not in base:
+            e.append(f"unknown key risk.{k}")
+    m = r.get("mode", "off")
+    if m == "propose":
+        e.append("risk.mode propose is not built in this version: a risk score does not propose yet (use off or observe)")
+    elif m not in ("off", "observe"):
+        e.append("risk.mode must be off or observe")
+    for k, lo, hi in (("episodes_per_week", 1, 100), ("write_budget_per_hour", 1, 1_000_000), ("max_open_episodes", 1, 10_000), ("opens_per_hour", 1, 1000),
+                      ("max_new_entities_per_run", 1, 10_000), ("max_queue_age_minutes", 1, 1440)):
+        if k in r and not _num(r[k], lo, hi):
+            e.append(f"risk.{k} must be a number from {lo} to {hi}")
+    t = r.get("thresholds")
+    if t is not None:
+        if not (isinstance(t, dict) and set(t) <= {"open", "escalate"}):
+            e.append("risk.thresholds keys are open and escalate")
+        else:
+            op, es = t.get("open", riskdata.THRESHOLDS["open"]), t.get("escalate", riskdata.THRESHOLDS["escalate"])
+            if not _num(op, 40, 200) or not _num(es, 40, 400) or (_num(op, 40, 200) and _num(es, 40, 400) and es < op + 20):
+                e.append("risk.thresholds.open must be 40..200 and escalate at least open + 20 (at most 400): a lower open could let one observation open an episode")
+    c = r.get("caps")
+    if c is not None:
+        if not (isinstance(c, dict) and set(c) <= set(riskdata.CAPS) and all(_num(v, 1, 500) for v in c.values())):
+            e.append(f"risk.caps keys are {sorted(riskdata.CAPS)}, each 1..500")
+    h = r.get("half_life_hours")
+    if h is not None and not (isinstance(h, dict) and set(h) <= {"24h", "7d"} and all(_num(v, 1, 720) for v in h.values())):
+        e.append("risk.half_life_hours keys are 24h and 7d, each 1..720")
+    p = r.get("points")
+    if p is not None:
+        if not (isinstance(p, dict) and len(p) <= 100):
+            e.append("risk.points must be an object of rule name to points")
+        else:
+            for k, v in p.items():
+                if k not in riskdata.RULES:
+                    e.append(f"risk.points names an unknown rule {clean_text(k, 40)!r}")
+                elif not _num(v, 0, 100):
+                    e.append(f"risk.points.{k} must be 0..100 (it is cut to the rule's shipped maximum)")
     return e
 
 
