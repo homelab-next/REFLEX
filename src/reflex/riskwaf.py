@@ -14,9 +14,67 @@ NOT_BROWSER = re.compile(r"(?i)(bot|spider|crawl|slurp|fetch|monitor|check|scan|
 PLATFORMS = (("windows", "windows"), ("macintosh", "mac"), ("mac os x", "mac"), ("iphone", "ios"), ("ipad", "ios"), ("android", "android"), ("linux", "linux"), ("x11", "linux"))
 
 
-def parse(line):
-    if not isinstance(line, str) or not line.strip() or len(line) > MAX_LINE:
+MAX_UA = 4096                    # the user agent is scanned this far (a name pushed past 500 characters by padding is still found)
+MAX_URI = 8192                   # the path, and the query, likewise (was 2000)
+MAX_HEADERS = 1000               # headers whose NAMES are read (was 200: a marker header put after 200 others was missed)
+MAX_BIG = 1_000_000              # the reader cuts a line here
+_RE_IP = re.compile(r'"clientIp"\s*:\s*"([0-9a-fA-F:.]{2,45})"')
+_RE_TS = re.compile(r'"timestamp"\s*:\s*(\d{1,16})')
+_RE_ACTION = re.compile(r'"action"\s*:\s*"([A-Z]{3,12})"')
+_RE_UA = re.compile(r'"name"\s*:\s*"(?i:user-agent)"\s*,\s*"value"\s*:\s*"((?:[^"\\]|\\.){0,%d})' % MAX_UA)
+_RE_URI = re.compile(r'"uri"\s*:\s*"((?:[^"\\]|\\.){0,%d})' % MAX_URI)
+_RE_ARGS = re.compile(r'"args"\s*:\s*"((?:[^"\\]|\\.){0,%d})' % MAX_URI)
+_RE_LABEL = re.compile(r'"name"\s*:\s*"(awswaf:[^"\\]{1,120})"')
+_RE_HDRNAME = re.compile(r'"name"\s*:\s*"([A-Za-z0-9_.-]{1,40})"')
+_RE_METHOD = re.compile(r'"httpMethod"\s*:\s*"([A-Za-z]{1,10})"')
+_RE_HOST = re.compile(r'"name"\s*:\s*"(?i:host)"\s*,\s*"value"\s*:\s*"([^"\\]{0,100})"')
+
+
+def _unesc(v):
+    try:
+        return json.loads('"' + v + '"')
+    except ValueError:
+        return v
+
+
+def _salvage(line):
+    """A line that is over the limit and cannot be parsed whole (cut by the reader, or too many of them already read): the fields that can still be found by pattern, in the
+    bounded prefix that holds them. It yields the address, the action, the user agent, the path and query, the managed-rule labels and the header names that occur: enough for the
+    token and marker checks. Never raises."""
+    m = _RE_IP.search(line)
+    ip = parse_ip(m.group(1)) if m else None
+    if ip is None:
         return None
+    t = _RE_TS.search(line)
+    ts = int(t.group(1)) if t else None
+    if ts is None:
+        return None
+    a = _RE_ACTION.search(line)
+    ua, uri, args = _RE_UA.search(line), _RE_URI.search(line), _RE_ARGS.search(line)
+    labels = [clean_text(x, 120) for x in dict.fromkeys(_RE_LABEL.findall(line))][:30]
+    names = {n.lower() for n in _RE_HDRNAME.findall(line[:MAX_BIG])[:MAX_HEADERS]}
+    host, meth = _RE_HOST.search(line), _RE_METHOD.search(line)
+    return _shape(ts // 1000 if ts > 10 ** 11 else ts, ip, _unesc(uri.group(1)) if uri else "/", _unesc(args.group(1)) if args else "", meth.group(1) if meth else "",
+                  host.group(1) if host else "", _unesc(ua.group(1)) if ua else "", "", a.group(1) if a else None, None, None, labels, names, "", True, True)
+
+
+def _shape(ts, ip, uri, args, method, host, ua, ctype, action, j4, j3, labels, names, auth, oversized, salvaged=False):
+    action = action if action in ("ALLOW", "BLOCK", "COUNT", "CAPTCHA", "CHALLENGE") else "OTHER"
+    return {"ts": ts, "ip": ip, "uri": uri[:MAX_URI], "args": args[:MAX_URI] if isinstance(args, str) else "", "method": clean_text(method, 10).upper(),
+            "host": clean_text(host, 100).lower(), "ua": ua[:MAX_UA], "ctype": clean_text(ctype, 60).lower().split(";")[0], "action": action,
+            "ja4": j4 if isinstance(j4, str) and 0 < len(j4) <= 64 else None, "ja3": j3 if isinstance(j3, str) and 0 < len(j3) <= 64 else None, "labels": labels, "headers": names,
+            "auth": auth[:300], "browser_headers": any(n.startswith(("sec-fetch-", "sec-ch-ua")) or n in ("accept-language", "referer") for n in names),
+            "oversized": oversized, "salvaged": salvaged}
+
+
+def parse(line, allow_big=True):
+    """One WAF line as the fields the burst rules need, or None. A line over MAX_LINE is not thrown away (padding must not hide a name): it is parsed whole while `allow_big`
+    (the collector bounds how many), else, or when it cannot be parsed (the reader cut it), the fields are found by pattern (`_salvage`). `oversized` says it was over the limit."""
+    if not isinstance(line, str) or not line.strip():
+        return None
+    big = len(line) > MAX_LINE
+    if big and not allow_big:
+        return _salvage(line[:MAX_BIG])
     try:
         d = json.loads(line)
         req = d["httpRequest"]
@@ -28,25 +86,21 @@ def parse(line):
         if not isinstance(uri, str):
             return None
         hdr, names = {}, set()
-        for h in (req.get("headers") or [])[:200]:
+        for h in (req.get("headers") or [])[:MAX_HEADERS]:
             if not isinstance(h, dict):
                 continue
             n = str(h.get("name", "")).lower()[:60]
             if _NAME_RE.match(n):
                 names.add(n)
-                hdr.setdefault(n, str(h.get("value", ""))[:500])
+                hdr.setdefault(n, str(h.get("value", ""))[:MAX_UA if n == "user-agent" else 500])
         labels = []
         for lb in (d.get("labels") or [])[:30]:
             if isinstance(lb, dict) and isinstance(lb.get("name"), str):
                 labels.append(clean_text(lb["name"], 120))
-        action = d.get("action") if d.get("action") in ("ALLOW", "BLOCK", "COUNT", "CAPTCHA", "CHALLENGE") else "OTHER"
-        j4, j3 = d.get("ja4Fingerprint"), d.get("ja3Fingerprint")
-        return {"ts": ts // 1000, "ip": ip, "uri": uri[:2000], "args": args[:2000] if isinstance(args, str) else "", "method": clean_text(req.get("httpMethod"), 10).upper(),
-                "host": clean_text(hdr.get("host", ""), 100).lower(), "ua": hdr.get("user-agent", ""), "ctype": clean_text(hdr.get("content-type", ""), 60).lower().split(";")[0],
-                "action": action, "ja4": j4 if isinstance(j4, str) and 0 < len(j4) <= 64 else None, "ja3": j3 if isinstance(j3, str) and 0 < len(j3) <= 64 else None, "labels": labels, "headers": names,
-                "auth": hdr.get("authorization", "")[:300], "browser_headers": any(n.startswith(("sec-fetch-", "sec-ch-ua")) or n in ("accept-language", "referer") for n in names)}
+        return _shape(ts // 1000, ip, uri, args if isinstance(args, str) else "", req.get("httpMethod"), hdr.get("host", ""), hdr.get("user-agent", ""), hdr.get("content-type", ""),
+                      d.get("action"), d.get("ja4Fingerprint"), d.get("ja3Fingerprint"), labels, names, hdr.get("authorization", ""), big)
     except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
-        return None
+        return _salvage(line) if big else None
 
 
 def arg_names(args, limit=30):

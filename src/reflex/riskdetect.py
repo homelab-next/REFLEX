@@ -23,6 +23,7 @@ MAX_ROUTE_KEYS = 3000
 MAX_ROUTE_EVENTS = 40
 MAX_JOINS_PER_REQUEST = 10
 SHARED_FINGERPRINTS = 8                         # distinct fingerprints from one address that make it "shared" (design 3.1)
+MAX_BIG_LINES = 200                             # lines over the size limit that are parsed whole in one run; further ones are read by pattern
 BRAKE_ORDINARY = 5                              # requests an address must send that match no token before it counts as honest traffic for the brake
 BRAKE_MIN_ADDRS = 3                             # distinct honest-looking entities (an established client alone is enough) before a token's block is taken away
 COMBO_WINDOW = 600
@@ -116,7 +117,7 @@ class WafCollector:
         self.ipinfo = {}                        # ip -> what the cluster links read (design 3.2); bounded like the clients
         self.token_hits, self.token_est = {}, {}            # per token: requests that matched, established addresses that matched (the brake reads them)
         self.ip_n, self.ip_tok_n = {}, {}                   # per address: requests, and those that matched any token (the brake needs the ordinary rest)
-        self.stats = {"waf_lines": 0, "waf_unreadable": 0, "clients_dropped": 0, "clients_evicted": 0, "interesting_dropped": 0, "listed_skipped": 0, "routes_dropped": 0}
+        self.stats = {"waf_lines": 0, "waf_unreadable": 0, "oversized": 0, "oversized_salvaged": 0, "clients_dropped": 0, "clients_evicted": 0, "interesting_dropped": 0, "listed_skipped": 0, "routes_dropped": 0}
         self._listed_cache, self._proxy_cache = {}, {}
         self.max_clients = MAX_CLIENTS
 
@@ -212,7 +213,10 @@ class WafCollector:
 
     # ---- one line -------------------------------------------------------------------------------------------------------
     def feed(self, line):
-        r = riskwaf.parse(line)
+        r = riskwaf.parse(line, allow_big=self.stats["oversized"] - self.stats["oversized_salvaged"] < MAX_BIG_LINES)
+        if r is not None and r["oversized"]:
+            self.stats["oversized"] += 1
+            self.stats["oversized_salvaged"] += 1 if r["salvaged"] else 0
         if r is None:
             self.stats["waf_unreadable"] += 1
             return
