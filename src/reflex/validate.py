@@ -60,6 +60,11 @@ def _evidence_for_address(p, net, ctx):
     if ("addresses", ip) in rows:
         if any(a["ip"] == ip and a["requests"] >= floor for a in s["addresses"]):
             return True
+    t_ = ctx.policy["thresholds"]
+    if ("access", ip) in rows:      # the access-log join: the row must be there AND show what is claimed (answer-driven follow-ups or failed logins)
+        for a in s.get("access", {}).get("addresses", []):
+            if a["ip"] == ip and a["requests"] >= floor and (a["followups"] >= t_["feedback_min_followups"] or a["failed_logins"] >= t_["failed_logins_per_address"]):
+                return True
     confirmed = set(ctx.policy["decoy_paths"]["confirmed"])
     for t, k in rows:
         if t == "decoy_hits":

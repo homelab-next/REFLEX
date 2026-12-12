@@ -533,7 +533,7 @@ The principle: **one role per function, and the function that talks to the model
 
 | Role | May | May not |
 |---|---|---|
-| **summarise** | read the log bucket (WAF logs, flow logs, and sensor logs where that module is on); write summaries to the work bucket | anything else |
+| **summarise** | read the log bucket (WAF logs, flow logs, and sensor logs and ALB or CloudFront access logs where those modules are on); write summaries to the work bucket | anything else |
 | **first-seen** | read flow summaries (and, where the sensor module is on, sensor summaries); conditional writes, reads and key queries (`dynamodb:Query`, on that table only, for the "how many machines contacted this destination" count) on the first-seen table; write findings | any firewall or network action; call Bedrock |
 | **propose** | read summaries; call the Bedrock models named at install (one at level 1; Haiku plus the optional escalation model at level 2); write proposals to the ledger. At level 2 every agent in the graph runs inside this one function under this one role | any WAF, NACL or Network Firewall action; read raw logs; any other AWS call. No agent is given a tool |
 | **nacl-apply** (optional module, v1.1) | add and remove entries in the NACLs the customer names, in the product's reserved rule numbers | anything else. **Check:** IAM can limit this to named NACLs but, as I know it, not to a range of rule numbers, so the reserved range is kept by fixed code and by the person's approval, not by IAM. This is weaker than the WAF fence and the install page says so |

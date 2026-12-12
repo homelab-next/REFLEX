@@ -174,7 +174,75 @@ def login_pressure(summary, policy, now):
     return out
 
 
-HEURISTICS = (decoy_hit, loud_address, probing, path_mutation, rotating_actor, login_pressure)
+def feedback_probing(summary, policy, now):
+    """Answer-driven probing (needs the access-log join): after answers that said no (403, 404, 500...), the very next request was a different
+    one and a small edit of the failed one, again and again, quickly. A word-list scanner moves on to an unrelated word; a client that reads the
+    answers edits what it just sent. The address goes in the watch set."""
+    t = policy["thresholds"]
+    out = []
+    for a in (summary.get("access") or {}).get("addresses", []):
+        if a["errors"] >= t["feedback_min_errors"] and a["followups"] >= t["feedback_min_followups"] and a["followup_share"] >= t["feedback_min_share"]:
+            out.append(make("watch_address", {"address": _host(a["ip"])},
+                            f"After {a['errors']} answers that said no, this address followed {a['followups']} of them straight away with a small edit "
+                            "of the request that had failed (answer-driven probing).", "feedback_probing", [{"table": "access", "key": a["ip"]}], now))
+    return out
+
+
+def failed_logins(summary, policy, now):
+    """One address failed to log in (the login answers the customer listed as failures: 401 and 403 by default) more than N times in the window."""
+    n = policy["thresholds"]["failed_logins_per_address"]
+    out = []
+    for a in (summary.get("access") or {}).get("addresses", []):
+        if a["failed_logins"] >= n:
+            out.append(make("watch_address", {"address": _host(a["ip"])},
+                            f"This address failed to log in {a['failed_logins']} times in one window (threshold {n}).", "failed_logins",
+                            [{"table": "access", "key": a["ip"]}], now))
+    return out
+
+
+def stuffing_paths(summary, policy):
+    """Login paths with many addresses failing a few times each: (login row, covered actor or None)."""
+    t = policy["thresholds"]
+    out = []
+    for r in (summary.get("access") or {}).get("login", []):
+        if r["quiet_addresses"] >= t["stuffing_min_addresses"] and r["quiet_failures"] >= t["stuffing_min_failures"]:
+            mine = set(r["address_list"])
+            actor = next((a for a in summary["actors"] if a.get("top_prefix") == r["path"] and a["requests"] >= policy["thresholds"]["evidence_floor_requests"]
+                          and len(mine & set(a.get("address_list", []))) * 2 >= len(mine)), None)
+            out.append((r, actor))
+    return out
+
+
+def credential_stuffing(summary, policy, now):
+    """Many addresses, one login path, a few failures each. No address is loud, so none is proposed. If one TLS fingerprint accounts for the
+    failing addresses (and is concentrated on that path), a rate limit counted by the fingerprint and the path is proposed (it waits for a person,
+    like every fingerprint limit); otherwise it is an alert only (access_alerts)."""
+    t = policy["thresholds"]
+    out = []
+    for r, actor in stuffing_paths(summary, policy):
+        if actor:
+            out.append(make("rate_limit", _rate(r["path"], actor["key_type"] + "_path", t),
+                            f"{r['quiet_addresses']} addresses failed to log in {r['quiet_failures']} times together, at most {t['stuffing_max_per_address']} each, and one client fingerprint "
+                            "is behind them (credential stuffing); limit it by fingerprint and path.", "credential_stuffing",
+                            [{"table": "actors", "key": actor["key"]}], now))
+    return out
+
+
+def access_alerts(summary, policy, now):
+    """Alerts (findings, no rule) for credential stuffing that has no fingerprint to limit by. Built from fixed words and numbers."""
+    t = policy["thresholds"]
+    out = []
+    for r, actor in stuffing_paths(summary, policy):
+        if not actor:
+            out.append({"key": f"credential-stuffing|{r['path']}|{now[:13]}", "time": now, "severity": "medium",
+                        "title": "Possible credential stuffing on a login path",
+                        "desc": f"{r['quiet_addresses']} addresses failed to log in {r['quiet_failures']} times in one window, at most {t['stuffing_max_per_address']} each. No one client fingerprint "
+                                "explains them, so no rule is proposed.", "type": "credential_stuffing", "category": "detection",
+                        "data": {"addresses": str(r["quiet_addresses"]), "failures": str(r["quiet_failures"])}})
+    return out
+
+
+HEURISTICS = (decoy_hit, loud_address, probing, path_mutation, rotating_actor, login_pressure, feedback_probing, failed_logins, credential_stuffing)
 
 
 def propose(summary, policy, now, guardduty=()):

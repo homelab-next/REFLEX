@@ -12,7 +12,8 @@ SEVERITY = {"unknown": 0, "info": 1, "low": 2, "medium": 3, "high": 4, "critical
 CLASSES = {"detection_finding": (2004, "Detection Finding", 2, "Findings"),
            "entity_management": (3004, "Entity Management", 3, "Identity & Access Management")}
 HEURISTIC_SEVERITY = {"decoy_hit": "medium", "probing": "medium", "loud_address": "low",
-                      "path_mutation": "medium", "rotating_actor": "medium"}
+                      "path_mutation": "medium", "rotating_actor": "medium",
+                      "feedback_probing": "medium", "failed_logins": "medium", "credential_stuffing": "medium"}
 STATE_ACTIVITY = {"shadow": (1, "Create"), "scored": (3, "Update"), "discarded": (4, "Delete"),
                   "promoted": (3, "Update"), "expired": (4, "Delete"), "rolled_back": (3, "Update"), "waiting": (3, "Update"),
                   "approved": (3, "Update"), "refused": (3, "Update"),

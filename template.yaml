@@ -677,7 +677,7 @@ Resources:
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              - {Sid: ReadLogsAndSensorLogs, Effect: Allow, Action: "s3:GetObject", Resource: [!Sub "${LogBucket.Arn}/AWSLogs/*", !Sub "${LogBucket.Arn}/sensors/*"]}
+              - {Sid: ReadLogsSensorLogsAndAccessLogs, Effect: Allow, Action: "s3:GetObject", Resource: [!Sub "${LogBucket.Arn}/AWSLogs/*", !Sub "${LogBucket.Arn}/sensors/*", !Sub "${LogBucket.Arn}/cloudfront/*"]}
               - {Sid: ListLogs, Effect: Allow, Action: "s3:ListBucket", Resource: !GetAtt LogBucket.Arn}
               - {Sid: WriteSummaries, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/summaries/*"}
               - {Sid: ReadPolicy, Effect: Allow, Action: "ssm:GetParameter", Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy"}

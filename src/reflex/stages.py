@@ -9,7 +9,7 @@ from . import apply as apply_mod
 from . import enforce
 from . import events as ev
 from . import first_seen as fs
-from . import agent, alerts, graph, guardduty, heuristics, logread, sensor, validate as val
+from . import access, agent, alerts, graph, guardduty, heuristics, logread, sensor, validate as val
 from . import connectors as conn
 from . import rulebuilder as rb
 from .aws_io import Aws
@@ -43,6 +43,21 @@ def _recent_summaries(aws, cfg, kind, since_dt):
 _write_state = apply_mod.write_state
 
 
+def summarise_access_logs(aws, cfg, since, budget, policy):
+    """The join with ALB and CloudFront access logs (optional): the answer codes the WAF logs lack, as a bounded table that goes into the WAF summary."""
+    budget.start()
+
+    def recs():
+        yield from access.records("alb", _read_lines(aws, cfg, since, access.ALB_MARKER, budget=budget))
+        keys = [k for k, _ in aws.list_keys(cfg.log_bucket, access.CLOUDFRONT_PREFIX, since, cfg.max_log_objects)]
+        for i, k in enumerate(keys):
+            if budget.hit():
+                budget.objects_skipped += len(keys) - i
+                return
+            yield from access.records("cloudfront", logread.read_lines(aws, cfg.log_bucket, [k], budget))
+    return access.summarise_access(recs(), policy, policy["login_paths"])
+
+
 def summarise_sensors(aws, cfg, since, budget, policy):
     """The optional sensor module: each object under sensors/ is read by the kind its NAME says (never by its content), under the
     same budget as the other logs. An object whose name says nothing is skipped and counted."""
@@ -69,6 +84,10 @@ def summarise(aws, cfg, now):
     wb, fb = logread.Budget(), logread.Budget()
     waf = summarise_waf(_read_lines(aws, cfg, since, "/WAFLogs/", budget=wb), decoys, login_paths=policy["login_paths"])
     flow = summarise_flow(_read_lines(aws, cfg, since, "/vpcflowlogs/", budget=fb), policy, now)
+    ab, access_requests = logread.Budget(), 0
+    if policy["access"]["enabled"]:
+        waf["access"] = summarise_access_logs(aws, cfg, since, ab, policy)           # the join: one summary holds both views of the same requests
+        access_requests = waf["access"]["totals"]["requests"]
     sb, sensor_rows = logread.Budget(), 0
     if policy["sensors"]["enabled"]:
         ssum = summarise_sensors(aws, cfg, since, sb, policy)
@@ -76,7 +95,7 @@ def summarise(aws, cfg, now):
         flow["outbound"] = sorted(flow["outbound"] + ssum["outbound"], key=lambda r: (r["first_ts"], r["source"], r["destination"], r["port"]))
         sensor_rows = len(ssum["outbound"])
     alerts.emit(aws, cfg, [e for e in (logread.budget_event(wb, "WAF summary", now), logread.budget_event(fb, "flow summary", now),
-                                       logread.budget_event(sb, "sensor summary", now)) if e], now)
+                                       logread.budget_event(sb, "sensor summary", now), logread.budget_event(ab, "access-log summary", now)) if e], now)
     aws.put_object(cfg.work_bucket, f"summaries/waf/{now}.json", json.dumps(waf))
     aws.put_object(cfg.work_bucket, f"summaries/flow/{now}.json", json.dumps(flow))
     t = waf["totals"]
@@ -90,7 +109,7 @@ def summarise(aws, cfg, now):
             f"{t['invalid_lines']} of {lines} WAF log lines in this window were unreadable and {t['oversized_lines']} were over the size limit "
             f"(kept, with their long fields cut). Padding requests to hide them is a known evasion; look at the source.", now, "log_quality",
             {"unusable": str(round(share * 100)), "invalid": str(t["invalid_lines"]), "oversized": str(t["oversized_lines"])})], now)
-    return {"waf_requests": t["requests"], "flow_rows": len(flow["outbound"]), "sensor_rows": sensor_rows, "sensor_budget_hit": int(bool(sb.reason)), "waf_invalid_lines": t["invalid_lines"],
+    return {"waf_requests": t["requests"], "flow_rows": len(flow["outbound"]), "sensor_rows": sensor_rows, "sensor_budget_hit": int(bool(sb.reason)), "access_requests": access_requests, "access_budget_hit": int(bool(ab.reason)), "waf_invalid_lines": t["invalid_lines"],
             "waf_oversized_lines": t["oversized_lines"], "waf_unusable_share_pct": round(share * 100),
             "waf_budget_hit": int(bool(wb.reason)), "flow_budget_hit": int(bool(fb.reason))}
 
@@ -191,6 +210,7 @@ def propose(aws, cfg, now, invoke=None, usage=None, escalate_invoke=None):
     n = 0
     for key, summary in _recent_summaries(aws, cfg, "waf", _dt(now) - timedelta(minutes=cfg.window_minutes)):
         proposals = heuristics.propose(summary, policy, now, gd)
+        alerts.emit(aws, cfg, heuristics.access_alerts(summary, policy, now), now)
         if level:
             if level == 2:
                 extra, events = graph.propose(summary, policy, now, proposals, invoke, cfg.model_id, usage, esc)

@@ -14,6 +14,7 @@ Everything here is invented. Accounts are AWS's documentation account `111122223
 | `waf_after_shadow.jsonl` | traffic half an hour later, for the shadow score |
 | `flow_*.log` | VPC Flow Logs in the custom format, header line first |
 | `sensors/` | step 18: invented Suricata `eve.json` and Zeek `conn` (tab-separated and JSON), `dns`, `http`, `ssl`, `notice` logs, plus a hostile `eve-hostile.json`; `make_sensor_fixtures.py` regenerates them. Field names are from memory of the Suricata and Zeek documentation (**check**) |
+| `access/` | step 20: an invented ALB access log (a feedback prober, a word-list scanner, an address failing logins, ten stuffing addresses, honest browsing), a CloudFront standard log and a hostile file of each; `make_access_fixtures.py` regenerates them. ALB field order and the CloudFront `#Fields:` names are from memory of the AWS documentation (**check**) |
 | `guardduty_finding.json`, `guardduty_inbound.json`, `guardduty_unusual_port.json` | EventBridge-delivered GuardDuty findings, written by hand: outbound SSH brute force from the test instance, an INBOUND SSH brute force from `203.0.113.50`, and an unusual-port finding (`Behavior:EC2/NetworkPortUnusual`) for the same instance. Read by step 15 |
 
 ## Field names I could not verify

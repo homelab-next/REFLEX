@@ -11,7 +11,7 @@ KINDS = ("watch_address", "rate_limit", "decoy_path", "path_match", "header_matc
 SLICE_KINDS = ("watch_address", "decoy_path", "rate_limit")   # the kinds the product builds so far
 HEADER_NAMES = ("user-agent", "referer", "x-forwarded-for", "host", "origin")
 SOURCE_TYPES = ("heuristic", "model")
-EVIDENCE_TABLES = ("addresses", "paths", "decoy_hits", "actors", "login")
+EVIDENCE_TABLES = ("addresses", "paths", "decoy_hits", "actors", "login", "access")
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{6,63}$")
 TS_RE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$")
 MAX_REASON = 240
@@ -179,7 +179,9 @@ def default_policy():
                        "mutation_min_requests": 8, "mutation_min_score": 0.6, "mutation_min_gap_cv": 0.15,
                        "mutation_max_median_gap_ms": 5000,
                        "rotation_min_addresses": 5, "rotation_min_user_agents": 5, "rotation_min_requests": 20,
-                       "rotation_min_path_overlap": 0.6, "rate_limit_requests": 30, "rate_limit_window_s": 300},
+                       "rotation_min_path_overlap": 0.6, "rate_limit_requests": 30, "rate_limit_window_s": 300,
+                       "feedback_min_errors": 5, "feedback_min_followups": 4, "feedback_min_share": 0.6, "feedback_similarity": 0.6, "feedback_max_gap_s": 10,
+                       "failed_logins_per_address": 10, "stuffing_min_addresses": 8, "stuffing_min_failures": 40, "stuffing_max_per_address": 5},
         "caps": {"proposals_per_run": 20, "shadow_decoys_total": 20, "watch_addresses_total": 1000, "watch_reserve_share": 0.2,
                  "shadow_rate_rules_total": 10,
                  "blocks_per_hour": 20, "blocks_total": 200, "pattern_rules_per_day": 2, "pattern_rules_total": 10},
@@ -194,6 +196,7 @@ def default_policy():
         "login_paths": [],                                          # customer-named login paths (login-pressure heuristic)
         "login": {"requests_per_5min": 20},
         "heartbeat": {"watch_waf_logs": True, "watch_flow_logs": True, "watch_sensor_logs": True, "stale_minutes": 60},
+        "access": {"enabled": False, "failed_statuses": [401, 403], "error_statuses": [403, 404, 500, 502, 503]},   # the join with ALB or CloudFront access logs (answer codes): off until the customer says so
         "sensors": {"enabled": False, "max_findings_per_run": 20},       # the optional sensor module (Suricata eve.json, Zeek logs under sensors/): off until the customer says so
         "decoy_response": "not_found",
         "log_quality": {"unusable_share_max": 0.05, "min_lines": 20},   # alert when more of a window's log lines than this are unparseable or oversized
@@ -220,7 +223,7 @@ _POLICY_SHAPE = {
     "proxy_list": list, "protected_paths": list, "decoy_paths": dict, "thresholds": dict,
     "caps": dict, "widest_range_v4_prefix": int, "shadow": dict, "scoring": dict,
     "expiry": dict, "first_seen": dict, "model_limits": dict, "autonomy": dict,
-    "decoy_response": str, "graph": dict, "sensors": dict, "breaker": dict, "alerts": dict, "login_paths": list, "login": dict, "guardduty": dict, "heartbeat": dict,
+    "decoy_response": str, "graph": dict, "sensors": dict, "access": dict, "breaker": dict, "alerts": dict, "login_paths": list, "login": dict, "guardduty": dict, "heartbeat": dict,
     "log_quality": dict,
 }
 
@@ -293,6 +296,12 @@ def check_policy(doc):
         if not (isinstance(p, str) and p.startswith("/") and len(p) <= 200 and p != "/"):
             e.append("login_paths entries must be paths starting with / (not the root)")
     e += _check_first_seen_lists(doc.get("first_seen"))
+    ac = doc.get("access")
+    if isinstance(ac, dict):
+        for k in ("failed_statuses", "error_statuses"):
+            v = ac.get(k, [])
+            if not (isinstance(v, list) and len(v) <= 30 and all(isinstance(x, int) and not isinstance(x, bool) and 100 <= x <= 599 for x in v)):
+                e.append(f"access.{k} must be a list of HTTP status codes")
     gd = doc.get("guardduty")
     if isinstance(gd, dict):
         for k, v in gd.items():
@@ -300,7 +309,7 @@ def check_policy(doc):
                 e.append(f"unknown key guardduty.{k}")
             elif not (isinstance(v, list) and all(isinstance(t, str) and GD_TYPE_RE.match(t) for t in v) and len(v) <= 50):
                 e.append(f"guardduty.{k} must be a list of finding type names")
-    for sect in ("thresholds", "caps", "shadow", "scoring", "expiry", "first_seen", "model_limits", "autonomy", "breaker", "alerts", "login", "heartbeat", "log_quality", "graph", "sensors"):
+    for sect in ("thresholds", "caps", "shadow", "scoring", "expiry", "first_seen", "model_limits", "autonomy", "breaker", "alerts", "login", "heartbeat", "log_quality", "graph", "sensors", "access"):
         if isinstance(doc.get(sect), dict):
             for k, v in doc[sect].items():
                 if k not in base[sect]:
