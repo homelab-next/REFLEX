@@ -255,6 +255,7 @@ def apply_stage(aws, cfg, now):
     policy = get_policy(aws, cfg)
     expired = enforce.expire(aws, cfg, policy, now)["expired"]
     discarded = enforce.discard(aws, cfg, now)["discarded"]
+    enforce.lapse_approvals(aws, cfg, policy, now)
     rows = aws.query_state(cfg.ledger_table, "cleared")
     props = [r["proposal"] for r in rows if not check_proposal(r["proposal"]) and r["proposal"]["id"] == r["pk"]]
     results = apply_mod.apply_validated(aws, cfg, props, now) if props else []

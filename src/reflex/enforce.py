@@ -167,13 +167,40 @@ def person_route(p):
     return {"watch_address": "address", "decoy_path": "decoy", "rate_limit": "rate"}.get(p["kind"], "person")
 
 
+def get_policy_now(aws: Aws, cfg: Config, fallback):
+    """The policy as it is now (one more read), or the one in hand if it cannot be read or no longer parses."""
+    from .contracts import load_policy
+    try:
+        return load_policy(aws.get_parameter(cfg.policy_param))
+    except Exception:           # noqa: BLE001 - an unreadable policy must never be read as 'enforce'
+        return dict(fallback, mode="observe")
+
+
+def approval_valid(row, policy, now):
+    """An approval is a short-lived permission: valid for `expiry.approval_hours` (default 1) from the moment it was given."""
+    h = policy["expiry"]["approval_hours"]
+    return h == "never" or _dt(now) - _dt(row["updated"]) <= timedelta(hours=h)
+
+
+def lapse_approvals(aws: Aws, cfg: Config, policy, now):
+    """Runs in every mode (it only takes a permission away): an approval older than its hour goes back to waiting, so that
+    switching a policy to `enforce` days later cannot fire it. A person approves again; the hash is the same."""
+    n = 0
+    for r in aws.query_state(cfg.ledger_table, "approved", limit=200):
+        if "proposal" in r and not approval_valid(r, policy, now):
+            ap.write_state(aws, cfg, r, "waiting", now, "promote",
+                           f"the approval of {r['updated']} lapsed after {policy['expiry']['approval_hours']} hour(s); a person must approve again")
+            n += 1
+    return {"lapsed": n}
+
+
 def promote(aws: Aws, cfg: Config, policy, now):
     mode = effective_mode(aws, cfg, policy)
     if mode != "enforce":                       # observe (the install default) and halted: not one firewall call
         return {"promoted": 0, "mode": mode}
     rows = [r for r in aws.query_state(cfg.ledger_table, "scored", limit=200)
             if r.get("score", {}).get("verdict") == "pass" and "proposal" in r]
-    approved = [r for r in aws.query_state(cfg.ledger_table, "approved", limit=200) if "proposal" in r]
+    approved = [r for r in aws.query_state(cfg.ledger_table, "approved", limit=200) if "proposal" in r and approval_valid(r, policy, now)]
     rows = sorted(rows, key=lambda r: r["updated"]) + sorted(approved, key=lambda r: r["updated"])
     if not rows:
         return {"promoted": 0, "mode": mode}
@@ -208,6 +235,10 @@ def promote(aws: Aws, cfg: Config, policy, now):
             (decoy if where == "decoy" else rate).append((r, p["fields"]["path"] if where == "decoy" else rb.rate_rule_name(p["fields"])))
     done = 0
     if addr or decoy or rate:
+        # the mode and the halt flag are read again at the moment of writing: a switch pulled during this run stops it
+        mode = effective_mode(aws, cfg, get_policy_now(aws, cfg, policy))
+        if mode != "enforce":
+            return {"promoted": 0, "mode": mode, "waiting": waiting}
         done = _execute(aws, cfg, policy, addr, decoy, rate, now)
     alerts.emit(aws, cfg, events, now)
     return {"promoted": done, "waiting": waiting, "capped": len(events), "mode": mode}

@@ -215,7 +215,7 @@ def test_expiry_runs_even_after_the_customer_switches_back_to_observe(env, monke
 def test_expiry_setting_contract():
     assert check_policy({"expiry": {"address_hours": "never", "pattern_days": "never"}}) == []
     assert check_policy({"expiry": {"address_hours": 0}}) and check_policy({"expiry": {"address_hours": "soon"}})
-    assert default_policy()["expiry"] == {"address_hours": 24, "pattern_days": 7}
+    assert default_policy()["expiry"] == {"address_hours": 24, "pattern_days": 7, "approval_hours": 1}
 
 
 # ---- roll back --------------------------------------------------------------------------------------------------

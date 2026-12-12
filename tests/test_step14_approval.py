@@ -156,7 +156,7 @@ def test_an_approved_range_and_rate_limit_promote_within_the_caps_and_lists(env,
                 [{"table": "addresses", "key": "203.0.113.2"}], now)
     for p in (rng, never, wide, rate):
         aws.put_item(cfg.ledger_table, {"pk": p["id"], "sk": "STATE", "state": "approved", "kind": p["kind"], "proposal": p,
-                                        "actor": {"type": "person", "name": "approver"}, "updated": now})
+                                        "actor": {"type": "person", "name": "approver"}, "updated": "2026-12-13T10:30:00Z"})
     out = stages.apply_stage(aws, cfg, T5)
     assert out["promoted"] == 2
     assert aws.get_ip_set(cfg.block_set_arn)[0]["Addresses"] == ["203.0.113.0/28"]
@@ -356,3 +356,49 @@ def test_chat_secrets_are_parameters_not_values_and_each_connector_has_its_own_q
     for sub in ("SlackSubscription", "TeamsSubscription"):
         assert json.loads(json.dumps(R[sub]["Properties"]["FilterPolicy"])) == {"alert": ["yes"]}
     assert R["AlertEmailSubscription"]["Properties"]["Protocol"] == "email"
+
+
+# ---- v0.1.1: an approval is a short-lived permission -----------------------------------------------------------
+def _approved_in_observe(env, monkeypatch):
+    aws, cfg = waiting(env, monkeypatch)
+    row = next(r for r in pipe.ledger(aws, cfg, "waiting").values() if r["kind"] == "watch_address")
+    boto3.client("ssm").put_parameter(Name=cfg.policy_param, Type="String", Value=json.dumps(dict(WAIT, mode="observe")), Overwrite=True)
+    assert call(aws, cfg, row)["ok"]
+    return aws, cfg, row
+
+
+def test_an_old_approval_does_not_fire_when_the_mode_is_later_set_to_enforce(env, monkeypatch):
+    aws, cfg, row = _approved_in_observe(env, monkeypatch)
+    stages.apply_stage(aws, cfg, "2026-12-14T10:50:00Z")                       # still observe, a day later: nothing happens
+    boto3.client("ssm").put_parameter(Name=cfg.policy_param, Type="String", Value=json.dumps(WAIT), Overwrite=True)    # the customer says enforce
+    out = stages.apply_stage(aws, cfg, "2026-12-14T10:55:00Z")
+    assert out["promoted"] == 0 and aws.get_ip_set(cfg.block_set_arn)[0]["Addresses"] == []
+    again = pipe.ledger(aws, cfg, "waiting")[row["pk"]]                         # back to waiting: a person must approve again
+    assert "lapsed" in again["detail"]
+    assert call(aws, cfg, again, now="2026-12-14T11:00:00Z")["ok"]
+    assert stages.apply_stage(aws, cfg, "2026-12-14T11:05:00Z")["promoted"] == 1
+
+
+def test_an_approval_inside_its_hour_still_fires_and_the_hour_is_a_customer_setting(env, monkeypatch):
+    aws, cfg = waiting(env, monkeypatch)
+    row = next(r for r in pipe.ledger(aws, cfg, "waiting").values() if r["kind"] == "watch_address")
+    assert call(aws, cfg, row)["ok"]
+    assert stages.apply_stage(aws, cfg, "2026-12-13T11:40:00Z")["promoted"] == 1            # 50 minutes after T5
+    assert default_policy()["expiry"]["approval_hours"] == 1
+    assert check_policy({"expiry": {"approval_hours": 0}}) and check_policy({"expiry": {"approval_hours": 6}}) == []
+
+
+def test_promote_looks_at_halt_again_just_before_writing(env, monkeypatch):
+    from reflex import enforce
+    aws, cfg = waiting(env, monkeypatch)
+    row = next(r for r in pipe.ledger(aws, cfg, "waiting").values() if r["kind"] == "watch_address")
+    assert call(aws, cfg, row)["ok"]
+    real = enforce.counts
+
+    def counts_then_the_switch_is_pulled(*a, **k):
+        out = real(*a, **k)
+        aws.put_parameter(cfg.halt_param, "halted")                                           # a person pulls the kill switch during the run
+        return out
+    monkeypatch.setattr(enforce, "counts", counts_then_the_switch_is_pulled)
+    out = stages.apply_stage(aws, cfg, T5)
+    assert out["promoted"] == 0 and aws.get_ip_set(cfg.block_set_arn)[0]["Addresses"] == []

@@ -188,7 +188,7 @@ def default_policy():
         "scoring": {"established_days": 3, "pattern_established_max_share": 0.001,
                     "breadth_requests_max_share": 0.02, "breadth_clients_max_share": 0.01,
                     "protected_path_max_clients": 5, "immunity_applies_to_decoy_hits": False},
-        "expiry": {"address_hours": 24, "pattern_days": 7},
+        "expiry": {"address_hours": 24, "pattern_days": 7, "approval_hours": 1},   # approval_hours: how long a person's approval stays valid before it must be given again
         "autonomy": {"promote_address": False, "promote_decoy": True, "block_decoy_hit_address": True},   # a loud address waits for a person; a decoy hit that does not look like a browser's is the one automatic block
         "alerts": {"severity_floor": 4, "max_per_day": 100},          # 4 = High; people see High and above, every approval request and every kill
         "login_paths": [],                                          # customer-named login paths (login-pressure heuristic)
