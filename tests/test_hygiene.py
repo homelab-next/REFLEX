@@ -44,3 +44,28 @@ def test_no_real_looking_account_ids_addresses_emails_or_paths():
 def test_no_commit_trailers():
     log = subprocess.run(["git", "log", "--format=%B"], cwd=ROOT, capture_output=True, text=True).stdout
     assert "Co-Authored-By" not in log and "Claude-Session" not in log
+
+
+# ---- 0.2.1: the Lambda layer's whole dependency set is pinned, with hashes ---------------------------------------------------------------
+def _layer_requirements():
+    import re as _re
+    text = (ROOT / "layers" / "strands" / "requirements.txt").read_text()
+    blocks = _re.split(r"\n(?=[A-Za-z0-9])", "\n" + text.strip())
+    return [b for b in blocks if b.strip() and not b.strip().startswith("#")]
+
+
+def test_the_layer_pins_every_package_it_installs_with_hashes():
+    blocks = _layer_requirements()
+    assert len(blocks) >= 20, "the lock names the whole closure of strands-agents, not only the top package"
+    for b in blocks:
+        first = b.strip().splitlines()[0]
+        assert re.match(r"^[A-Za-z0-9_.-]+==[0-9][^\s;]*", first), "pinned exactly: " + first
+        assert re.search(r"--hash=sha256:[0-9a-f]{64}", b), "hashed: " + first
+    names = {b.strip().split("==")[0].lower() for b in blocks}
+    assert {"strands-agents", "pydantic", "boto3", "botocore", "mcp", "opentelemetry-api"} <= names
+
+
+def test_the_layer_lock_and_the_dev_pin_agree_on_strands():
+    dev = re.search(r"^strands-agents==([0-9.]+)$", (ROOT / "requirements-dev.txt").read_text(), re.M).group(1)
+    assert f"strands-agents=={dev} " in (ROOT / "layers" / "strands" / "requirements.txt").read_text()
+    assert f"strands-agents=={dev}" in (ROOT / "layers" / "strands" / "requirements.in").read_text()

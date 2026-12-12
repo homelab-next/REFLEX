@@ -435,9 +435,9 @@ def test_the_kill_switch_leaves_an_entry_that_was_changed_by_hand(env, monkeypat
     approve(aws, cfg, row)
     run(aws, cfg)
     ec2 = boto3.client("ec2")
-    ec2.replace_network_acl_entry(NetworkAclId=acl, RuleNumber=10, Protocol="6", RuleAction="deny", Egress=True, CidrBlock="198.18.0.0/24", PortRange={"From": 80, "To": 80})
+    ec2.replace_network_acl_entry(NetworkAclId=acl, RuleNumber=10, Protocol="6", RuleAction="deny", Egress=True, CidrBlock="192.0.2.0/24", PortRange={"From": 80, "To": 80})
     out = kill.kill(aws, cfg, "2026-12-12T10:35:00Z")
-    assert out["nacl_removed"] == 0 and (True, 10, "deny", "198.18.0.0/24", 80) in entries(acl) and out["halted"] == 1
+    assert out["nacl_removed"] == 0 and (True, 10, "deny", "192.0.2.0/24", 80) in entries(acl) and out["halted"] == 1
 
 
 def test_a_failing_nacl_step_is_caught_and_the_halt_flag_is_still_written(env, monkeypatch):

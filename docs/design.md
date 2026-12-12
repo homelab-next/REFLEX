@@ -866,7 +866,7 @@ These are not this product's costs, but a newcomer must see them.
 - Everything with logic in it (summarise, heuristics, validator, rule builder, scorer, formatters) is plain Python with the standard library only, and runs on any machine. That is what the tests exercise.
 - **One file** calls AWS. **One file** calls the model.
 - The model file is the one place a second library may be bundled: the model maker's own client library for Bedrock, which handles the request format and errors. The alternative is boto3's own Bedrock call, which needs no extra library and works for any maker's model. **Check** which is better supported for the chosen default model at build time; the rest of the code does not care.
-- Level 2 adds one more library, **Strands Agents**, bundled only into the propose function and only from version 1.1. It is pinned to an exact version and stays behind the same one model file, so the rest of the code does not know whether one agent or a graph answered. **Check** its package size and start-up time in Lambda.
+- Level 2 adds one more library, **Strands Agents**, bundled only into the propose function and only from version 1.1. It is pinned to an exact version and stays behind the same one model file, so the rest of the code does not know whether one agent or a graph answered. **Check** its package size and start-up time in Lambda. From 0.2.1 the layer's whole dependency set (48 packages, not only the top one) is pinned in `layers/strands/requirements.txt` with SHA-256 hashes, so a build installs exactly those files or fails (pip's hash-checking mode).
 - The Python version is whichever current version Lambda supports at build time (**check**; 3.13 or later).
 
 ### The template

@@ -1,0 +1,2 @@
+# The one package level 2 needs; the lock beside it names everything it pulls in.
+strands-agents==1.69.0
