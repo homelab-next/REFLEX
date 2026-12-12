@@ -11,6 +11,7 @@ before it leaves. The names of the queue's objects are checked (bucket, prefix, 
 Bounded: one copy at a time (reserved concurrency 1), a time budget per run, a cap on new entities per run, an hourly write budget shared by every run, flood
 order (deception and heavy first, then entities with an open episode, then known entities, then new ones by points), and caps on open episodes and episodes
 opened per hour. What a cap drops is counted and said once in an event."""
+import hashlib
 import json
 import time
 from datetime import datetime, timedelta, timezone
@@ -18,14 +19,14 @@ from urllib.parse import unquote_plus
 
 from botocore.exceptions import ClientError
 
-from . import alerts, heuristics, logread, riskadapter, riskdata, riskepisode
+from . import alerts, heuristics, riskbrake, logread, riskadapter, riskdata, riskdetect, riskepisode, risksignals
 from . import riskcontracts as rc
 from .aws_io import Aws
 from .config import Config
 from .contracts import load_policy
 from .events import stable_id
 from .riskstore import DynamoStore, is_redundant
-from .untrusted import LINE_ERRORS
+from .untrusted import LINE_ERRORS, clean_text
 from .waf_summary import summarise_waf
 
 FMT = "%Y-%m-%dT%H:%M:%SZ"
@@ -120,15 +121,103 @@ def _read_each(aws, cfg, keys, budget, stats):
             stats["objects_missing"] = stats.get("objects_missing", 0) + 1
 
 
-def observations_from_logs(aws, cfg, policy, keys, budget, now, stats=None):
-    """The existing heuristics, run over the lines of these WAF objects as one summary, adapted. (Flow objects are listed and left to the slow lane in this
-    version: nothing scores a flow record by itself yet; the first-seen findings reach the scorer through the timer.)"""
+ESTABLISHED_KEY = "established/clients.json"          # the list the slow lane's score stage keeps (read only: the function has no log access of its own to learn it)
+JOIN_HOURS = 2                                       # how many hourly join counters a callback looks back over
+
+
+def _established(aws, cfg):
+    try:
+        d = aws.get_json(cfg.work_bucket, ESTABLISHED_KEY)
+        return {c for c in d.get("clients", []) if isinstance(c, str)}
+    except Exception:           # noqa: BLE001 - none yet: no one is known to be established
+        return set()
+
+
+def observations_from_logs(aws, cfg, policy, keys, budget, now, stats=None, store=None):
+    """The existing heuristics, run over the lines of these WAF objects as one summary, adapted; and, over the same lines (one pass), the inbound rules of the burst
+    scorer: attack-tool token, probe marker, client profile, block-then-change, managed-rule labels, and the join of an exploit signal to the instance it reached.
+    (Flow objects are read by `riskflow`, in the same call.)"""
+    stats = stats if stats is not None else {}
     waf_keys = [k for k in keys if WAF_MARKER in k]
-    if not waf_keys:
-        return [], 0
-    decoys = sorted(set(policy["decoy_paths"]["suggested"]) | set(policy["decoy_paths"]["confirmed"]))
-    s = summarise_waf(_read_each(aws, cfg, waf_keys, budget, stats if stats is not None else {}), decoys, login_paths=policy["login_paths"])
-    return _from_summary(s, policy, now)
+    cand, skipped = [], 0
+    if waf_keys:
+        decoys = sorted(set(policy["decoy_paths"]["suggested"]) | set(policy["decoy_paths"]["confirmed"]))
+        est = _established(aws, cfg)
+        col = riskdetect.WafCollector(policy, established=est)
+
+        def tee(lines):
+            for ln in lines:
+                col.feed(ln)
+                yield ln
+        s = summarise_waf(tee(_read_each(aws, cfg, waf_keys, budget, stats)), decoys, login_paths=policy["login_paths"])
+        cand, skipped = _from_summary(s, policy, now)
+        more, joins, hits, meta = col.observations(now)
+        more += riskdetect.fp_fanout(col, now, est)
+        cand = list(cand) + more
+        stats.update({"waf_" + k: v for k, v in col.stats.items() if k != "waf_lines"})
+        if store is not None:
+            cand += _joins(store, joins, now, stats)
+            _list_hits(store, policy, hits, now)
+            _brake(aws, cfg, policy, col, now, stats)
+    return cand, skipped
+
+
+def _joins(store, joins, now, stats):
+    """The inbound-to-instance join (design 3.4): an exploit signal that WAF let through, matched to an instance by the customer's asset map, becomes
+    `reached_by_exploit` on that instance, and a counter of how many such requests each inbound entity sent it this hour (the callback-to-prober form reads it)."""
+    agg, out = {}, []
+    for inst, ent, ts in joins:
+        a = agg.setdefault((inst, ent), [ts, ts, 0])
+        a[0], a[1], a[2] = min(a[0], ts), max(a[1], ts), a[2] + 1
+    for (inst, ent), (lo, hi, n) in sorted(agg.items()):
+        iso = riskdetect._iso
+        o = riskadapter.make_observation("inst:" + inst, "reached_by_exploit", "from " + ent, iso(lo), iso(hi), now)
+        if o:
+            out.append(o)
+        hour = iso(hi)[:13]
+        store.add_counter("inst:" + inst, f"j#{hour}#{ent}", {"n": n}, f"{lo}-{hi}-{n}", now, retention_days=2)
+    stats["joins"] = len(agg)
+    return out
+
+
+def _list_hits(store, policy, hits, now):
+    """The last-hit date of a customer-list entry: one small row a day (a counter whose part is the day, so a repeat in the day is skipped)."""
+    for typ, val in sorted(hits)[:50]:
+        h = hashlib.sha256(f"{typ}|{val}".encode()).hexdigest()[:16]
+        store.add_counter("list:" + h, f"hit#{now[:10]}", {"n": 1}, now[:10], now, retention_days=400)
+
+
+def list_last_hit(store, typ, val):
+    """The last day a customer-list entry matched, or None (read for the weekly report's "stale: review" line)."""
+    h = hashlib.sha256(f"{typ}|{val}".encode()).hexdigest()[:16]
+    days = [sk[4:] for sk, _ in store.counters("list:" + h, "hit#", 500)]
+    return max(days) if days else None
+
+
+def _brake(aws, cfg, policy, col, now, stats):
+    """The tool-token rule's own brake (design 4.0): a customer token set to `block` goes back to count when it matched more than 0.5% of the requests of a run of at
+    least 100, or any established client. REFLEX never edits the policy: the standing stage reads `risk/brake.json` and writes the token as Count only while the entry
+    is unchanged (a person who edits the entry lifts the brake). Returns nothing; a change is an alert."""
+    total = col.stats["waf_lines"]
+    brake = riskbrake.braked_tokens(aws, cfg, policy)
+    new = {}
+    for tk, t in col.tokens.items():
+        if not t["own"] or t["action"] != "block":
+            continue
+        n, est = col.token_hits.get(tk, 0), col.token_est.get(tk, set())
+        why = "an established client matched it" if est else (f"it matched {n} of {total} requests" if total >= 100 and n > 0.005 * total else None)
+        if why and tk not in brake:
+            new[tk] = {"since": now, "why": why, "digest": riskbrake.entry_digest({k: v for k, v in t.items() if k != "own"})}
+    if new:
+        cur = riskbrake.raw(aws, cfg)
+        cur.update(new)
+        aws.put_object(cfg.work_bucket, riskbrake.BRAKE_KEY, json.dumps(cur, sort_keys=True))
+        stats["tool_token_braked"] = len(new)
+        alerts.emit(aws, cfg, [alerts.alert(
+            f"tool-token-brake|{sorted(new)[0]}|{now[:13]}", "high", "An attack-tool token went back to count",
+            "A token set to block matched an established client, or more than 0.5% of the requests of a run, so it was returned to count: " + "; ".join(
+                f"{clean_text(tk.split('|', 2)[2], 40)}: {v['why']}" for tk, v in sorted(new.items()))[:200] +
+            ". A person decides whether to set it to block again by editing the entry.", now, "tool_token_brake", {"tokens": str(len(new))})], now)
 
 
 def _from_summary(s, policy, now):
@@ -191,7 +280,7 @@ def risk_run(aws: Aws, cfg: Config, event, now, store=None):
         budget = logread.Budget(max_seconds=lim["run_seconds"]).start()
         try:
             stats = {}
-            cand, skipped = observations_from_logs(aws, cfg, policy, keys, budget, now, stats)
+            cand, skipped = observations_from_logs(aws, cfg, policy, keys, budget, now, stats, store=store)
             out["objects_missing"] = stats.get("objects_missing", 0)
         except Exception:                       # noqa: BLE001 - an unexpected failure (not a bad line): every message of the batch is retried
             failures = [{"itemIdentifier": r["messageId"]} for r in recs if "messageId" in r]

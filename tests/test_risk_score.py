@@ -253,7 +253,7 @@ def test_the_caps_hold(seed):
     # the sum over all tactic buckets is at most (number of buckets) x the tactic cap, and each bucket is capped
     buckets = {o["tactic"] or "(untagged)" for o in obs}
     assert r["sum"] <= caps["tactic"] * len(buckets) + 1e-6
-    assert r["score"] <= r["sum"] * 1.75 + caps["chain"] + 1e-6
+    assert r["score"] <= r["sum"] * 1.75 + caps["chain"] + 0.05      # `sum` and `score` are each rounded to 2 places
 
 
 @pytest.mark.parametrize("rule", [r for r in RULE_NAMES if not riskdata.RULES[r]["alone"]])

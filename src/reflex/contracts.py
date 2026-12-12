@@ -1,10 +1,11 @@
 """The four contracts: proposal, ledger record, first-seen record, policy document.
 Each has a checker that returns a list of error strings (empty list = valid)."""
 import copy
+import ipaddress
 import json
 import re
 
-from . import riskdata
+from . import riskdata, risksignals
 from .untrusted import clean_text, parse_network
 
 # ---- proposal -------------------------------------------------------------
@@ -228,13 +229,16 @@ def default_policy():
                  "half_life_hours": {w: v["half_life_hours"] for w, v in riskdata.WINDOWS.items() if v["half_life_hours"]},
                  "write_budget_per_hour": riskdata.LIMITS["write_budget_per_hour"], "max_open_episodes": riskdata.LIMITS["max_open_episodes"],
                  "opens_per_hour": riskdata.LIMITS["opens_per_hour"], "max_new_entities_per_run": riskdata.LIMITS["max_new_entities_per_run"],
-                 "max_queue_age_minutes": riskdata.LIMITS["max_queue_age_minutes"], "points": {}},
+                 "max_queue_age_minutes": riskdata.LIMITS["max_queue_age_minutes"], "points": {},
+                 "assets": [],          # the asset map (design 3.4): [{name, hosts, path_prefixes, instances}]: what an exploit that WAF let through reached
+                 "list": []},           # the customer's own list (design 4.4): [{type: ja4|ja3|ua_token|address, value, class: suspect|benign, source, observed, note, review_after}]
         # the fast lane (design section 19, added 2026-12-12): a reflex with three fixed triggers; OFF until the customer says so.
         # mode: off, observe (records "would have blocked, N seconds after the request") or enforce (still needs the policy mode `enforce`)
         "fast_lane": {"mode": "off", "max_age_seconds": 300, "decoy": True, "guardduty": True, "honeytoken": True,
                       "guardduty_min_severity": 7.0, "honeytokens": []},       # honeytokens: [{"path": "/x"}, {"header": "x-name", "value": "<12 to 200 chars>"}]
         # WAF's own inline reactions, kept as standing rules by the apply stage: off, count (shadow group, Count) or block (also the enforce group, in enforce mode)
-        "inline": {"decoys": "off", "rate": "off", "rate_limit": 1000, "rate_window_s": 300, "rate_path_prefix": "/"},
+        "inline": {"decoys": "off", "rate": "off", "rate_limit": 1000, "rate_window_s": 300, "rate_path_prefix": "/",
+                   "tool_tokens": []},     # the customer's own attack-tool tokens (design 4.0, 17.2); the shipped ones are on count in the signal data and are scored, not written as rules
         "egress_enforcement": "off",          # "off", "nacl" or "nfw": which optional module may be PROPOSED egress blocks from first-time-outbound findings (a person approves each one)
         "approval_link": {"enabled": False, "expiry_minutes": 15, "max_requests_per_minute": 30, "max_unsigned_per_ip_per_minute": 20, "wide_needs_mode_a": True},   # approval mode B: off until the customer says so (and installs it)
         "log_quality": {"unusable_share_max": 0.05, "min_lines": 20},   # alert when more of a window's log lines than this are unparseable or oversized
@@ -429,6 +433,45 @@ def _check_risk(doc):
                     e.append(f"risk.points names an unknown rule {clean_text(k, 40)!r}")
                 elif not _num(v, 0, 100):
                     e.append(f"risk.points.{k} must be 0..100 (it is cut to the rule's shipped maximum)")
+    return e + _check_risk_lists(r)
+
+
+LIST_TYPES = ("ja4", "ja3", "ua_token", "address", "hassh", "domain")
+
+
+def _check_risk_lists(r):
+    e = []
+    a = r.get("assets")
+    if a is not None:
+        if not (isinstance(a, list) and len(a) <= 50):
+            e.append("risk.assets must be a list of at most 50 entries")
+        else:
+            for x in a:
+                ok = isinstance(x, dict) and set(x) <= {"name", "hosts", "path_prefixes", "instances"} and isinstance(x.get("name"), str) and 1 <= len(x["name"]) <= 60 \
+                    and all(isinstance(x.get(k, []), list) and len(x.get(k, [])) <= 20 and all(isinstance(v, str) and 1 <= len(v) <= 100 and all(32 < ord(c) < 127 for c in v) for v in x.get(k, []))
+                            for k in ("hosts", "path_prefixes", "instances")) and (x.get("hosts") or x.get("path_prefixes")) and x.get("instances")
+                if not ok:
+                    e.append("each risk.assets entry needs a name, hosts or path_prefixes, and instances (instance ids or group keys), each at most 20 printable values")
+                    break
+    lst = r.get("list")
+    if lst is not None:
+        if not (isinstance(lst, list) and len(lst) <= 200):
+            e.append("risk.list must be a list of at most 200 entries")
+        else:
+            for x in lst:
+                ok = (isinstance(x, dict) and set(x) <= {"type", "value", "class", "source", "observed", "note", "review_after"} and x.get("type") in LIST_TYPES
+                      and isinstance(x.get("value"), str) and 3 <= len(x["value"]) <= 120 and all(32 <= ord(c) < 127 for c in x["value"]) and x.get("class") in ("suspect", "benign")
+                      and isinstance(x.get("source"), str) and 1 <= len(x["source"]) <= 200 and isinstance(x.get("observed"), str) and re.fullmatch(r"\d{4}-\d\d-\d\d", x["observed"])
+                      and all(isinstance(x.get(k, ""), str) and len(x.get(k, "")) <= 300 for k in ("note", "review_after")))
+                if ok and x["type"] == "address":
+                    try:
+                        ok = ipaddress.ip_address(x["value"]) is not None            # one address only: never a range (design 4.4)
+                    except ValueError:
+                        ok = False
+                if not ok:
+                    e.append("each risk.list entry needs type (ja4, ja3, ua_token, address, hassh, domain), value (3..120 printable characters, one address never a range), "
+                             "class suspect or benign, source and observed (a date)")
+                    break
     return e
 
 
@@ -470,6 +513,15 @@ def _check_fast_lane(doc):
         rl = inl.get("rate_limit", 1000)
         if isinstance(rl, (int, float)) and not isinstance(rl, bool) and not 10 <= rl <= 100000:
             e.append("inline.rate_limit must be 10..100000")
+        tt = inl.get("tool_tokens", [])
+        if not (isinstance(tt, list) and len(tt) <= risksignals.MAX_CUSTOMER_TOKENS):
+            e.append(f"inline.tool_tokens must be a list of at most {risksignals.MAX_CUSTOMER_TOKENS} entries")
+        else:
+            for t in tt:
+                bad = risksignals.check_token(t)
+                if bad:
+                    e.append("inline.tool_tokens: " + "; ".join(bad)[:200])
+                    break
         pp = inl.get("rate_path_prefix", "/")
         if not (isinstance(pp, str) and pp.startswith("/") and len(pp) <= 200 and all(33 <= ord(c) <= 126 for c in pp)):
             e.append("inline.rate_path_prefix must be a printable path prefix starting with /")

@@ -1195,6 +1195,10 @@ Resources:
                   - "ssm:PutParameter"
                   - "bedrock:*"
                 Resource: "*"
+              - !If
+                - RiskOn
+                - {Sid: ReadToolTokenBrake, Effect: Allow, Action: "s3:GetObject", Resource: !Sub "${WorkBucket.Arn}/risk/brake.json"}
+                - !Ref AWS::NoValue
               - {Sid: WriteSnapshots, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${SnapshotBucket.Arn}/snapshots/*"}
               - {Sid: ReadSnapshotsForRollback, Effect: Allow, Action: "s3:GetObject", Resource: !Sub "${SnapshotBucket.Arn}/snapshots/*"}
               - {Sid: WriteAlertsAndLastWrite, Effect: Allow, Action: "s3:PutObject", Resource: [!Sub "${WorkBucket.Arn}/findings/*", !Sub "${WorkBucket.Arn}/lastwrite/*"]}
@@ -1605,7 +1609,7 @@ Resources:
             Statement:
               - {Sid: OwnQueue, Effect: Allow, Action: ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility"], Resource: !GetAtt RiskQueue.Arn}
               - {Sid: ReadLogObjects, Effect: Allow, Action: "s3:GetObject", Resource: !Sub "${LogBucket.Arn}/AWSLogs/*"}
-              - {Sid: ReadSlowLaneSummariesFindingsAndOwnFiles, Effect: Allow, Action: "s3:GetObject", Resource: [!Sub "${WorkBucket.Arn}/summaries/*", !Sub "${WorkBucket.Arn}/findings/*", !Sub "${WorkBucket.Arn}/risk/*"]}
+              - {Sid: ReadSlowLaneSummariesFindingsAndOwnFiles, Effect: Allow, Action: "s3:GetObject", Resource: [!Sub "${WorkBucket.Arn}/summaries/*", !Sub "${WorkBucket.Arn}/findings/*", !Sub "${WorkBucket.Arn}/risk/*", !Sub "${WorkBucket.Arn}/established/*"]}
               - {Sid: ListWork, Effect: Allow, Action: "s3:ListBucket", Resource: !GetAtt WorkBucket.Arn}
               - {Sid: WriteFindingsAndOwnFiles, Effect: Allow, Action: "s3:PutObject", Resource: [!Sub "${WorkBucket.Arn}/findings/*", !Sub "${WorkBucket.Arn}/risk/*"]}
               - {Sid: OwnTable, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:UpdateItem"], Resource: [!GetAtt RiskTable.Arn, !Sub "${RiskTable.Arn}/index/open-index"]}

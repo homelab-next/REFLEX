@@ -141,7 +141,8 @@ def test_delivery_order_does_not_change_the_final_ledger(rig):
         cfg_i = dataclasses.replace(cfg, risk_table=name)
         for k in order:
             risk.risk_run(aws, cfg_i, sqs(cfg_i, [k]), NOW)
-        results.append((riskstore.DynamoStore(aws, name).ledger_digest(), len(riskstore.DynamoStore(aws, name).open_episodes())))
+        rows = {k: v for k, v in riskstore.DynamoStore(aws, name).ledger_snapshot().items() if "|o#" in k}     # the observations are order-free; an episode row records
+        results.append((json.dumps(rows, sort_keys=True, default=str), len(riskstore.DynamoStore(aws, name).open_episodes())))   # the score it opened on, which depends on what had arrived
     assert len({d for d, _ in results}) == 1 and results[0][1] == 2
 
 

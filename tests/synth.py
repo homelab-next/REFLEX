@@ -19,20 +19,29 @@ def at(sec):
     return (BASE_T + timedelta(seconds=sec)).strftime(FMT)
 
 
-def waf_line(sec, ip, uri, ua="curl/8.5.0", action="ALLOW", args="", rid=0):
+BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+BROWSER_HEADERS = (("Accept-Language", "en-GB"), ("Sec-Fetch-Mode", "navigate"))
+
+
+def waf_line(sec, ip, uri, ua="curl/8.5.0", action="ALLOW", args="", rid=0, ja4=None, method="GET", ctype=None, labels=(), headers=(), host="www.example.com"):
     """One WAF log line `sec` seconds after BASE_T."""
     ms = int((BASE_T + timedelta(seconds=sec)).timestamp() * 1000)
-    return json.dumps({
+    hdrs = [{"name": "Host", "value": host}, {"name": "User-Agent", "value": ua}] + ([{"name": "Content-Type", "value": ctype}] if ctype else []) \
+        + [{"name": n, "value": v} for n, v in headers]
+    d = json.dumps({
         "timestamp": ms, "formatVersion": 1, "webaclId": WEBACL, "terminatingRuleId": "Default_Action", "terminatingRuleType": "REGULAR", "action": action,
         "terminatingRuleMatchDetails": [], "httpSourceName": "ALB", "httpSourceId": "111122223333-app/example-alb/50dc6c495c0c9188", "ruleGroupList": [],
         "rateBasedRuleList": [], "nonTerminatingMatchingRules": [], "requestHeadersInserted": None, "responseCodeSent": None,
-        "httpRequest": {"clientIp": ip, "country": "NL", "headers": [{"name": "Host", "value": "www.example.com"}, {"name": "User-Agent", "value": ua}],
-                        "uri": uri, "args": args, "httpVersion": "HTTP/1.1", "httpMethod": "GET", "requestId": f"req-{rid:08d}"}})
+        "httpRequest": {"clientIp": ip, "country": "NL", "headers": hdrs,
+                        "uri": uri, "args": args, "httpVersion": "HTTP/1.1", "httpMethod": method, "requestId": f"req-{rid:08d}"},
+        **({"ja4Fingerprint": ja4} if ja4 else {}), **({"labels": [{"name": n} for n in labels]} if labels else {})})
+    return d
 
 
 def background(rng, start, end, n, prefix="198.51.100."):
-    """Ordinary traffic: `n` requests from a handful of ordinary clients, seeded."""
-    return [(rng.randint(start, end), f"{prefix}{rng.randint(10, 20)}", rng.choice(["/", "/index.html", "/about", "/static/app.js"])) for _ in range(n)]
+    """Ordinary traffic: `n` requests from a handful of ordinary clients (browsers), seeded."""
+    return [(rng.randint(start, end), f"{prefix}{rng.randint(10, 20)}", rng.choice(["/", "/index.html", "/about", "/static/app.js"]), {"ua": BROWSER_UA, "headers": BROWSER_HEADERS})
+            for _ in range(n)]
 
 
 class Delivery:
@@ -44,14 +53,14 @@ class Delivery:
         self.bucket = bucket or cfg.log_bucket
 
     def deliver(self, requests, now_hook=None):
-        """requests: [(sec, ip, uri)]. Returns the list of (deliver_second, result) in delivery order."""
+        """requests: [(sec, ip, uri)] or [(sec, ip, uri, {waf_line options})]. Returns the list of (deliver_second, result) in delivery order."""
         by_min = {}
-        for sec, ip, uri in sorted(requests):
-            by_min.setdefault(sec // 60, []).append((sec, ip, uri))
+        for r in sorted(requests, key=lambda r: r[:3]):
+            by_min.setdefault(r[0] // 60, []).append(r)
         out = []
         for minute in sorted(by_min):
             t = (minute + 1) * 60 + self.delay
-            lines = "\n".join(waf_line(s, ip, uri, rid=self.n + i) for i, (s, ip, uri) in enumerate(by_min[minute]))
+            lines = "\n".join(waf_line(r[0], r[1], r[2], rid=self.n + i, **(r[3] if len(r) > 3 else {})) for i, r in enumerate(by_min[minute]))
             key = f"AWSLogs/111122223333/WAFLogs/us-east-1/example-fw-test/2026/12/12/10/{minute:04d}-{self.n}.log.gz"
             self.n += 1
             boto3.client("s3").put_object(Bucket=self.bucket, Key=key, Body=gzip.compress(lines.encode()))

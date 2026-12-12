@@ -10,16 +10,28 @@ Every rule is 'the condition AND NOT the never-block set'. Every write is a snap
 `enforce.update_group`. Nothing here is a proposal: the customer's policy is the instruction, and a rate rule `block` is the
 customer's own explicit decision in place of the person the design asks for when the agent proposes one."""
 from . import alerts
-from . import enforce
+from . import enforce, riskbrake, risksignals
 from . import rulebuilder as rb
 from .aws_io import Aws
 from .config import Config
 
-OWNED_SHADOW = (rb.HONEY_PREFIX, rb.INLINE_RATE)         # names this file may also REMOVE from the shadow group when the policy no longer asks for them
-OWNED_ENFORCE = (rb.INLINE_RATE,)
+OWNED_SHADOW = (rb.HONEY_PREFIX, rb.INLINE_RATE, rb.TOOL_PREFIX)         # names this file may also REMOVE from the shadow group when the policy no longer asks for them
+OWNED_ENFORCE = (rb.INLINE_RATE, rb.TOOL_PREFIX)
 
 
-def standing_wanted(cfg: Config, policy):
+def tool_entries(cfg: Config, policy):
+    """The customer's own attack-tool entries that are on (count or block). `block` is honoured only while the risk scorer is on, because the token's brake lives
+    there: with it off every entry is written as count."""
+    risk_on = bool(cfg.risk_enabled) and policy["risk"]["mode"] == "observe"
+    out = []
+    for t in policy["inline"].get("tool_tokens") or []:
+        if risksignals.check_token(t) or t.get("action", "count") == "off":
+            continue
+        out.append(dict(t, action=t.get("action", "count") if risk_on else "count"))
+    return out
+
+
+def standing_wanted(cfg: Config, policy, braked=frozenset()):
     """(shadow rules, enforce rules): what the policy asks for. Priorities are given when they are written."""
     never = cfg.never_block_arn
     inl, fl = policy["inline"], policy["fast_lane"]
@@ -36,6 +48,10 @@ def standing_wanted(cfg: Config, policy):
         shadow.append(rb.build_inline_rate_rule(inl["rate_path_prefix"], inl["rate_limit"], inl["rate_window_s"], never))
         if inl["rate"] == "block":
             enf.append(rb.build_inline_rate_rule(inl["rate_path_prefix"], inl["rate_limit"], inl["rate_window_s"], never, block=True))
+    for t in tool_entries(cfg, policy):
+        shadow.append(rb.build_tool_token_rule(t, never))
+        if t["action"] == "block" and risksignals.token_key(t) not in braked:
+            enf.append(rb.build_tool_token_rule(t, never, block=True))
     if fl["mode"] == "enforce":
         enf.append(rb.build_block_rule(cfg.block_set_arn, never))
     return shadow, enf
@@ -47,7 +63,8 @@ def standing_stage(aws: Aws, cfg: Config, policy, now):
     mode = enforce.effective_mode(aws, cfg, policy)
     if mode == "halted":
         return out                                    # the kill switch has been pulled: nothing is written until a person resumes
-    want_shadow, want_enf = standing_wanted(cfg, policy)
+    braked = riskbrake.braked_tokens(aws, cfg, policy) if policy["inline"].get("tool_tokens") else frozenset()
+    want_shadow, want_enf = standing_wanted(cfg, policy, braked)
     if mode != "enforce":
         want_enf = []
     for rule in want_enf:

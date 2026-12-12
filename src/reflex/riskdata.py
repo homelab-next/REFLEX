@@ -5,6 +5,8 @@ ATT&CK table in `attack.py`); nothing in the scorer names a rule.
 EVERY NUMBER HERE IS A STARTING VALUE, UNCALIBRATED. None has met real traffic. Findings and docs say so wherever they show one
 (`STARTING_VALUES_NOTE`) until a person approves a baseline (a later step)."""
 
+from . import risksignals
+
 STARTING_VALUES_NOTE = "starting values, uncalibrated: no points value or threshold here has met real traffic"
 
 # ---- classes ------------------------------------------------------------------------------------------------------------
@@ -45,6 +47,31 @@ RULES = {
     "sensor_alert_medium": _rule(15, "normal", "sensor", label="the sensor raised a medium-severity alert"),
     "sensor_alert_low": _rule(5, "normal", "sensor", label="the sensor raised a low-severity alert"),
     "sensor_notice": _rule(15, "normal", "sensor", label="the sensor raised a notice"),
+    # ---- step 7: the client profile and the names (design 4.0, 4.3, 17.2, 17.3). The names are brittle; the profile traits are medium and never open an episode alone.
+    "tool_token": _rule(50, "heavy", "tool_token", alone=True, label="the user agent carries the name of an attack tool", max_points=75),
+    "probe_marker": _rule(45, "heavy", "tool_token", alone=True, label="the request carries a framework's own probe marker or header", max_points=70),
+    "probe_marker_weak": _rule(20, "normal", "tool_token", label="the request carries an unsigned token or asks for an AI assistant's file", max_points=49),
+    "ua_tls_mismatch": _rule(15, "normal", "profile", label="a browser user agent on the TLS handshake of a script library", max_points=30),
+    "platform_shift": _rule(8, "normal", "profile", label="one TLS fingerprint claimed several platforms in minutes", max_points=16),
+    "script_ua": _rule(5, "normal", "profile", label="a script or library user agent asked for a page", max_points=10),
+    "fp_fanout": _rule(10, "normal", "profile", label="one rare TLS fingerprint came from many addresses or tools in minutes", max_points=20),
+    "indicator": _rule(15, "normal", "indicator", label="a value on the customer's own list of suspect values", max_points=30),
+    "profile_combo": _rule(45, "normal", "profile", label="several different client-profile traits from one client in minutes", max_points=49),
+    "ai_agent_attack": _rule(8, "normal", "profile", label="a person's own AI agent was seen with attack traffic from the same client", max_points=16),
+    # ---- step 8 of the batch (B): the other inbound rules
+    "block_adapt": _rule(35, "normal", "block_adapt", label="after WAF blocked a request, the same client came back to the route with a changed shape", max_points=49),
+    "exploit_attempt": _rule(8, "normal", "exploit_attempt", label="a request matched a managed rule group's exploit label", max_points=40),
+    # ---- step 10: pivoting (design 6.2, 17.4)
+    "reached_by_exploit": _rule(15, "normal", "reached_by_exploit", label="a request with an exploit signal that WAF let through reached this instance", max_points=30),
+    "exploit_callback": _rule(45, "heavy", "exploit_callback", alone=True, label="after an exploit signal reached it, this instance opened a connection it never had", max_points=70),
+    "exploit_callback_prober": _rule(60, "heavy", "exploit_callback", alone=True, label="this instance connected out to an address that sent it payload requests", max_points=90),
+    "east_west_new": _rule(20, "normal", "east_west_new", variant="ssh", label="a first connection to a private address on a remote-access or data port", max_points=40),
+    "internal_fanout": _rule(25, "normal", "internal_fanout", label="this instance tried many private addresses or ports it never contacted", max_points=49),
+    # ---- step 11: exfiltration (design 7.1); fixed floors, no baseline
+    "bulk_egress": _rule(40, "normal", "bulk_egress", label="far more bytes than the fixed floor left this instance for public addresses", max_points=49),
+    "new_destination_volume_burst": _rule(45, "heavy", "new_destination_volume", variant="burst", alone=True, label="a destination new in the last day received a large volume in an hour", max_points=70),
+    "new_destination_volume_daily": _rule(12, "normal", "new_destination_volume", variant="daily", label="a destination new in the last month received a large volume in a day", max_points=24),
+    "large_response": _rule(25, "normal", "large_response", label="one client was sent far more bytes than the fixed floor, or fetched very many objects", max_points=49),
 }
 
 # ---- the windows (design 1.2) --------------------------------------------------------------------------------------------
@@ -94,8 +121,8 @@ MAX_EVIDENCE = 120                 # a cleaned evidence key is cut here
 # ---- the signal data pack (design 4.4): data with a version, never code --------------------------------------------------
 # Later steps add their sections (script-class tool names, model-hub domains, pivot ports...). A customer may replace the pack through the
 # `/<prefix>/signals` parameter; `check_signals` is the shape such a replacement must have.
-SIGNALS = {"version": 1, "note": STARTING_VALUES_NOTE, "sections": {}}
-SIGNAL_SECTIONS = ()               # the names a pack may carry; each later step adds its own
+SIGNALS = risksignals.shipped()      # src/reflex/signals.json: reviewed data, each value with source, date and confidence
+SIGNAL_SECTIONS = risksignals.SECTIONS
 
 
 def points_of(rule, risk_policy=None):
@@ -145,22 +172,8 @@ def check_registry(rules=None, open_threshold=None):
 
 
 def check_signals(doc):
-    """The shape of a signal pack (the shipped one or a customer's replacement): {version, note?, sections: {name: ...}}. Unknown sections are refused."""
-    if not isinstance(doc, dict):
-        return ["signals must be an object"]
-    e = []
-    if set(doc) - {"version", "note", "sections"}:
-        e.append(f"unknown keys {sorted(set(doc) - {'version', 'note', 'sections'})}")
-    if not (isinstance(doc.get("version"), int) and not isinstance(doc.get("version"), bool) and doc["version"] >= 1):
-        e.append("version must be an integer of 1 or more")
-    sec = doc.get("sections")
-    if not isinstance(sec, dict):
-        e.append("sections must be an object")
-    else:
-        for k in sec:
-            if k not in SIGNAL_SECTIONS:
-                e.append(f"unknown signals section {str(k)[:40]!r}")
-    return e
+    """The shape of a signal pack (the shipped one or a customer's replacement). Unknown sections are refused; every token and marker is checked."""
+    return risksignals.check_pack(doc)
 
 
 def settings_of(risk_policy=None):

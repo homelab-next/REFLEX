@@ -725,6 +725,7 @@ Plus, by exact names: `sqs:ReceiveMessage`, `sqs:DeleteMessage`, `sqs:GetQueueAt
 
 - **It reads more than the design of the scorer first listed.** The reads of `summaries/*` and `findings/*` are an addition: the timer folds the slow lane's first-seen, GuardDuty and sensor findings into the same ledger of observations. It writes nothing there that the slow lane reads except findings of its own.
 - **It never touches the proposal ledger.** The risk table is a separate table so that a role can be given this one without the other; the two never share a key.
+- **Step 7 additions (batch 2).** The risk role also reads `established/*` of the work bucket (the slow lane's established-client list). The apply role gains one read, `s3:GetObject` on `risk/brake.json` only and only when the scorer is installed, so that the standing stage can write a braked attack-tool token as Count (design 4.0's brake).
 - **The normalise role** gains a read of `risk/events/*` (only when the scorer is installed). The signals and risk-baseline parameters named in the scorer's design are not made by this version and not readable by this role; a later step adds them with their own read.
 - **Observe only.** Nothing here can propose, and the explicit Deny above would stop a firewall write if a later change tried one. The comparison test and the IAM scan read this role like the others.
 

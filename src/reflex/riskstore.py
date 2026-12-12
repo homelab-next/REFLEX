@@ -110,6 +110,12 @@ class MemoryStore:
         r = self.rows.get((entity_pk(entity), sk))
         return None if r is None else {k: (sorted(v) if isinstance(v, set) else v) for k, v in r.items() if k != "ttl"}
 
+    def counters(self, entity, prefix, limit=500):
+        """[(sk, counter)] of an entity's rows whose sort key starts with `prefix` (a bounded read)."""
+        pk = entity_pk(entity)
+        return [(s, {k: (sorted(v) if isinstance(v, set) else v) for k, v in r.items() if k != "ttl"})
+                for (p, s), r in sorted(self.rows.items()) if p == pk and s.startswith(prefix)][:limit]
+
     # ---- the write budget ------------------------------------------------------------------------------------------
     def take_budget(self, hour_key, n, limit, now):
         """Take up to `n` of this hour's `limit` writes; returns how many were granted (0 when the hour is used up). Shared by every invocation."""
@@ -217,6 +223,10 @@ class DynamoStore:
     def counter(self, entity, sk):
         r = self.aws.get_item(self.table, entity_pk(entity), sk)
         return None if r is None else {k: (sorted(v) if isinstance(v, set) else v) for k, v in r.items() if k not in ("ttl", "pk", "sk")}
+
+    def counters(self, entity, prefix, limit=500):
+        return [(r["sk"], {k: (sorted(v) if isinstance(v, set) else v) for k, v in r.items() if k not in ("ttl", "pk", "sk")})
+                for r in self.aws.query_sk_prefix(self.table, entity_pk(entity), prefix, limit)]
 
     # ---- the write budget ------------------------------------------------------------------------------------------
     def take_budget(self, hour_key, n, limit, now):

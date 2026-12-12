@@ -97,6 +97,7 @@ ROWS = {
     ("guardduty", None): _r(None, None, None, None, "a type with no entry in the static map"),
     ("sensor", None): _r(None, None, None, None, "the rule's own metadata decides, if its id is in this table; none is read yet"),
     ("tool_token", None): _r("reconnaissance", "medium", "T1595.002", "low", "the name says which tool, not what it was doing"),
+    ("block_adapt", None): _r("initial-access", "medium", "T1190", "medium", "a developer fixing a blocked request by hand looks the same, once or twice"),
     ("indicator", None): _r(None, None, None, None, "someone else's judgement"),
     ("callback_service", "webhook"): _r("exfiltration", "low", "T1567", "low", "check against the pinned data"),
     ("callback_service", "tunnel"): _r("command-and-control", "low", "T1572", "low"),

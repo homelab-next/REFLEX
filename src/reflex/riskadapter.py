@@ -16,14 +16,16 @@ GUARDDUTY_FAMILIES = (          # a static, ordered map from a finding type to a
 SENSOR_SEVERITY = {"high": "high", "medium": "medium", "low": "low"}
 
 
-def make_observation(entity, rule, evidence, first, last, now):
-    """One observation for `entity` and `rule`, or None if the rule is unknown. The ATT&CK mapping, class and points come from the registry."""
+def make_observation(entity, rule, evidence, first, last, now, variant=None, points=None):
+    """One observation for `entity` and `rule`, or None if the rule is unknown. The ATT&CK mapping, class and points come from the registry; a rule whose
+    points depend on the case (a profile combination, a vulnerability class) passes them, never above the rule's shipped maximum."""
     r = riskdata.RULES.get(rule)
     if r is None or not isinstance(entity, str):
         return None
     ev = clean_text(evidence, riskdata.MAX_EVIDENCE).strip() or "-"
-    m = attack.mapping(r["attack"], _variant(rule, r))
-    return {"entity": entity, "rule": rule, "evidence": ev, **m, "class": r["class"], "points": r["points"], "first": first, "last": last,
+    m = attack.mapping(r["attack"], variant or _variant(rule, r))
+    pts = r["points"] if points is None else min(points, r["max"])
+    return {"entity": entity, "rule": rule, "evidence": ev, **m, "class": r["class"], "points": pts, "first": first, "last": last,
             "days": sorted({first[:10], last[:10]}), "seen": now}
 
 

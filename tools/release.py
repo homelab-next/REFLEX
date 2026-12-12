@@ -33,7 +33,7 @@ def version(root=ROOT):
 def lambda_zip(root=ROOT):
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        for p in sorted((root / "src/reflex").rglob("*.py")):
+        for p in sorted(list((root / "src/reflex").rglob("*.py")) + list((root / "src/reflex").glob("*.json"))):      # the signal data pack travels with the code, licence text inside
             info = zipfile.ZipInfo("reflex/" + p.relative_to(root / "src/reflex").as_posix(), EPOCH)
             info.external_attr = 0o644 << 16
             info.compress_type = zipfile.ZIP_DEFLATED

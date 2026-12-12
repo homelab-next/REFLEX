@@ -5,7 +5,8 @@ EVERY NUMBER IS A STARTING VALUE, UNCALIBRATED (riskdata.STARTING_VALUES_NOTE); 
 
 Two readings where the design is silent or cannot be kept (both listed in the README's resolved list):
   * The rule and technique caps "never cut a single observation below its own points": a capped group is never worth less than its largest member
-    (the cap is max(cap, largest value)); the others are scaled in proportion.
+    (the cap is max(cap, largest value before any cap)); the others are scaled in proportion. The value before ANY cap is used so that adding an
+    observation can never lower a score (found by the property test once a single observation could be worth 60 and be scaled by the rule cap).
   * The chain bonus is taken over observation pairs, not over the first sighting of a whole stage, so that adding an observation can never lower a
     score (a late record that moves a stage's first sighting earlier must not break a step it used to make). With one observation per stage the two
     readings are the same."""
@@ -45,7 +46,7 @@ def _cap(items, keyfn, cap, keep_largest, level, bits):
     for k in sorted(groups, key=str):
         g = groups[k]
         total = sum(i["value"] for i in g)
-        eff = max(cap, max(i["value"] for i in g)) if keep_largest else cap
+        eff = max(cap, max(i["raw"] for i in g)) if keep_largest else cap     # the largest value BEFORE any cap: a lower level's scaling must not lower a higher level's allowance
         if total > eff + 1e-9:
             f = eff / total
             for i in g:
@@ -74,7 +75,7 @@ def score_window(observations, now, window, settings=None, habits=frozenset()):
         habit = riskdata.HABIT_FACTOR if (o["class"] == "normal" and rule["class"] == "normal" and _key(o) in habits) else 1.0
         decay = 0.5 ** ((t_now - last) / 3600.0 / half) if half else 1.0
         items.append({"o": o, "rule": o["rule"], "technique": o["technique"], "tactic": o["tactic"], "base": base, "habit": habit, "decay": decay,
-                      "value": base * habit * decay, "first": epoch(o["first"]),
+                      "value": base * habit * decay, "raw": base * habit * decay, "first": epoch(o["first"]),
                       "stage": o["tactic"] if o["tactic"] and attack.counts_for_chain(o["tactic_conf"]) else None})
     bits = []
     _cap(items, lambda i: i["rule"], caps["rule"], True, "rule", bits)

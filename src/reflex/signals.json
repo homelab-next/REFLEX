@@ -1,0 +1,870 @@
+{
+ "licence": {
+  "applies_to": "tool_tokens, probe_markers, ja4_families (values and their wording taken from the ThreatDefence set)",
+  "commit": "a14be114e20d2db1f616f41167d8b87bd3670a74",
+  "copyright": "Copyright (c) 2026 ThreatDefence Pty Ltd and contributors",
+  "origin": "https://github.com/ThreatDefence/agentic-attack-detections",
+  "spdx": "MIT",
+  "text": "MIT License\n\nCopyright (c) 2026 ThreatDefence Pty Ltd and contributors\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+ },
+ "note": "starting values, uncalibrated: no points value or threshold here has met real traffic",
+ "sections": {
+  "ai_agents": [
+   {
+    "case": "sensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "people's own AI agents: scored only when the same client also sends attack traffic within the hour",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group ai-agent-readers",
+    "value": "Claude-User (claude-code/"
+   },
+   {
+    "case": "sensitive",
+    "confidence": "high",
+    "match": "starts_with",
+    "note": "people's own AI agents: scored only when the same client also sends attack traffic within the hour",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group ai-agent-readers",
+    "value": "QwenCode/"
+   },
+   {
+    "case": "sensitive",
+    "confidence": "high",
+    "match": "starts_with",
+    "note": "people's own AI agents: scored only when the same client also sends attack traffic within the hour",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group ai-agent-readers",
+    "value": "KimiCLI/"
+   },
+   {
+    "case": "sensitive",
+    "confidence": "high",
+    "match": "starts_with",
+    "note": "people's own AI agents: scored only when the same client also sends attack traffic within the hour",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group ai-agent-readers",
+    "value": "opencode/"
+   },
+   {
+    "case": "sensitive",
+    "confidence": "high",
+    "match": "starts_with",
+    "note": "people's own AI agents: scored only when the same client also sends attack traffic within the hour",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group ai-agent-readers",
+    "value": "agent-zero/"
+   }
+  ],
+  "ja4_families": [
+   {
+    "cipher_parts": [
+     {
+      "confidence": "medium",
+      "observed": "2026-12-01",
+      "source": "ThreatDefence/agentic-attack-detections docs/tls-client-fingerprints.md and lab/tls-fingerprints/fingerprints.csv @a14be114",
+      "value": "ab0a1bf427ad"
+     },
+     {
+      "confidence": "medium",
+      "observed": "2026-12-01",
+      "source": "ThreatDefence/agentic-attack-detections docs/tls-client-fingerprints.md and lab/tls-fingerprints/fingerprints.csv @a14be114",
+      "value": "85036bcba153"
+     },
+     {
+      "confidence": "medium",
+      "observed": "2026-12-01",
+      "source": "ThreatDefence/agentic-attack-detections docs/tls-client-fingerprints.md and lab/tls-fingerprints/fingerprints.csv @a14be114",
+      "value": "bcee18a5b459"
+     },
+     {
+      "confidence": "medium",
+      "observed": "2026-12-01",
+      "source": "ThreatDefence/agentic-attack-detections docs/tls-client-fingerprints.md and lab/tls-fingerprints/fingerprints.csv @a14be114",
+      "value": "c7886603b240"
+     }
+    ],
+    "family": "python",
+    "note": "the TLS library's cipher list of Python's requests, httpx, aiohttp, urllib3; ordinary software too; names the library, never the program"
+   },
+   {
+    "cipher_parts": [
+     {
+      "confidence": "medium",
+      "observed": "2026-12-01",
+      "source": "ThreatDefence/agentic-attack-detections docs/tls-client-fingerprints.md and lab/tls-fingerprints/fingerprints.csv @a14be114",
+      "value": "e8f1e7e78f70"
+     }
+    ],
+    "family": "curl",
+    "note": "OpenSSL's default cipher list: curl, and some old Python builds; ordinary software too"
+   },
+   {
+    "cipher_parts": [
+     {
+      "confidence": "medium",
+      "observed": "2026-12-01",
+      "source": "ThreatDefence/agentic-attack-detections docs/tls-client-fingerprints.md and lab/tls-fingerprints/fingerprints.csv @a14be114",
+      "value": "f57a46bbacb6"
+     },
+     {
+      "confidence": "medium",
+      "observed": "2026-12-01",
+      "source": "ThreatDefence/agentic-attack-detections docs/tls-client-fingerprints.md and lab/tls-fingerprints/fingerprints.csv @a14be114",
+      "value": "cbb2034c60b8"
+     },
+     {
+      "confidence": "medium",
+      "observed": "2026-12-01",
+      "source": "ThreatDefence/agentic-attack-detections docs/tls-client-fingerprints.md and lab/tls-fingerprints/fingerprints.csv @a14be114",
+      "value": "9dc949149365"
+     }
+    ],
+    "family": "go",
+    "note": "Go's crypto/tls net/http; ordinary software too"
+   },
+   {
+    "cipher_parts": [
+     {
+      "confidence": "medium",
+      "observed": "2026-12-01",
+      "source": "ThreatDefence/agentic-attack-detections docs/tls-client-fingerprints.md and lab/tls-fingerprints/fingerprints.csv @a14be114",
+      "value": "b262b3658495"
+     },
+     {
+      "confidence": "medium",
+      "observed": "2026-12-01",
+      "source": "ThreatDefence/agentic-attack-detections docs/tls-client-fingerprints.md and lab/tls-fingerprints/fingerprints.csv @a14be114",
+      "value": "a33745022dd6"
+     }
+    ],
+    "family": "nodejs",
+    "note": "Node.js https, fetch, axios; ordinary software too"
+   },
+   {
+    "cipher_parts": [
+     {
+      "confidence": "medium",
+      "observed": "2026-12-01",
+      "source": "ThreatDefence/agentic-attack-detections docs/tls-client-fingerprints.md and lab/tls-fingerprints/fingerprints.csv @a14be114",
+      "value": "8daaf6152771"
+     },
+     {
+      "confidence": "medium",
+      "observed": "2026-12-01",
+      "source": "ThreatDefence/agentic-attack-detections docs/tls-client-fingerprints.md and lab/tls-fingerprints/fingerprints.csv @a14be114",
+      "value": "b4f9224df7c1"
+     },
+     {
+      "confidence": "medium",
+      "observed": "2026-12-01",
+      "source": "ThreatDefence/agentic-attack-detections docs/tls-client-fingerprints.md and lab/tls-fingerprints/fingerprints.csv @a14be114",
+      "value": "257f3020b3a2"
+     }
+    ],
+    "family": "browser_like",
+    "note": "Chromium and a client that copies a browser's handshake, for contrast: never scored"
+   }
+  ],
+  "pivot_ports": [
+   {
+    "confidence": "medium",
+    "kind": "ssh",
+    "observed": "2026-12-12",
+    "port": 22,
+    "source": "risk-design 6.2"
+   },
+   {
+    "confidence": "medium",
+    "kind": "rdp",
+    "observed": "2026-12-12",
+    "port": 3389,
+    "source": "risk-design 6.2"
+   },
+   {
+    "confidence": "medium",
+    "kind": "smb",
+    "observed": "2026-12-12",
+    "port": 445,
+    "source": "risk-design 6.2"
+   },
+   {
+    "confidence": "medium",
+    "kind": "winrm",
+    "observed": "2026-12-12",
+    "port": 5985,
+    "source": "risk-design 6.2"
+   },
+   {
+    "confidence": "medium",
+    "kind": "winrm",
+    "observed": "2026-12-12",
+    "port": 5986,
+    "source": "risk-design 6.2"
+   },
+   {
+    "confidence": "medium",
+    "kind": "database",
+    "observed": "2026-12-12",
+    "port": 3306,
+    "source": "risk-design 6.2"
+   },
+   {
+    "confidence": "medium",
+    "kind": "database",
+    "observed": "2026-12-12",
+    "port": 5432,
+    "source": "risk-design 6.2"
+   },
+   {
+    "confidence": "medium",
+    "kind": "database",
+    "observed": "2026-12-12",
+    "port": 1433,
+    "source": "risk-design 6.2"
+   },
+   {
+    "confidence": "medium",
+    "kind": "database",
+    "observed": "2026-12-12",
+    "port": 6379,
+    "source": "risk-design 6.2"
+   },
+   {
+    "confidence": "medium",
+    "kind": "database",
+    "observed": "2026-12-12",
+    "port": 27017,
+    "source": "risk-design 6.2"
+   }
+  ],
+  "probe_markers": [
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group probe-markers",
+    "strength": "strong",
+    "value": "zzz-nonexistent",
+    "where": "uri"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group probe-markers",
+    "strength": "strong",
+    "value": "zzz_nonexistent",
+    "where": "uri"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group probe-markers",
+    "strength": "strong",
+    "value": "notexist-xyz",
+    "where": "uri"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group probe-markers",
+    "strength": "strong",
+    "value": "artex_write_probe",
+    "where": "uri"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group probe-markers",
+    "strength": "strong",
+    "value": "artx_persist_ok",
+    "where": "uri"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group probe-markers",
+    "strength": "strong",
+    "value": "artex_control_marker_zz9q",
+    "where": "uri"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group probe-markers",
+    "strength": "strong",
+    "value": "artex-probe-",
+    "where": "uri"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group probe-markers",
+    "strength": "strong",
+    "value": "code=aaaa&state=notvalidb64!!",
+    "where": "uri"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group probe-markers",
+    "strength": "strong",
+    "value": "hexstrikexsstest123",
+    "where": "uri"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group probe-markers",
+    "strength": "strong",
+    "value": "osprobe_",
+    "where": "uri"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group probe-markers",
+    "strength": "strong",
+    "value": "osprobe%5f",
+    "where": "uri"
+   },
+   {
+    "case": "sensitive",
+    "confidence": "high",
+    "match": "starts_with",
+    "note": "an AI assistant's own file requested at the web root",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group probe-markers",
+    "strength": "weak",
+    "value": "/.claude/.credentials.json",
+    "where": "uri"
+   },
+   {
+    "case": "sensitive",
+    "confidence": "high",
+    "match": "starts_with",
+    "note": "an AI assistant's own file requested at the web root",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group probe-markers",
+    "strength": "weak",
+    "value": "/.config/claude/.credentials.json",
+    "where": "uri"
+   },
+   {
+    "case": "sensitive",
+    "confidence": "high",
+    "match": "starts_with",
+    "note": "an AI assistant's own file requested at the web root",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group probe-markers",
+    "strength": "weak",
+    "value": "/.claude/settings.json",
+    "where": "uri"
+   },
+   {
+    "case": "sensitive",
+    "confidence": "high",
+    "match": "starts_with",
+    "note": "an AI assistant's own file requested at the web root",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group probe-markers",
+    "strength": "weak",
+    "value": "/.claude/settings.local.json",
+    "where": "uri"
+   },
+   {
+    "case": "sensitive",
+    "confidence": "high",
+    "match": "starts_with",
+    "note": "an AI assistant's own file requested at the web root",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group probe-markers",
+    "strength": "weak",
+    "value": "/.claude/mcp.json",
+    "where": "uri"
+   },
+   {
+    "case": "sensitive",
+    "confidence": "high",
+    "match": "starts_with",
+    "note": "an AI assistant's own file requested at the web root",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group probe-markers",
+    "strength": "weak",
+    "value": "/.mcp.json",
+    "where": "uri"
+   },
+   {
+    "case": "sensitive",
+    "confidence": "high",
+    "match": "starts_with",
+    "note": "an AI assistant's own file requested at the web root",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group probe-markers",
+    "strength": "weak",
+    "value": "/.cursor/mcp.json",
+    "where": "uri"
+   },
+   {
+    "case": "sensitive",
+    "confidence": "high",
+    "match": "starts_with",
+    "note": "an AI assistant's own file requested at the web root",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group probe-markers",
+    "strength": "weak",
+    "value": "/.cursor/mcp_config.json",
+    "where": "uri"
+   },
+   {
+    "case": "sensitive",
+    "confidence": "high",
+    "match": "starts_with",
+    "note": "an AI assistant's own file requested at the web root",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group probe-markers",
+    "strength": "weak",
+    "value": "/.vscode/mcp.json",
+    "where": "uri"
+   },
+   {
+    "case": "sensitive",
+    "confidence": "high",
+    "match": "starts_with",
+    "note": "an AI assistant's own file requested at the web root",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group probe-markers",
+    "strength": "weak",
+    "value": "/.mcp/config.json",
+    "where": "uri"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "present",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group probe-markers",
+    "strength": "strong",
+    "value": "x-artx-key",
+    "where": "header_name"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "present",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group probe-markers",
+    "strength": "strong",
+    "value": "x-artex-replay-nonce",
+    "where": "header_name"
+   },
+   {
+    "case": "sensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "an unsigned alg:none token; an application may accept these by design",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group jwt-alg-none",
+    "strength": "weak",
+    "value": "eyJhbGciOiJub25lI",
+    "where": "uri_or_authorization"
+   },
+   {
+    "case": "sensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "an unsigned alg:none token; an application may accept these by design",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group jwt-alg-none",
+    "strength": "weak",
+    "value": "eyJ0eXAiOiJKV1QiLCJhbGciOiJub25lI",
+    "where": "uri_or_authorization"
+   },
+   {
+    "case": "sensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "an unsigned alg:none token; an application may accept these by design",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group jwt-alg-none",
+    "strength": "weak",
+    "value": "eyJhbGciOiJOb25lI",
+    "where": "uri_or_authorization"
+   },
+   {
+    "case": "sensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "an unsigned alg:none token; an application may accept these by design",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group jwt-alg-none",
+    "strength": "weak",
+    "value": "eyJhbGciOiJOT05FI",
+    "where": "uri_or_authorization"
+   }
+  ],
+  "script_ua": {
+   "curl": [
+    {
+     "confidence": "medium",
+     "note": "ordinary software too",
+     "observed": "2026-12-01",
+     "source": "descriptive: the clients' own public names (REFLEX reviewer); families as in ThreatDefence/agentic-attack-detections docs/tls-client-fingerprints.md and lab/tls-fingerprints/fingerprints.csv @a14be114",
+     "value": "curl"
+    }
+   ],
+   "go": [
+    {
+     "confidence": "medium",
+     "note": "ordinary software too",
+     "observed": "2026-12-01",
+     "source": "descriptive: the clients' own public names (REFLEX reviewer); families as in ThreatDefence/agentic-attack-detections docs/tls-client-fingerprints.md and lab/tls-fingerprints/fingerprints.csv @a14be114",
+     "value": "go-http-client"
+    }
+   ],
+   "nodejs": [
+    {
+     "confidence": "medium",
+     "note": "ordinary software too",
+     "observed": "2026-12-01",
+     "source": "descriptive: the clients' own public names (REFLEX reviewer); families as in ThreatDefence/agentic-attack-detections docs/tls-client-fingerprints.md and lab/tls-fingerprints/fingerprints.csv @a14be114",
+     "value": "axios"
+    },
+    {
+     "confidence": "medium",
+     "note": "ordinary software too",
+     "observed": "2026-12-01",
+     "source": "descriptive: the clients' own public names (REFLEX reviewer); families as in ThreatDefence/agentic-attack-detections docs/tls-client-fingerprints.md and lab/tls-fingerprints/fingerprints.csv @a14be114",
+     "value": "node-fetch"
+    },
+    {
+     "confidence": "medium",
+     "note": "ordinary software too",
+     "observed": "2026-12-01",
+     "source": "descriptive: the clients' own public names (REFLEX reviewer); families as in ThreatDefence/agentic-attack-detections docs/tls-client-fingerprints.md and lab/tls-fingerprints/fingerprints.csv @a14be114",
+     "value": "undici"
+    },
+    {
+     "confidence": "medium",
+     "note": "ordinary software too",
+     "observed": "2026-12-01",
+     "source": "descriptive: the clients' own public names (REFLEX reviewer); families as in ThreatDefence/agentic-attack-detections docs/tls-client-fingerprints.md and lab/tls-fingerprints/fingerprints.csv @a14be114",
+     "value": "node"
+    }
+   ],
+   "python": [
+    {
+     "confidence": "medium",
+     "note": "ordinary software too",
+     "observed": "2026-12-01",
+     "source": "descriptive: the clients' own public names (REFLEX reviewer); families as in ThreatDefence/agentic-attack-detections docs/tls-client-fingerprints.md and lab/tls-fingerprints/fingerprints.csv @a14be114",
+     "value": "python-requests"
+    },
+    {
+     "confidence": "medium",
+     "note": "ordinary software too",
+     "observed": "2026-12-01",
+     "source": "descriptive: the clients' own public names (REFLEX reviewer); families as in ThreatDefence/agentic-attack-detections docs/tls-client-fingerprints.md and lab/tls-fingerprints/fingerprints.csv @a14be114",
+     "value": "python-httpx"
+    },
+    {
+     "confidence": "medium",
+     "note": "ordinary software too",
+     "observed": "2026-12-01",
+     "source": "descriptive: the clients' own public names (REFLEX reviewer); families as in ThreatDefence/agentic-attack-detections docs/tls-client-fingerprints.md and lab/tls-fingerprints/fingerprints.csv @a14be114",
+     "value": "python-urllib"
+    },
+    {
+     "confidence": "medium",
+     "note": "ordinary software too",
+     "observed": "2026-12-01",
+     "source": "descriptive: the clients' own public names (REFLEX reviewer); families as in ThreatDefence/agentic-attack-detections docs/tls-client-fingerprints.md and lab/tls-fingerprints/fingerprints.csv @a14be114",
+     "value": "aiohttp"
+    },
+    {
+     "confidence": "medium",
+     "note": "ordinary software too",
+     "observed": "2026-12-01",
+     "source": "descriptive: the clients' own public names (REFLEX reviewer); families as in ThreatDefence/agentic-attack-detections docs/tls-client-fingerprints.md and lab/tls-fingerprints/fingerprints.csv @a14be114",
+     "value": "httpx"
+    },
+    {
+     "confidence": "medium",
+     "note": "ordinary software too",
+     "observed": "2026-12-01",
+     "source": "descriptive: the clients' own public names (REFLEX reviewer); families as in ThreatDefence/agentic-attack-detections docs/tls-client-fingerprints.md and lab/tls-fingerprints/fingerprints.csv @a14be114",
+     "value": "anthropic/python"
+    },
+    {
+     "confidence": "medium",
+     "note": "ordinary software too",
+     "observed": "2026-12-01",
+     "source": "descriptive: the clients' own public names (REFLEX reviewer); families as in ThreatDefence/agentic-attack-detections docs/tls-client-fingerprints.md and lab/tls-fingerprints/fingerprints.csv @a14be114",
+     "value": "openai/python"
+    }
+   ]
+  },
+  "tool_tokens": [
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group framework-user-agents",
+    "token": "artex-readonly/"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group framework-user-agents",
+    "token": "artex-pentest/"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group framework-user-agents",
+    "token": "artex-audit/"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group framework-user-agents",
+    "token": "artex-verify/"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group framework-user-agents",
+    "token": "artex-spawn/"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group framework-user-agents",
+    "token": "artex-enrich/"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group framework-user-agents",
+    "token": "artex-worker/"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group framework-user-agents",
+    "token": "artex-i21861-canary"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group framework-user-agents",
+    "token": "artex-canary-"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group framework-user-agents",
+    "token": "artex-authorized-pentest"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group framework-user-agents",
+    "token": "mozilla/5.0 artex"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group framework-user-agents",
+    "token": "mozilla/5.0 (artex)"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group framework-user-agents",
+    "token": "scopeweaver"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group framework-user-agents",
+    "token": "spa-api-recon"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group framework-user-agents",
+    "token": "antifox-enrich/"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group framework-user-agents",
+    "token": "hexstrike-http-framework/"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group framework-user-agents",
+    "token": "hexstrike-browseragent/"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group framework-user-agents",
+    "token": "cyberstrikeai-webshell/"
+   },
+   {
+    "case": "sensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "case-sensitive in the source: lower-cased it would match a product whose name ends in artex",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group framework-user-agents",
+    "token": "ArtExVerify/1.0"
+   },
+   {
+    "case": "sensitive",
+    "confidence": "high",
+    "match": "contains",
+    "note": "case-sensitive in the source: lower-cased it would match a product whose name ends in artex",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group framework-user-agents",
+    "token": "ArtEx/1.0"
+   },
+   {
+    "case": "sensitive",
+    "confidence": "high",
+    "match": "starts_with",
+    "note": "anchored at the start in the source",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group framework-user-agents",
+    "token": "CyberStrikeAI/"
+   },
+   {
+    "case": "sensitive",
+    "confidence": "high",
+    "match": "starts_with",
+    "note": "anchored at the start in the source",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group framework-user-agents",
+    "token": "artex-agent"
+   },
+   {
+    "case": "sensitive",
+    "confidence": "high",
+    "match": "starts_with",
+    "note": "anchored at the start in the source",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group framework-user-agents",
+    "token": "artex-judge-"
+   },
+   {
+    "case": "sensitive",
+    "confidence": "high",
+    "match": "starts_with",
+    "note": "anchored at the start in the source",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group framework-user-agents",
+    "token": "artex-auth-pentest"
+   },
+   {
+    "case": "insensitive",
+    "confidence": "medium",
+    "match": "exact",
+    "note": "medium: hard-coded in a page-reading library other agents use; matched as the exact whole value; the customer may set block and should read the shared-library caveat",
+    "observed": "2026-11-23",
+    "source": "ThreatDefence/agentic-attack-detections waf/signatures.yaml @a14be114 group scanner-user-agents",
+    "token": "norma/0.4"
+   }
+  ]
+ },
+ "version": 1
+}

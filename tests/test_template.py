@@ -531,3 +531,12 @@ def test_risk_role_matches_design_section_8():
         assert got == cfn.as_list(d["Resource"]), d["Sid"]
     assert seen == {"OwnTable", "NeverTheFirewallsOrTheModelOrTheParameters", "NeverInvokeApprove"}
     assert {s for s in ours} - seen == {"OwnQueue", "ReadLogObjects", "ReadSlowLaneSummariesFindingsAndOwnFiles", "ListWork", "WriteFindingsAndOwnFiles", "ReadPolicy", "WakeNormalise", "OwnLogs"}
+
+
+def test_the_apply_role_reads_only_the_tool_token_brake_and_only_when_the_scorer_is_installed():
+    off = {s["Sid"] for s in cfn.role_statements(T, "ApplyRole") if "Sid" in s}
+    on = {s["Sid"]: s for s in cfn.role_statements(T, "ApplyRole", cfn.params_on(T)) if "Sid" in s}
+    assert "ReadToolTokenBrake" not in off
+    assert cfn.as_list(on["ReadToolTokenBrake"]["Resource"])[0].endswith("/risk/brake.json") and on["ReadToolTokenBrake"]["Action"] == "s3:GetObject"
+    risk = {s["Sid"]: s for s in cfn.role_statements(T, "RiskRole", cfn.params_on(T)) if "Sid" in s}
+    assert any(r.endswith("/established/*") for r in cfn.as_list(risk["ReadSlowLaneSummariesFindingsAndOwnFiles"]["Resource"]))

@@ -28,6 +28,7 @@ DECOY_PREFIX = "reflex-decoy-"
 LABEL_DECOY = "reflex:decoy"                  # the fast lane's subscription filter matches records that carry one of these labels (design section 19)
 LABEL_HONEY = "reflex:honeytoken"
 HONEY_PREFIX = "reflex-honey-"
+TOOL_PREFIX = "reflex-tool-"               # one standing rule per attack-tool token the customer wrote (design 4.0): drops the matching REQUEST, never the address
 INLINE_RATE = "reflex-inline-rate"           # the standing, site-wide rate-based rule (WAF counts per address itself)
 RULE_WCU_ESTIMATE = {"watch": 4, "decoy": 5, "rate": 10}      # approximate; WAF's CheckCapacity is the authority (check)
 
@@ -175,6 +176,24 @@ def build_inline_rate_rule(prefix, limit, window_s, never_arn, block=False, prio
     if block:
         r["Action"] = {"Block": {}}
     return r
+
+
+def tool_rule_name(entry):
+    return TOOL_PREFIX + hashlib.sha256(f"{entry['match']}|{entry['case']}|{entry['token']}".encode()).hexdigest()[:12]
+
+
+def build_tool_token_rule(entry, never_arn, block=False, priority=0):
+    """The standing rule for one attack-tool token: the User-Agent header against the token, with the entry's own match kind and case (design 17.2), AND NOT the
+    never-block set. Count in the shadow group; Block in the enforce group only for a token the customer wrote as `block`. It drops the request, nothing else."""
+    sens = entry["case"] == "sensitive"
+    needle = entry["token"] if sens else entry["token"].lower()
+    constraint = {"exact": "EXACTLY", "starts_with": "STARTS_WITH", "contains": "CONTAINS"}.get(entry["match"])
+    if constraint is None or not 4 <= len(needle) <= 60:
+        raise RuleBuildError("not a usable attack-tool token")
+    cond = {"ByteMatchStatement": {"SearchString": needle.encode("utf-8"), "FieldToMatch": {"SingleHeader": {"Name": "user-agent"}},
+                                   "TextTransformations": [{"Priority": 0, "Type": "NONE" if sens else "LOWERCASE"}], "PositionalConstraint": constraint}}
+    name = tool_rule_name(entry)
+    return {"Name": name, "Priority": priority, "Statement": _wrap(cond, never_arn), "Action": {"Block": {}} if block else {"Count": {}}, "VisibilityConfig": _vis(name)}
 
 
 def touches_protected(prefix, protected):

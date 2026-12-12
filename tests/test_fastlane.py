@@ -515,7 +515,7 @@ def test_a_bad_fast_lane_or_inline_setting_is_refused(bad):
 
 def test_the_defaults_leave_everything_off():
     p = load_policy(json.dumps({"version": 1}))
-    assert p["fast_lane"]["mode"] == "off" and p["inline"] == {"decoys": "off", "rate": "off", "rate_limit": 1000, "rate_window_s": 300, "rate_path_prefix": "/"}
+    assert p["fast_lane"]["mode"] == "off" and p["inline"] == {"decoys": "off", "rate": "off", "rate_limit": 1000, "rate_window_s": 300, "rate_path_prefix": "/", "tool_tokens": []}
     assert standing.standing_wanted(__import__("reflex.config", fromlist=["x"]).Config(names=__import__("reflex.names", fromlist=["x"]).Names()), p) == ([], [])
 
 
