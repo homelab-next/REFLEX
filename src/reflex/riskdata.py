@@ -161,3 +161,12 @@ def check_signals(doc):
             if k not in SIGNAL_SECTIONS:
                 e.append(f"unknown signals section {str(k)[:40]!r}")
     return e
+
+
+def settings_of(risk_policy=None):
+    """The scorer's settings: the customer's `risk` section over the shipped values, section by section (a customer who sets one cap keeps the others)."""
+    rp = risk_policy or {}
+    caps = {**CAPS, **{k: v for k, v in (rp.get("caps") or {}).items() if k in CAPS}}
+    hl = {w: v["half_life_hours"] for w, v in WINDOWS.items() if v["half_life_hours"]}
+    hl.update({k: v for k, v in (rp.get("half_life_hours") or {}).items() if k in hl})
+    return {"caps": caps, "half_life_hours": hl, "points": dict(rp.get("points") or {}), "thresholds": thresholds_of(rp)}
