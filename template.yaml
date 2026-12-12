@@ -165,6 +165,14 @@ Parameters:
       Approval mode B only. LEAVE EMPTY and the stack generates the key that signs every link (64 random characters, made by Secrets Manager, never shown to the
       template or a log). Or give the ARN of your own secret holding {"key": "<32 to 200 characters of high entropy>"}; a repeated or low-entropy key is refused at run time.
       Either way you rotate it by putting a new value, which makes every outstanding link useless at once. Only the two link functions can read it.
+  RedactAuthorizationHeader:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      The test web ACL's logging always redacts the Cookie header (WAF logs every header it sees unless told to redact it; REFLEX reads only header NAMES, never the cookie's value). "true" (default)
+      redacts the Authorization header too: its NAME is still logged, its value becomes REDACTED. The one thing REFLEX reads from that value is the four weak "alg:none token" markers, which then
+      match nothing in the header (they still match in the URL). "false" keeps the value in the logs so those four markers work; the log bucket then holds whatever credentials your clients send. Your own web ACL: set the same redaction by hand.
   FastLane:
     Type: String
     Default: "false"
@@ -196,6 +204,7 @@ Mappings:
 
 Conditions:
   CreateTestAcl: !Equals [!Ref CreateTestWebAcl, "true"]
+  RedactAuthorization: !Equals [!Ref RedactAuthorizationHeader, "true"]
   HasVpc: !Not [!Equals [!Ref TestVpcId, ""]]
   HasWebhook: !Not [!Equals [!Ref WebhookSecretArn, ""]]
   IsUsEast1: !Equals [!Ref "AWS::Region", us-east-1]
@@ -594,6 +603,13 @@ Resources:
     Condition: CreateTestAcl
     Properties:
       ResourceArn: !GetAtt TestWebAcl.Arn
+      # WAF logs EVERY request header (names and values) unless a field is redacted. A redacted header is still logged by name; its value is REDACTED ("check" on a real log).
+      RedactedFields:
+        - SingleHeader: {Name: cookie}
+        - !If
+          - RedactAuthorization
+          - SingleHeader: {Name: authorization}
+          - !Ref AWS::NoValue
       LogDestinationConfigs:
         - !If
           - FastLaneOn
