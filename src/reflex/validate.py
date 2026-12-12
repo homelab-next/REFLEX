@@ -4,7 +4,7 @@ proposal is trusted."""
 import re
 from dataclasses import dataclass, field
 
-from . import contracts, untrusted
+from . import contracts, egress, untrusted
 from .rulebuilder import MIN_RATE_LIMIT, RULE_WCU_ESTIMATE, rate_rule_name, touches_protected
 from .scoring import established_clients
 
@@ -24,6 +24,10 @@ class Context:
     wcu_capacity: int = 100
     accepted: int = 0                                      # how many this run has accepted so far (the per-run cap spans the whole batch)
     seen: set = field(default_factory=set)
+    nacl_id: str = ""                                      # the optional NACL module: the one ACL installed ("" = not installed)
+    nfw_enabled: bool = False                              # the optional Network Firewall groups
+    nfw_capacity: int = 0
+    nfw_used: int = 0                                      # rules already in the two groups, plus accepted this run
 
 
 # Sources whose watch proposals are not throwaway: they may use the headroom the watch cap keeps back from the rest.
@@ -112,11 +116,13 @@ def validate_one(p, ctx):
     if errs:
         return ["schema: " + e for e in errs]
     v = []
-    if p["kind"] not in contracts.SLICE_KINDS:
+    if p["kind"] not in contracts.SLICE_KINDS + contracts.MODULE_KINDS:
         return [f"kind {p['kind']} is not available in this slice"]
     if untrusted.clean_reason(p["reason"], contracts.MAX_REASON) != p["reason"]:
         v.append("reason contains links, markup or control characters")
     f = p["fields"]
+    if p["kind"] in contracts.MODULE_KINDS:
+        return v + egress.validate(p, ctx)
     if p["kind"] == "watch_address":
         net = _check_address(f, p, ctx, v)
         if net is not None:
@@ -191,6 +197,8 @@ def validate_batch(proposals, ctx):
             elif p["kind"] == "rate_limit":
                 ctx.existing_rates.add(rate_rule_name(p["fields"]))
                 ctx.wcu_used += RULE_WCU_ESTIMATE["rate"]
+            elif p["kind"] in contracts.MODULE_KINDS:
+                ctx.nfw_used += 1
             else:
                 ctx.existing_watch.add(str(untrusted.parse_network(p["fields"]["address"])))
         verdicts.append({"proposal_id": pid, "ok": not reasons, "reasons": reasons})

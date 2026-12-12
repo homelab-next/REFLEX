@@ -116,6 +116,36 @@ class Aws:
     def check_capacity(self, scope, rules):
         return self.c("wafv2").check_capacity(Scope=scope, Rules=rules)["Capacity"]
 
+    # ---- EC2: the optional NACL module (read the one ACL; add and remove entries in it) ----------------
+    def describe_nacl_entries(self, nacl_id):
+        """Every entry of one network ACL, as plain dicts (the implicit last rule, number 32767, included)."""
+        r = self.c("ec2").describe_network_acls(NetworkAclIds=[nacl_id])
+        return [dict(e) for a in r["NetworkAcls"] for e in a["Entries"]]
+
+    def create_nacl_deny(self, nacl_id, number, egress, cidr, port):
+        """One TCP deny entry. Create only: it fails if the number is already taken, so it can never replace a customer's entry."""
+        self.c("ec2").create_network_acl_entry(NetworkAclId=nacl_id, RuleNumber=number, Protocol="6", RuleAction="deny",
+                                               Egress=bool(egress), CidrBlock=cidr, PortRange={"From": port, "To": port})
+
+    def delete_nacl_entry(self, nacl_id, number, egress):
+        self.c("ec2").delete_network_acl_entry(NetworkAclId=nacl_id, RuleNumber=number, Egress=bool(egress))
+
+    # ---- Network Firewall: the product's own two stateful rule groups (optional module) ----------------
+    def nfw_get_group(self, name):
+        """(rules text, update token, capacity) of one stateful Suricata rule group."""
+        r = self.c("network-firewall").describe_rule_group(RuleGroupName=name, Type="STATEFUL")
+        rules = r.get("RuleGroup", {}).get("RulesSource", {}).get("RulesString", "")
+        return rules, r["UpdateToken"], int(r["RuleGroupResponse"].get("Capacity", 0))
+
+    def nfw_update_group(self, name, rules_text, token):
+        try:
+            self.c("network-firewall").update_rule_group(RuleGroupName=name, Type="STATEFUL", UpdateToken=token,
+                                                         RuleGroup={"RulesSource": {"RulesString": rules_text}})
+        except ClientError as e:
+            if e.response["Error"]["Code"] == "InvalidTokenException":
+                raise LockTokenMismatch(name) from e
+            raise
+
     # ---- S3 ---------------------------------------------------------------
     def put_object(self, bucket, key, body, content_type="application/json"):
         if isinstance(body, str):

@@ -9,12 +9,12 @@ from . import apply as apply_mod
 from . import enforce
 from . import events as ev
 from . import first_seen as fs
-from . import access, agent, alerts, graph, guardduty, heuristics, logread, sensor, validate as val
+from . import access, agent, alerts, egress, graph, guardduty, heuristics, logread, sensor, validate as val
 from . import connectors as conn
 from . import rulebuilder as rb
 from .aws_io import Aws
 from .config import Config
-from .contracts import check_proposal, load_policy
+from .contracts import MODULE_KINDS, NACL_KINDS, NFW_KINDS, check_proposal, load_policy
 from .flow import summarise_flow
 from .scoring import replay, score
 from .waf_summary import parse_waf_line, summarise_waf
@@ -219,17 +219,25 @@ def propose(aws, cfg, now, invoke=None, usage=None, escalate_invoke=None):
             have = {p["id"] for p in proposals}
             proposals += [p for p in extra if p["id"] not in have]       # the model adds; it never removes
             alerts.emit(aws, cfg, events, now)
-        for p in proposals:
-            p = _generation(aws, cfg, p, key)
-            if p is None:
-                continue
-            row = {"pk": p["id"], "sk": "STATE", "state": "proposed", "kind": p["kind"], "proposal": p,
-                   "actor": {"type": p["source"]["type"], "name": p["source"]["name"]}, "updated": now,
-                   "summary_key": key, "detail": p["reason"]}
-            if aws.put_item(cfg.ledger_table, row, if_absent=True):
-                aws.put_item(cfg.ledger_table, dict(row, sk=f"EVENT#{now}#proposed"))
-                n += 1
+        n += _enqueue(aws, cfg, proposals, key, now)
+    for p, fkey in egress.proposals(aws, cfg, policy, now, _dt(now) - timedelta(minutes=cfg.window_minutes)):
+        n += _enqueue(aws, cfg, [p], fkey, now)          # an optional module's proposal: it waits for a person (enforce.route)
     return {"proposed": n}
+
+
+def _enqueue(aws, cfg, proposals, key, now):
+    n = 0
+    for p in proposals:
+        p = _generation(aws, cfg, p, key)
+        if p is None:
+            continue
+        row = {"pk": p["id"], "sk": "STATE", "state": "proposed", "kind": p["kind"], "proposal": p,
+               "actor": {"type": p["source"]["type"], "name": p["source"]["name"]}, "updated": now,
+               "summary_key": key, "detail": p["reason"]}
+        if aws.put_item(cfg.ledger_table, row, if_absent=True):
+            aws.put_item(cfg.ledger_table, dict(row, sk=f"EVENT#{now}#proposed"))
+            n += 1
+    return n
 
 
 # A proposal's id is the hash of what it proposes, plus a generation suffix. The first time the id is
@@ -281,7 +289,8 @@ def validate(aws, cfg, now):
         if summaries[key] is None or check_proposal(p):
             _write_state(aws, cfg, row, "rejected", now, "validate", "no summary or schema failure")
             continue
-        ctx = val.Context(policy=policy, summary=summaries[key], never_block=list(never["Addresses"]), wcu_capacity=cfg.shadow_capacity, **shared)
+        ctx = val.Context(policy=policy, summary=summaries[key], never_block=list(never["Addresses"]), wcu_capacity=cfg.shadow_capacity,
+                          nacl_id=cfg.nacl_id, nfw_enabled=cfg.nfw_enabled, nfw_capacity=cfg.nfw_capacity, **shared)
         verdict = val.validate_batch([p], ctx)[0]       # one ctx state for the whole run: the caps count the batch, not the proposal
         shared["wcu_used"], shared["accepted"] = ctx.wcu_used, ctx.accepted
         if verdict["ok"]:
@@ -316,6 +325,13 @@ def score_stage(aws, cfg, now):
     cleared = scored = 0
     for row in validated:
         p = row["proposal"]
+        if p["kind"] in NACL_KINDS:           # a network ACL has no Count mode, so there is no shadow: it goes straight to a person
+            _write_state(aws, cfg, row, "waiting", now, "score", "waits for a person: a network ACL deny has no Count mode, and is never automatic")
+            continue
+        if p["kind"] in NFW_KINDS:            # replay needs WAF logs; the shadow is the alert group, scored from the firewall's alert logs
+            _write_state(aws, cfg, row, "cleared", now, "score", "no replay for a network rule; it goes to the alert group")
+            cleared += 1
+            continue
         why = val.precheck_decoy(p["fields"]["path"], recs, policy) if p["kind"] == "decoy_path" else None
         r = replay(p, recs, policy)
         if why or r["verdict"] == "fail":
@@ -325,6 +341,8 @@ def score_stage(aws, cfg, now):
             _write_state(aws, cfg, row, "cleared", now, "score", "replay passed", score=r)
             cleared += 1
     for row in shadow:
+        if row["proposal"]["kind"] in MODULE_KINDS:
+            continue
         r = score(row["proposal"], recs, _dt(row["updated"]), _dt(now), policy)
         if r["verdict"] != "wait":
             _write_state(aws, cfg, row, "scored", now, "score",
@@ -343,7 +361,7 @@ def apply_stage(aws, cfg, now):
     discarded = enforce.discard(aws, cfg, now)["discarded"]
     enforce.lapse_approvals(aws, cfg, policy, now)
     rows = aws.query_state(cfg.ledger_table, "cleared")
-    props = [r["proposal"] for r in rows if not check_proposal(r["proposal"]) and r["proposal"]["id"] == r["pk"]]
+    props = [r["proposal"] for r in rows if not check_proposal(r["proposal"]) and r["proposal"]["id"] == r["pk"] and r["proposal"]["kind"] not in MODULE_KINDS]
     results = apply_mod.apply_validated(aws, cfg, props, now) if props else []
     promo = enforce.promote(aws, cfg, policy, now)
     return {"applied": sum(1 for r in results if r["state"] == "shadow"), "results": len(results),

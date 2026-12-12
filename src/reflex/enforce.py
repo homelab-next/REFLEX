@@ -14,7 +14,7 @@ from . import apply as ap
 from . import rulebuilder as rb
 from .aws_io import Aws, LockTokenMismatch
 from .config import Config
-from .contracts import default_policy
+from .contracts import MODULE_KINDS, default_policy
 from .untrusted import clean_text, is_special_address, overlaps_any, parse_network
 
 FMT = "%Y-%m-%dT%H:%M:%SZ"
@@ -168,6 +168,8 @@ def counts(aws, cfg, now):
     c = {"addr_hour": 0, "addr_total": 0, "pat_day": 0, "pat_total": 0}
     for state in ("promoted", "expired", "rolled_back"):
         for r in aws.query_state(cfg.ledger_table, state, limit=500):
+            if r.get("kind") == "nacl_deny":          # the NACL module has its own bound (its reserved rule numbers)
+                continue
             at = r.get("promoted_at", "")
             addr = r.get("kind") == "watch_address"
             if at >= hour and addr:
@@ -217,8 +219,9 @@ def promote(aws: Aws, cfg: Config, policy, now):
     if mode != "enforce":                       # observe (the install default) and halted: not one firewall call
         return {"promoted": 0, "mode": mode}
     rows = [r for r in aws.query_state(cfg.ledger_table, "scored", limit=200)
-            if r.get("score", {}).get("verdict") == "pass" and "proposal" in r]
-    approved = [r for r in aws.query_state(cfg.ledger_table, "approved", limit=200) if "proposal" in r and approval_valid(r, policy, now)]
+            if r.get("score", {}).get("verdict") == "pass" and "proposal" in r and r.get("kind") not in MODULE_KINDS]
+    approved = [r for r in aws.query_state(cfg.ledger_table, "approved", limit=200)
+                if "proposal" in r and r.get("kind") not in MODULE_KINDS and approval_valid(r, policy, now)]
     rows = sorted(rows, key=lambda r: r["updated"]) + sorted(approved, key=lambda r: r["updated"])
     if not rows:
         return {"promoted": 0, "mode": mode}
@@ -350,7 +353,7 @@ def discard(aws: Aws, cfg: Config, now):
     matched nothing, and one a person refused, is removed; the ledger keeps the record."""
     rows = [r for r in aws.query_state(cfg.ledger_table, "scored", limit=200)
             if r.get("score", {}).get("verdict") in ("fail", "discard") and "proposal" in r]
-    refused = [r for r in aws.query_state(cfg.ledger_table, "refused", limit=200) if "proposal" in r]
+    refused = [r for r in aws.query_state(cfg.ledger_table, "refused", limit=200) if "proposal" in r and r.get("kind") not in MODULE_KINDS]
     rows += refused
     if not rows:
         return {"discarded": 0}

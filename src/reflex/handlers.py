@@ -3,7 +3,7 @@ run one stage, return counts only (never bodies or secrets)."""
 import json
 import logging
 
-from . import approval, breaker, checks, config, connectors, enforce, heartbeat, kill, report, siem, stages, webhook
+from . import approval, breaker, checks, config, connectors, enforce, heartbeat, kill, nacl, report, siem, stages, webhook
 from .untrusted import clean_text
 from .aws_io import Aws, now_iso
 
@@ -38,6 +38,19 @@ def apply_handler(event=None, context=None):
         log.info(json.dumps({"stage": "rollback", "rows": out["rows"]}))
         return out
     return _apply_timer(event, context)
+
+
+_nacl_timer = _run(nacl.nacl_stage)
+
+
+def nacl_handler(event=None, context=None):
+    """The optional NACL module (its own function and role). The timer runs the stage; a person undoes one step with
+    {"action": "rollback", "snapshot_key": "..."} (it removes REFLEX's own entries of that run and recreates nothing)."""
+    if isinstance(event, dict) and event.get("action") == "rollback":
+        out = nacl.nacl_rollback(Aws(), config.from_env(), str(event.get("snapshot_key", "")), now_iso())
+        log.info(json.dumps({"stage": "nacl_rollback", **out}))
+        return out
+    return _nacl_timer(event, context)
 
 
 normalise_handler = _run(stages.normalise)

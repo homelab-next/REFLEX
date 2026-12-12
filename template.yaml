@@ -110,6 +110,22 @@ Parameters:
       Optional cost cap. Above 0, and only in us-east-1 (where AWS keeps the estimate), an alarm tells you when the
       account's WHOLE estimated monthly bill passes this many US dollars. It cannot stop anything and it counts
       every workload in the account, not only REFLEX. Needs "Receive Billing Alerts" switched on in the billing console.
+  NaclId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(acl-[0-9a-f]{8,17})?$"
+    Description: >-
+      OPTIONAL MODULE, OFF WHEN EMPTY. The one network ACL (acl-...) in which REFLEX may own 8 rule numbers per direction (see
+      NaclReservedStart). A deny entry is written there only after a person approves it, only in enforce mode, and it expires. IAM can limit
+      the module's role to this ACL but NOT to those rule numbers, so the fence is weaker than WAF's (README, design section 8).
+  NaclReservedStart:
+    Type: Number
+    Default: 10
+    MinValue: 1
+    MaxValue: 32000
+    Description: >-
+      The first of the 8 rule numbers per direction (ingress and egress each) that REFLEX may use in NaclId, so 10 means 10 to 17. Pick a range none of your
+      entries uses and that sits BELOW your allow entries (the lowest number is evaluated first). An entry of yours in the range is never changed or removed: its slot is skipped.
   RetentionDays:
     Type: Number
     Default: 90
@@ -135,6 +151,7 @@ Conditions:
   HasElastic: !Not [!Equals [!Ref ElasticSecretArn, ""]]
   HasAlarmName: !Not [!Equals [!Ref AlarmWebAclName, ""]]
   HasAlarmAcl: !Or [!Condition CreateTestAcl, !Condition HasAlarmName]
+  HasNacl: !Not [!Equals [!Ref NaclId, ""]]
 
 Globals:
   Function:
@@ -166,6 +183,8 @@ Globals:
         ENFORCE_GROUP_ARN: !GetAtt EnforceRuleGroup.Arn
         BLOCK_SET_ARN: !GetAtt BlockIpSet.Arn
         HALT_PARAM: !Sub "/${Prefix}/halt"
+        NACL_ID: !Ref NaclId
+        NACL_FIRST_RULE: !Ref NaclReservedStart
 
 Resources:
   # ---------------------------------------------------------------- buckets
@@ -746,6 +765,7 @@ Resources:
   GuardDutyLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-guardduty", RetentionInDays: 30}}
   ReportLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-report", RetentionInDays: 30}}
   HeartbeatLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-heartbeat", RetentionInDays: 30}}
+  NaclLogs: {Type: AWS::Logs::LogGroup, Condition: HasNacl, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-nacl", RetentionInDays: 30}}
   ApproveLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-approve", RetentionInDays: 30}}
   SlackLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-slack", RetentionInDays: 30}}
   TeamsLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-teams", RetentionInDays: 30}}
@@ -798,7 +818,7 @@ Resources:
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              - {Sid: ReadWafSummariesAndGuardDuty, Effect: Allow, Action: "s3:GetObject", Resource: [!Sub "${WorkBucket.Arn}/summaries/waf/*", !Sub "${WorkBucket.Arn}/guardduty/*"]}
+              - {Sid: ReadWafSummariesFindingsAndGuardDuty, Effect: Allow, Action: "s3:GetObject", Resource: [!Sub "${WorkBucket.Arn}/summaries/waf/*", !Sub "${WorkBucket.Arn}/guardduty/*", !Sub "${WorkBucket.Arn}/findings/*"]}
               - {Sid: ListWork, Effect: Allow, Action: "s3:ListBucket", Resource: !GetAtt WorkBucket.Arn}
               - {Sid: WriteProposalsAndTokenCounts, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem"], Resource: !GetAtt LedgerTable.Arn}
               - {Sid: WriteModelAlerts, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/findings/*"}
@@ -1045,6 +1065,50 @@ Resources:
               - {Sid: OwnSecret, Effect: Allow, Action: "secretsmanager:GetSecretValue", Resource: !Ref WebhookSecretArn}
               - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
               - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${DeliverLogs.Arn}:*"}
+
+  NaclRole:
+    Type: AWS::IAM::Role
+    Condition: HasNacl
+    Properties:
+      RoleName: !Sub "${Prefix}-nacl"
+      AssumeRolePolicyDocument: {Version: "2012-10-17", Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}]}
+      Policies:
+        - PolicyName: nacl
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # IAM can name ONE network ACL here, but it cannot name a range of rule numbers: the reserved numbers are kept by the code and by a person's approval, not by IAM.
+              - {Sid: ChangeEntriesOfTheOneNamedAcl, Effect: Allow, Action: ["ec2:CreateNetworkAclEntry", "ec2:DeleteNetworkAclEntry"], Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-acl/${NaclId}"}
+              - {Sid: ReadAclsDescribeCannotBeScoped, Effect: Allow, Action: "ec2:DescribeNetworkAcls", Resource: "*"}
+              - {Sid: ReadNeverBlock, Effect: Allow, Action: "wafv2:GetIPSet", Resource: !Sub ["arn:${AWS::Partition}:wafv2:${AWS::Region}:${AWS::AccountId}:${ArnScopePart}/ipset/${Prefix}-never-block/*", {ArnScopePart: !FindInMap [ScopeMap, !Ref Scope, Arn]}]}
+              - {Sid: WriteSnapshots, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${SnapshotBucket.Arn}/snapshots/*"}
+              - {Sid: ReadSnapshotsForRollback, Effect: Allow, Action: "s3:GetObject", Resource: !Sub "${SnapshotBucket.Arn}/snapshots/*"}
+              - {Sid: WriteAlerts, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/findings/*"}
+              - {Sid: ReadPolicyAndHaltFlag, Effect: Allow, Action: "ssm:GetParameter", Resource: [!Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy", !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/halt"]}
+              - {Sid: LedgerReadWrite, Effect: Allow, Action: ["dynamodb:PutItem", "dynamodb:Query"], Resource: [!GetAtt LedgerTable.Arn, !Sub "${LedgerTable.Arn}/index/state-index"]}
+              - Sid: NeverAnythingButEntries
+                Effect: Deny
+                Action:
+                  - "ec2:CreateNetworkAcl"
+                  - "ec2:DeleteNetworkAcl"
+                  - "ec2:ReplaceNetworkAclAssociation"
+                  - "ec2:ReplaceNetworkAclEntry"
+                  - "ec2:CreateSecurityGroup"
+                  - "ec2:AuthorizeSecurityGroupIngress"
+                  - "ec2:AuthorizeSecurityGroupEgress"
+                  - "ec2:CreateRoute"
+                  - "ec2:ReplaceRoute"
+                  - "wafv2:UpdateWebACL"
+                  - "wafv2:UpdateRuleGroup"
+                  - "wafv2:UpdateIPSet"
+                  - "network-firewall:UpdateFirewallPolicy"
+                  - "network-firewall:UpdateRuleGroup"
+                  - "iam:*"
+                  - "ssm:PutParameter"
+                  - "bedrock:*"
+                Resource: "*"
+              - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
+              - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${NaclLogs.Arn}:*"}
 
   ApproveRole:
     Type: AWS::IAM::Role
@@ -1371,6 +1435,21 @@ Resources:
             BatchSize: 10
             FunctionResponseTypes: [ReportBatchItemFailures]
 
+  NaclFunction:
+    Type: AWS::Serverless::Function
+    Condition: HasNacl
+    Properties:
+      FunctionName: !Sub "${Prefix}-nacl"
+      Handler: reflex.handlers.nacl_handler
+      Role: !GetAtt NaclRole.Arn
+      LoggingConfig: {LogGroup: !Ref NaclLogs}
+      Events:
+        Timer:
+          Type: Schedule
+          Properties:
+            Schedule: "cron(8/15 * * * ? *)"
+            Description: !Sub "${Prefix} nacl_handler (the optional NACL module: writes only approved deny entries, removes expired ones, and none while halted)"
+
   ApproveFunction:
     Type: AWS::Serverless::Function
     Properties:
@@ -1665,6 +1744,22 @@ Resources:
       Namespace: AWS/Lambda
       MetricName: Errors
       Dimensions: [{Name: FunctionName, Value: !Ref CheckFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  NaclErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasNacl
+    Properties:
+      AlarmName: !Sub "${Prefix}-nacl-errors"
+      AlarmDescription: A REFLEX function run failed.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref NaclFunction}]
       Statistic: Sum
       Period: 300
       EvaluationPeriods: 1

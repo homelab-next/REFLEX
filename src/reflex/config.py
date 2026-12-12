@@ -34,6 +34,13 @@ class Config:
     max_log_objects: int = 200
     model_id: str = "none"          # an install parameter; "none" means no model call is possible
     escalation_model_id: str = "none"   # level 2 only: the one stronger model the propose role may call; "none" means no escalation
+    nacl_id: str = ""               # the network ACL the customer names for the optional NACL module; "" means the module is off
+    nacl_first_rule: int = 10       # the first of the 8 reserved rule numbers (per direction) REFLEX owns in that ACL
+    nfw_enabled: bool = False       # the optional Network Firewall groups (v1.2): off unless the install says so
+    nfw_capacity: int = 100         # the capacity each of the two stateful groups was created with
+    link_mint_function: str = ""    # approval mode B (optional): the function that mints a link; "" means mode B is not installed
+    link_secret_arn: str = ""       # the signing secret of mode B (a key the customer rotates)
+    link_base_url: str = ""         # the https address of the approval API (mode B)
 
 
 def from_env(env=None):
@@ -54,4 +61,7 @@ def from_env(env=None):
         splunk_secret_arn=g("SPLUNK_SECRET_ARN", ""), elastic_secret_arn=g("ELASTIC_SECRET_ARN", ""),
         shadow_capacity=int(g("SHADOW_CAPACITY", "100")), window_minutes=int(g("WINDOW_MINUTES", "15")),
         lookback_hours=int(g("LOOKBACK_HOURS", "96")), max_log_objects=int(g("MAX_LOG_OBJECTS", "200")), model_id=g("MODEL_ID", "none"),
-        escalation_model_id=g("ESCALATION_MODEL_ID", "none"))
+        escalation_model_id=g("ESCALATION_MODEL_ID", "none"),
+        nacl_id=g("NACL_ID", ""), nacl_first_rule=int(g("NACL_FIRST_RULE", "10")),
+        nfw_enabled=g("NFW_ENABLED", "false") == "true", nfw_capacity=int(g("NFW_CAPACITY", "100")),
+        link_mint_function=g("LINK_MINT_FUNCTION", ""), link_secret_arn=g("LINK_SECRET_ARN", ""), link_base_url=g("LINK_BASE_URL", ""))

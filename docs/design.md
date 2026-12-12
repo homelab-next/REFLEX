@@ -536,7 +536,7 @@ The principle: **one role per function, and the function that talks to the model
 | **summarise** | read the log bucket (WAF logs, flow logs, and sensor logs and ALB or CloudFront access logs where those modules are on); write summaries to the work bucket | anything else |
 | **first-seen** | read flow summaries (and, where the sensor module is on, sensor summaries); conditional writes, reads and key queries (`dynamodb:Query`, on that table only, for the "how many machines contacted this destination" count) on the first-seen table; write findings | any firewall or network action; call Bedrock |
 | **propose** | read summaries; call the Bedrock models named at install (one at level 1; Haiku plus the optional escalation model at level 2); write proposals to the ledger. At level 2 every agent in the graph runs inside this one function under this one role | any WAF, NACL or Network Firewall action; read raw logs; any other AWS call. No agent is given a tool |
-| **nacl-apply** (optional module, v1.1) | add and remove entries in the NACLs the customer names, in the product's reserved rule numbers | anything else. **Check:** IAM can limit this to named NACLs but, as I know it, not to a range of rule numbers, so the reserved range is kept by fixed code and by the person's approval, not by IAM. This is weaker than the WAF fence and the install page says so |
+| **nacl-apply** (optional module, v1.1; built, 0.2.0) | create and delete entries in the ONE network ACL the customer names; read that ACL; read the never-block set; write snapshots and its own ledger rows | anything else: no other ACL, no replace, no association, no route, no security group, no WAF or firewall write. **IAM can limit this to one named NACL but, as I know it, not to a range of rule numbers (it has no condition key for them), so the reserved range is kept by fixed code and by the person's approval, not by IAM. This fence is weaker than WAF's, where each object is named by ARN; the install page, the README and the template say so.** What the code adds: it owns 8 rule numbers per direction; an entry is REFLEX's only if the ledger says it wrote that exact entry and the live entry still matches; anything else in the range is skipped and never changed or removed |
 | **validate** | read proposals, the policy, the never-block set; write verdicts | any firewall write; call Bedrock |
 | **apply** | read and update **only the product's own rule groups and IP sets**; write snapshots and ledger rows | touch any web ACL, firewall policy, or any rule group or IP set that is not the product's; call Bedrock |
 | **score** | read logs and the ledger; write scores and findings (a log-budget alert) | any firewall write |
@@ -592,6 +592,36 @@ Plus write access to the snapshot bucket and the ledger table, by their exact na
 - **The agent cannot switch off logging**, so it cannot blind the product that judges it.
 - The explicit Deny is a second fence: in IAM a Deny wins over any Allow, so a later careless edit that widens an Allow still cannot reach the customer's web ACL.
 - **Check:** whether updating a rule group that refers to an IP set also needs a read permission on that IP set's ARN, and the exact ARN form for CloudFront-scope resources (`global/` in place of `regional/`).
+
+### The nacl-apply role's permissions (optional module, 0.2.0)
+
+```json
+{ "Version": "2012-10-17", "Statement": [
+  { "Sid": "ChangeEntriesOfTheOneNamedAcl", "Effect": "Allow",
+    "Action": ["ec2:CreateNetworkAclEntry", "ec2:DeleteNetworkAclEntry"],
+    "Resource": "arn:aws:ec2:us-east-1:111122223333:network-acl/acl-0123456789abcdef0" },
+  { "Sid": "ReadAclsDescribeCannotBeScoped", "Effect": "Allow",
+    "Action": "ec2:DescribeNetworkAcls", "Resource": "*" },
+  { "Sid": "ReadNeverBlock", "Effect": "Allow",
+    "Action": "wafv2:GetIPSet",
+    "Resource": "arn:aws:wafv2:us-east-1:111122223333:regional/ipset/example-fw-never-block/*" },
+  { "Sid": "NeverAnythingButEntries", "Effect": "Deny",
+    "Action": [
+      "ec2:CreateNetworkAcl", "ec2:DeleteNetworkAcl", "ec2:ReplaceNetworkAclAssociation", "ec2:ReplaceNetworkAclEntry",
+      "ec2:CreateSecurityGroup", "ec2:AuthorizeSecurityGroupIngress", "ec2:AuthorizeSecurityGroupEgress",
+      "ec2:CreateRoute", "ec2:ReplaceRoute",
+      "wafv2:UpdateWebACL", "wafv2:UpdateRuleGroup", "wafv2:UpdateIPSet",
+      "network-firewall:UpdateFirewallPolicy", "network-firewall:UpdateRuleGroup",
+      "iam:*", "ssm:PutParameter", "bedrock:*" ],
+    "Resource": "*" } ] }
+```
+
+Plus write access to the snapshot bucket, `findings/` in the work bucket, the ledger table, and read of the policy and halt parameters, by exact names. Notes:
+
+- **The Create action cannot replace.** `CreateNetworkAclEntry` fails if the rule number is taken, so the module cannot overwrite an entry even by a bug; `ReplaceNetworkAclEntry` is denied.
+- **`DescribeNetworkAcls` has to be `*`**: Describe calls cannot be limited to one ACL. It is a read.
+- **Why this is weaker than WAF.** A WAF write names the product's own rule group or IP set by ARN, so nothing else can be changed. Here the unit IAM can name is the whole ACL: the same permission could delete a customer's entry in that ACL. What stops it is code (the module deletes only an entry the ledger records and that still matches exactly, and creates only in a free reserved number) and the rule that nothing is written without a person's approval. The customer who wants a stronger fence names an ACL that holds nothing but REFLEX's entries, or leaves the module off.
+- **Never automatic.** The module reads only `approved` ledger rows whose approval has not lapsed, only in `enforce` mode, never while the halt flag says `halted`; while halted it removes its own entries.
 
 ### Who connects the product's rule groups to the customer's web ACL
 

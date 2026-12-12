@@ -41,6 +41,7 @@ EXPECTED_ACTIONS = {
     "GuardDutyRole": {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility", "s3:PutObject", "logs:CreateLogStream", "logs:PutLogEvents"},
     "ReportRole": {"s3:GetObject", "s3:ListBucket", "s3:PutObject", "dynamodb:GetItem", "dynamodb:Query", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
     "HeartbeatRole": {"s3:ListBucket", "s3:PutObject", "s3:GetObject", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "NaclRole": {"ec2:CreateNetworkAclEntry", "ec2:DeleteNetworkAclEntry", "ec2:DescribeNetworkAcls", "wafv2:GetIPSet", "s3:PutObject", "s3:GetObject", "ssm:GetParameter", "dynamodb:PutItem", "dynamodb:Query", "logs:CreateLogStream", "logs:PutLogEvents"},
     "ApproveRole": {"dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "logs:CreateLogStream", "logs:PutLogEvents"},
     "ApproverRole": {"lambda:InvokeFunction", "dynamodb:GetItem", "dynamodb:Query"},
     "SlackRole": {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility", "secretsmanager:GetSecretValue", "logs:CreateLogStream", "logs:PutLogEvents"},
@@ -92,8 +93,10 @@ def test_the_template_creates_nothing_that_can_block_and_changes_no_network():
     for n in walk(T["Resources"]):
         assert "Block" not in n, "a Block action"
     text = json.dumps(T["Resources"])
-    for forbidden in ("NetworkFirewall", "NetworkAcl", "Captcha", "Challenge"):
+    for forbidden in ("Captcha", "Challenge"):
         assert forbidden not in text, forbidden
+    # the template never creates a network object of the customer's: no ACL, no firewall, no firewall policy, no route
+    assert not [k for k, v in R.items() if v["Type"].startswith(("AWS::EC2::NetworkAcl", "AWS::NetworkFirewall::Firewall", "AWS::EC2::Route", "AWS::EC2::Subnet"))]
     ipsets = {k for k, v in R.items() if v["Type"] == "AWS::WAFv2::IPSet"}
     assert ipsets == {"WatchIpSet", "BlockIpSet", "NeverBlockIpSet"}
     assert R["BlockIpSet"]["Properties"]["Addresses"] == []
@@ -136,10 +139,11 @@ def test_no_wildcard_actions_and_no_star_resource_on_a_write():
                 continue
             for a in cfn.as_list(st["Action"]):
                 assert not a.endswith("*"), (role, a)
-                assert not a.startswith(("iam:", "network-firewall:", "ec2:")), (role, a)
+                assert not a.startswith(("iam:", "network-firewall:")), (role, a)
+                assert not a.startswith("ec2:") or (role, a) in (("NaclRole", "ec2:CreateNetworkAclEntry"), ("NaclRole", "ec2:DeleteNetworkAclEntry"), ("NaclRole", "ec2:DescribeNetworkAcls")), (role, a)
                 assert not a.startswith("bedrock:") or (role, a) == ("ProposeRole", "bedrock:InvokeModel"), (role, a)
                 if "*" in cfn.as_list(st["Resource"]):
-                    assert (role, a) in (("ApplyRole", "wafv2:CheckCapacity"), ("CheckRole", "wafv2:ListWebACLs")), (role, a)
+                    assert (role, a) in (("ApplyRole", "wafv2:CheckCapacity"), ("CheckRole", "wafv2:ListWebACLs"), ("NaclRole", "ec2:DescribeNetworkAcls")), (role, a)
     # one function reaches the model, and only the one model named at install
     text = (ROOT / "template.yaml").read_text().replace("bedrock:*", "")
     assert text.count("bedrock:InvokeModel") == 2 and "foundation-model/${ModelId}" in text and "foundation-model/${EscalationModelId}" in text

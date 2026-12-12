@@ -40,7 +40,7 @@ def last_write(aws: Aws, cfg: Config, name):
 def write_state(aws, cfg, row, state, now, actor, detail, actor_type="system", **extra):
     """A new current-state row and one history row, carrying over what the old row knew."""
     base = {k: row[k] for k in ("pk", "kind", "proposal", "summary_key", "hash_before", "hash_after",
-                                "snapshot_key", "promoted_at", "expires_at", "score") if k in row}
+                                "snapshot_key", "promoted_at", "expires_at", "score", "nacl_entry", "nfw_sid") if k in row}
     base.update(state=state, actor={"type": actor_type, "name": actor}, updated=now, detail=detail[:500], **extra)
     aws.put_item(cfg.ledger_table, dict(base, sk="STATE"))
     aws.put_item(cfg.ledger_table, dict(base, sk=f"EVENT#{now}#{state}"))

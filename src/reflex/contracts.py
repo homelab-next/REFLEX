@@ -7,11 +7,16 @@ import re
 from .untrusted import clean_text, parse_network
 
 # ---- proposal -------------------------------------------------------------
-KINDS = ("watch_address", "rate_limit", "decoy_path", "path_match", "header_match")
-SLICE_KINDS = ("watch_address", "decoy_path", "rate_limit")   # the kinds the product builds so far
+KINDS = ("watch_address", "rate_limit", "decoy_path", "path_match", "header_match", "nacl_deny", "nfw_address", "nfw_domain")
+SLICE_KINDS = ("watch_address", "decoy_path", "rate_limit")   # the WAF kinds the product builds
+NACL_KINDS = ("nacl_deny",)                                   # v1.1, optional module, always needs a person
+NFW_KINDS = ("nfw_address", "nfw_domain")                     # v1.2, optional module
+MODULE_KINDS = NACL_KINDS + NFW_KINDS                         # built only by their own module; the WAF code never sees them
+NACL_ID_RE = re.compile(r"^acl-[0-9a-f]{8,17}$")
+DOMAIN_RE = re.compile(r"^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$")
 HEADER_NAMES = ("user-agent", "referer", "x-forwarded-for", "host", "origin")
 SOURCE_TYPES = ("heuristic", "model")
-EVIDENCE_TABLES = ("addresses", "paths", "decoy_hits", "actors", "login", "access")
+EVIDENCE_TABLES = ("addresses", "paths", "decoy_hits", "actors", "login", "access", "findings")
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{6,63}$")
 TS_RE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$")
 MAX_REASON = 240
@@ -28,6 +33,9 @@ def _field_errors(kind, f):
         "rate_limit": {"path_prefix", "limit", "window_s", "count_by"},
         "path_match": {"path", "match"},
         "header_match": {"header", "contains"},
+        "nacl_deny": {"nacl_id", "address", "direction", "port"},
+        "nfw_address": {"address", "direction", "port"},
+        "nfw_domain": {"domain"},
     }[kind]
     if set(f) != specs:
         return [f"fields for {kind} must be exactly {sorted(specs)}, got {sorted(f)}"]
@@ -53,6 +61,18 @@ def _field_errors(kind, f):
             e.append("path must start with / (max 200); no patterns")
         if f["match"] not in ("exact", "prefix"):
             e.append("match must be exact or prefix")
+    elif kind in ("nacl_deny", "nfw_address"):
+        if not isinstance(f["address"], str) or (n := parse_network(f["address"])) is None or n.version != 4:
+            e.append("address must be an IPv4 address or CIDR")
+        if f["direction"] not in ("ingress", "egress"):
+            e.append("direction must be ingress or egress")
+        if not (isinstance(f["port"], int) and not isinstance(f["port"], bool) and 1 <= f["port"] <= 65535):
+            e.append("port must be an integer 1..65535")
+        if kind == "nacl_deny" and not (isinstance(f["nacl_id"], str) and NACL_ID_RE.match(f["nacl_id"])):
+            e.append("nacl_id must look like acl-0123456789abcdef0")
+    elif kind == "nfw_domain":
+        if not (isinstance(f["domain"], str) and DOMAIN_RE.match(f["domain"])):
+            e.append("domain must be a lower-case host name of at least two labels (letters, digits, hyphens; no wildcard)")
     elif kind == "header_match":
         if f["header"] not in HEADER_NAMES:
             e.append(f"header must be one of {HEADER_NAMES}")
@@ -108,7 +128,7 @@ def check_ledger_record(r):
     e = []
     allowed = {"pk", "sk", "state", "kind", "actor", "proposal_hash", "hash_before",
                "hash_after", "snapshot_key", "updated", "detail", "score", "proposal", "summary_key", "gsi_state",
-               "promoted_at", "expires_at"}
+               "promoted_at", "expires_at", "nacl_entry", "nfw_sid"}
     if set(r) - allowed:
         e.append(f"unknown keys {sorted(set(r) - allowed)}")
     if not (isinstance(r.get("pk"), str) and ID_RE.match(r["pk"])):
@@ -199,6 +219,8 @@ def default_policy():
         "access": {"enabled": False, "failed_statuses": [401, 403], "error_statuses": [403, 404, 500, 502, 503]},   # the join with ALB or CloudFront access logs (answer codes): off until the customer says so
         "sensors": {"enabled": False, "max_findings_per_run": 20},       # the optional sensor module (Suricata eve.json, Zeek logs under sensors/): off until the customer says so
         "decoy_response": "not_found",
+        "egress_enforcement": "off",          # "off", "nacl" or "nfw": which optional module may be PROPOSED egress blocks from first-time-outbound findings (a person approves each one)
+        "approval_link": {"enabled": False, "expiry_minutes": 15, "max_requests_per_minute": 30, "wide_needs_mode_a": True},   # approval mode B: off until the customer says so (and installs it)
         "log_quality": {"unusable_share_max": 0.05, "min_lines": 20},   # alert when more of a window's log lines than this are unparseable or oversized
         "breaker": {"enabled": True, "threshold_share": 0.05, "window_minutes": 10, "min_requests": 50},
         "graph": {"max_steps": 7, "max_seconds": 120, "tokens_in_per_run": 60000, "tokens_out_per_run": 10000,
@@ -223,7 +245,7 @@ _POLICY_SHAPE = {
     "proxy_list": list, "protected_paths": list, "decoy_paths": dict, "thresholds": dict,
     "caps": dict, "widest_range_v4_prefix": int, "shadow": dict, "scoring": dict,
     "expiry": dict, "first_seen": dict, "model_limits": dict, "autonomy": dict,
-    "decoy_response": str, "graph": dict, "sensors": dict, "access": dict, "breaker": dict, "alerts": dict, "login_paths": list, "login": dict, "guardduty": dict, "heartbeat": dict,
+    "decoy_response": str, "egress_enforcement": str, "approval_link": dict, "graph": dict, "sensors": dict, "access": dict, "breaker": dict, "alerts": dict, "login_paths": list, "login": dict, "guardduty": dict, "heartbeat": dict,
     "log_quality": dict,
 }
 
@@ -309,7 +331,7 @@ def check_policy(doc):
                 e.append(f"unknown key guardduty.{k}")
             elif not (isinstance(v, list) and all(isinstance(t, str) and GD_TYPE_RE.match(t) for t in v) and len(v) <= 50):
                 e.append(f"guardduty.{k} must be a list of finding type names")
-    for sect in ("thresholds", "caps", "shadow", "scoring", "expiry", "first_seen", "model_limits", "autonomy", "breaker", "alerts", "login", "heartbeat", "log_quality", "graph", "sensors", "access"):
+    for sect in ("thresholds", "caps", "shadow", "scoring", "expiry", "first_seen", "model_limits", "autonomy", "breaker", "alerts", "login", "heartbeat", "log_quality", "graph", "sensors", "access", "approval_link"):
         if isinstance(doc.get(sect), dict):
             for k, v in doc[sect].items():
                 if k not in base[sect]:
@@ -324,6 +346,14 @@ def check_policy(doc):
                         e.append(f"{sect}.{k} must be a boolean")
                 elif not isinstance(v, (int, float)) or isinstance(v, bool) or v < 0:
                     e.append(f"{sect}.{k} must be a non-negative number")
+    if doc.get("egress_enforcement", "off") not in ("off", "nacl", "nfw"):
+        e.append("egress_enforcement must be off, nacl or nfw")
+    al = doc.get("approval_link")
+    if isinstance(al, dict):
+        if isinstance(al.get("expiry_minutes"), (int, float)) and not isinstance(al.get("expiry_minutes"), bool) and not 1 <= al["expiry_minutes"] <= 60:
+            e.append("approval_link.expiry_minutes must be 1..60")
+        if isinstance(al.get("max_requests_per_minute"), (int, float)) and not isinstance(al.get("max_requests_per_minute"), bool) and not 1 <= al["max_requests_per_minute"] <= 600:
+            e.append("approval_link.max_requests_per_minute must be 1..600")
     if doc.get("decoy_response", "not_found") not in ("not_found", "inert_page"):
         e.append("decoy_response must be not_found or inert_page")
     if isinstance(doc.get("widest_range_v4_prefix"), int) and not 24 <= doc["widest_range_v4_prefix"] <= 32:

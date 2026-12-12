@@ -49,6 +49,15 @@ def render_rule(p, enforced=False):
         return (f'COUNT clients that send more than {int(f["limit"])} requests per {int(f["window_s"])} s to paths starting with '
                 f'"{clean_text(f["path_prefix"], 200)}", counted by {clean_text(f["count_by"], 20)} '
                 "(never blocks; excludes the never-block set)")
+    if p["kind"] == "nacl_deny":
+        return (f'DENY TCP {"to" if f["direction"] == "egress" else "from"} {clean_text(f["address"], 50)} port {int(f["port"])}, {clean_text(f["direction"], 8)}, '
+                f'by one entry in a reserved rule number of network ACL {clean_text(f["nacl_id"], 30)} (stateless, per subnet: it affects every machine in the '
+                "subnets that use this ACL; only a person's approval writes it; it expires)")
+    if p["kind"] == "nfw_address":
+        return (f'{"DROP" if enforced else "ALERT on (never blocks)"} TCP {clean_text(f["direction"], 8)} traffic {"to" if f["direction"] == "egress" else "from"} '
+                f'{clean_text(f["address"], 50)} port {int(f["port"])} in a REFLEX-owned Network Firewall rule group')
+    if p["kind"] == "nfw_domain":
+        return f'{"DROP" if enforced else "ALERT on (never blocks)"} outbound TLS and HTTP to the host name {clean_text(f["domain"], 100)} in a REFLEX-owned Network Firewall rule group'
     return f'{clean_text(p["kind"], 40)} (not buildable)'
 
 
@@ -99,6 +108,10 @@ def finding_from_proposal(p, time_iso, account, region):
     return e
 
 
+def _entity_type(kind):
+    return {"nacl_deny": "network_acl_entry", "nfw_address": "network_firewall_rule", "nfw_domain": "network_firewall_rule"}.get(kind, "waf_shadow_rule")
+
+
 def entity_from_ledger_row(row, account, region):
     """row: a STATE ledger row that carries the proposal."""
     p = row.get("proposal")
@@ -116,9 +129,9 @@ def entity_from_ledger_row(row, account, region):
         u.update({"rule_text": render_rule(p, row["state"] == "promoted"), "reason": clean_reason(p["reason"]), "reason_by": _reason_by(p)})
         if row["state"] == "waiting":
             u["content_hash"] = _chash(p)
-        e["entity"] = {"name": clean_text(p["id"], 64), "type": "waf_shadow_rule"}
+        e["entity"] = {"name": clean_text(p["id"], 64), "type": _entity_type(p["kind"])}
     else:
-        e["entity"] = {"name": clean_text(row["pk"], 64), "type": "waf_shadow_rule"}
+        e["entity"] = {"name": clean_text(row["pk"], 64), "type": _entity_type(row.get("kind"))}
     if row.get("score"):
         u["score"] = {"verdict": row["score"].get("verdict"), "matches": row["score"].get("matches"),
                       "failures": [clean_text(x, 100) for x in row["score"].get("failures", [])][:10],
