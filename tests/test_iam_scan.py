@@ -34,17 +34,22 @@ BUILTIN_METHODS = {"add", "get", "append", "update", "items", "keys", "values", 
                    "remove", "index", "find", "encode", "decode", "lower", "upper", "count", "put", "set", "start", "hit", "summary"}
 
 
-def _idents(node, everything=False):
-    """The names a body calls (and, for an entry point, every name it mentions: `_run(stages.summarise)` only mentions)."""
+def _idents(node, everything=False, modules=frozenset()):
+    """The names a body calls (and, for an entry point, every name it mentions: `_run(stages.summarise)` only mentions). A call is a pair (name, where):
+    where is "same" for a plain name (Python scoping: a name defined in the calling module is that one), the module's name for `module.name(...)` where `module`
+    is one of ours, else None (a method of some object: any definition of that name may be meant, the over-approximation that stays)."""
     out = set()
     for n in ast.walk(node):
         if isinstance(n, ast.Call):
             f = n.func
-            out.add(f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) and f.attr not in BUILTIN_METHODS else "")
+            if isinstance(f, ast.Name):
+                out.add((f.id, "same"))
+            elif isinstance(f, ast.Attribute) and f.attr not in BUILTIN_METHODS:
+                out.add((f.attr, f.value.id if isinstance(f.value, ast.Name) and f.value.id in modules else None))
         elif everything and isinstance(n, ast.Name):
-            out.add(n.id)
+            out.add((n.id, None))
         elif everything and isinstance(n, ast.Attribute):
-            out.add(n.attr)
+            out.add((n.attr, None))
     return out
 
 
@@ -67,38 +72,47 @@ def _client_calls(node):
 
 
 def _defs():
-    """name -> list of (identifiers referenced, client calls made) for every function and method."""
-    defs = {}
+    """name -> list of (module, identifiers referenced, client calls made) for every function and method."""
+    defs, mods = {}, frozenset(_modules())
     for mod, tree in _modules().items():
         for n in ast.walk(tree):
             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                defs.setdefault(n.name, []).append((_idents(n), _client_calls(n)))
+                defs.setdefault(n.name, []).append((mod, _idents(n, modules=mods), _client_calls(n)))
         for n in tree.body:                      # `name = _run(stage)` and the like are entry points too
             if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name):
-                defs.setdefault(n.targets[0].id, []).append((_idents(n.value, True), set()))
+                defs.setdefault(n.targets[0].id, []).append((mod, _idents(n.value, True, mods), set()))
     return defs
 
 
 def _entry(handler):
-    tree = _modules()["handlers"]
+    tree, mods = _modules()["handlers"], frozenset(_modules())
     for n in tree.body:
         if isinstance(n, ast.FunctionDef) and n.name == handler:
-            return _idents(n) | {handler}
+            return {(a, w) for a, w in _idents(n, modules=mods)} | {(handler, None)}
         if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == handler for t in n.targets):
-            return _idents(n.value, True)
+            return _idents(n.value, True, mods)
     raise AssertionError(handler)
 
 
 def needed(handler):
-    defs, seen, todo, calls = _defs(), set(), list(_entry(handler)), set()
+    """Every client call the handler can reach. A plain name resolves to the definitions of the calling module when it has any; `module.name` to that module's;
+    anything else to every definition of the name (an over-approximation, which only ever adds actions to what a role must allow)."""
+    defs, seen, todo, calls = _defs(), set(), [(a, w, "handlers") for a, w in _entry(handler)], set()
     while todo:
-        name = todo.pop()
-        if name in seen or name not in defs:
+        name, where, origin = todo.pop()
+        if name not in defs:
             continue
-        seen.add(name)
-        for idents, cc in defs[name]:
-            calls |= cc
-            todo += list(idents)
+        want = origin if where == "same" else where
+        cands = [d for d in defs[name] if d[0] == want] if want else []
+        group = cands or defs[name]
+        for mod in sorted({d[0] for d in group}):
+            if (name, mod) in seen:
+                continue
+            seen.add((name, mod))
+            for m, idents, cc in group:             # every definition of the name in that module (a class method of the same name twice, say)
+                if m == mod:
+                    calls |= cc
+                    todo += [(a, w, mod) for a, w in idents]
     return {action(s, m) for s, m in calls}
 
 

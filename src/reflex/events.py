@@ -2,6 +2,7 @@
 every string is cut and stripped again before it leaves the account."""
 import hashlib
 import json
+import re
 from datetime import datetime, timezone
 
 from . import PRODUCT, VERSION, attack, riskdata
@@ -162,6 +163,25 @@ def _num(v, default=0):
     return round(float(v), 2) if isinstance(v, (int, float)) and not isinstance(v, bool) else default
 
 
+def _count(v, lo, hi):
+    return min(hi, max(lo, v)) if isinstance(v, int) and not isinstance(v, bool) else lo
+
+
+def _ids(v, pattern, limit):
+    """A short list of ids that match `pattern` exactly: anything else in a stored object is dropped, never shown."""
+    return [x for x in v[:limit] if isinstance(x, str) and re.fullmatch(pattern, x)] if isinstance(v, list) else []
+
+
+def _cluster(c):
+    """The cluster's links as the finding shows them (strength, kind, evidence): bounded and cleaned, because stored objects are data."""
+    if not isinstance(c, dict):
+        return None
+    return {"members": _count(c.get("members"), 0, 64), "wide": bool(c.get("wide")),
+            "links": [{"strength": clean_text(l.get("strength"), 8), "kind": clean_text(l.get("kind"), 12), "evidence": clean_reason(l.get("evidence"), 160)}
+                      for l in (c.get("links") or [])[:10] if isinstance(l, dict)],
+            "bridges": [clean_reason(b, 160) for b in (c.get("bridges") or [])[:5]], "proposable_members": _count(c.get("proposable"), 0, 64)}
+
+
 def finding_risk(rec, account, region):
     """The Detection Finding (2004) for one episode event (risk-design 9.2). `rec` is a stored event record (fixed shape, written by the risk function): it is
     rebuilt field by field here and every string is cut and stripped again, because a stored object is data, never trusted. The episode id is the finding uid
@@ -191,9 +211,10 @@ def finding_risk(rec, account, region):
     steps = [{"from": clean_text(s.get("from"), 30), "to": clean_text(s.get("to"), 30), "gap_seconds": int(s.get("gap_seconds", 0)), "fast": bool(s.get("fast")),
               "order_unknown": bool(s.get("order_unknown"))} for s in ((rcpt.get("chain") or {}).get("steps") or [])[:10] if isinstance(s, dict)]
     e["unmapped"] = {"reflex": {"risk": {
-        "entity": entity, "member_count": 1, "window": window, "score": score, "scores": {w: _num(v) for w, v in (rec.get("scores") or {}).items() if w in riskdata.WINDOWS},
+        "entity": entity, "member_count": _count(rec.get("member_count"), 1, 64), "window": window, "score": score, "scores": {w: _num(v) for w, v in (rec.get("scores") or {}).items() if w in riskdata.WINDOWS},
         "threshold": {k: _num((rec.get("threshold") or {}).get(k)) for k in ("open", "escalate")}, "baseline_hash": None, "calibrated": False,
-        "alone": bool(rec.get("alone")), "linked_episodes": [], "incident": None, "mode": "observe",
+        "alone": bool(rec.get("alone")), "linked_episodes": _ids(rec.get("linked"), r"ep-[0-9a-f]{16}", 20), "incident": (_ids([rec.get("incident")], r"inc-[0-9a-f]{16}", 1) or [None])[0], "mode": "observe",
+        "cluster": _cluster(rec.get("cluster")),
         "note": riskdata.STARTING_VALUES_NOTE + "; every finding is marked uncalibrated until a person approves a baseline; this finding proposes nothing",
         "receipt": {"sum": _num(rcpt.get("sum")), "multiplier": _num(rcpt.get("multiplier"), 1), "stages": [clean_text(x, 30) for x in (rcpt.get("stages") or [])[:10]],
                     "chain": {"bonus": _num((rcpt.get("chain") or {}).get("bonus")), "steps": steps},

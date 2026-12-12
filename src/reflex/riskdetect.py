@@ -18,7 +18,7 @@ from . import riskadapter, riskwaf, risksignals
 from .untrusted import clean_text, overlaps_any, parse_ip
 
 MAX_CLIENTS = 5000
-MAX_JA4 = 12
+MAX_JA4 = 32                                    # fingerprints tracked per address; the rest share one slot
 MAX_ROUTE_KEYS = 3000
 MAX_ROUTE_EVENTS = 40
 MAX_JOINS_PER_REQUEST = 10
@@ -107,9 +107,30 @@ class WafCollector:
         self.ja4_est = {}                       # ja4 -> established addresses seen with it
         self.ja4_tools = {}                     # ja4 -> set of script/browser families claimed
         self.ip_ja4 = {}
+        self.ipinfo = {}                        # ip -> what the cluster links read (design 3.2); bounded like the clients
         self.token_hits, self.token_est = {}, {}            # per token: requests that matched, established addresses that matched (the brake reads them)
         self.stats = {"waf_lines": 0, "waf_unreadable": 0, "clients_dropped": 0, "listed_skipped": 0, "routes_dropped": 0}
         self._listed_cache, self._proxy_cache = {}, {}
+
+    def _info(self, r, ip, ts, ja4):
+        inf = self.ipinfo.get(ip)
+        if inf is None:
+            if len(self.ipinfo) >= MAX_CLIENTS:
+                return
+            inf = self.ipinfo[ip] = {"first": None, "last": None, "paths": set(), "uas": set(), "hdr": set(), "ja4": set()}
+        req = clean_text(r["uri"] + ("?" + r["args"] if r["args"] else ""), 200)
+        if inf["first"] is None or ts < inf["first"][0]:
+            inf["first"] = (ts, req)
+        if inf["last"] is None or ts >= inf["last"][0]:
+            inf["last"] = (ts, req)
+        if len(inf["paths"]) < 30:
+            inf["paths"].add(clean_text(r["uri"].split("?", 1)[0], 120))
+        if len(inf["uas"]) < 3:
+            inf["uas"].add(clean_text(r["ua"], 120))
+        if len(inf["hdr"]) < 40:
+            inf["hdr"] |= {h for h in r["headers"] if h not in ("host", "content-length")}
+        if ja4 and len(inf["ja4"]) < MAX_JA4:
+            inf["ja4"].add(ja4)
 
     # ---- classification -----------------------------------------------------------------------------------------------
     def _listed(self, ip):
@@ -159,6 +180,7 @@ class WafCollector:
         c.n += 1
         c.first = ts if c.first is None else min(c.first, ts)
         c.last = ts if c.last is None else max(c.last, ts)
+        self._info(r, ip, ts, ja4)
         ua = r["ua"]
         if len(c.uas) < 6:
             c.uas.add(clean_text(ua, 120))
@@ -307,7 +329,7 @@ class WafCollector:
     def _client_obs(self, ent, c, now):
         out = []
 
-        def emit_obs(rule, evidence, span, **kw):
+        def add(rule, evidence, span, **kw):
             o = riskadapter.make_observation(ent, rule, evidence, _iso(span[0]), _iso(span[1]), now, **kw)
             if o:
                 out.append(o)
@@ -315,29 +337,29 @@ class WafCollector:
         attack_seen = False
         for tk, span in c.tokens.items():
             t = self.tokens[tk]
-            emit_obs("tool_token", t["token"] + ("" if t["match"] == "contains" else f" ({t['match']})"), span)
+            add("tool_token", t["token"] + ("" if t["match"] == "contains" else f" ({t['match']})"), span)
             attack_seen = True
         for (strength, value), span in c.probes.items():
-            emit_obs("probe_marker" if strength == "strong" else "probe_marker_weak", value, span)
+            add("probe_marker" if strength == "strong" else "probe_marker_weak", value, span)
             attack_seen = attack_seen or strength == "strong"
         for cls, span in c.exploit.items():
-            emit_obs("exploit_attempt", cls, span)
+            add("exploit_attempt", cls, span)
             attack_seen = True
         for (typ, val), span in c.suspects.items():
-            emit_obs("indicator", f"{typ}:{val}", span)
+            add("indicator", f"{typ}:{val}", span)
         traits = {}
         if c.mismatch:
             traits["ua_tls_mismatch"] = c.mismatch
-            emit_obs("ua_tls_mismatch", f"browser agent on a {c.mismatch[2]} client", c.mismatch[:2])
+            add("ua_tls_mismatch", f"browser agent on a {c.mismatch[2]} client", c.mismatch[:2])
         if c.script:
             traits["script_ua"] = c.script[:2]
-            emit_obs("script_ua", "script agent on a page", c.script[:2])
+            add("script_ua", "script agent on a page", c.script[:2])
         if len(c.platforms) >= 2:
             lo = min(v[0] for v in c.platforms.values())
             hi = max(v[1] for v in c.platforms.values())
             if hi - lo <= COMBO_WINDOW and not ent.count("#"):
                 traits["platform_shift"] = (lo, hi)
-                emit_obs("platform_shift", "+".join(sorted(c.platforms)), (lo, hi))
+                add("platform_shift", "+".join(sorted(c.platforms)), (lo, hi))
         for (typ, val), span in c.suspects.items():
             traits["indicator"] = span if "indicator" not in traits else (min(traits["indicator"][0], span[0]), max(traits["indicator"][1], span[1]))
         # the combination: two or more DIFFERENT traits inside 10 minutes
@@ -349,9 +371,9 @@ class WafCollector:
                 best = grp
         if best:
             lo, hi = min(traits[b][0] for b in best), max(traits[b][1] for b in best)
-            emit_obs("profile_combo", "+".join(best), (lo, hi), points=COMBO_POINTS[min(len(best), 4)])
+            add("profile_combo", "+".join(best), (lo, hi), points=COMBO_POINTS[min(len(best), 4)])
         if c.ai and attack_seen:
-            emit_obs("ai_agent_attack", "an AI agent's user agent with attack traffic", (min(c.ai[0], c.first), max(c.ai[1], c.last)))
+            add("ai_agent_attack", "an AI agent's user agent with attack traffic", (min(c.ai[0], c.first), max(c.ai[1], c.last)))
         return out
 
     def _block_adapt(self, now, shared):

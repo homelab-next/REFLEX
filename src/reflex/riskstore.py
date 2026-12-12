@@ -110,6 +110,11 @@ class MemoryStore:
         r = self.rows.get((entity_pk(entity), sk))
         return None if r is None else {k: (sorted(v) if isinstance(v, set) else v) for k, v in r.items() if k != "ttl"}
 
+    def put_row(self, entity, sk, fields, now, retention_days=8):
+        """A small row of plain fields (a cluster member or a link, design 10.1): written whole, so a replay changes nothing."""
+        self.writes += 1
+        self.rows[(entity_pk(entity), sk)] = dict(fields, ttl=_ttl(now, retention_days))
+
     def counters(self, entity, prefix, limit=500):
         """[(sk, counter)] of an entity's rows whose sort key starts with `prefix` (a bounded read)."""
         pk = entity_pk(entity)
@@ -223,6 +228,13 @@ class DynamoStore:
     def counter(self, entity, sk):
         r = self.aws.get_item(self.table, entity_pk(entity), sk)
         return None if r is None else {k: (sorted(v) if isinstance(v, set) else v) for k, v in r.items() if k not in ("ttl", "pk", "sk")}
+
+    def put_row(self, entity, sk, fields, now, retention_days=8):
+        names, vals, sets = {"#ttl": "ttl"}, {":ttl": _ttl(now, retention_days)}, ["#ttl = :ttl"]
+        for i, (k, v) in enumerate(sorted(fields.items())):
+            names[f"#f{i}"], vals[f":f{i}"] = k, v
+            sets.append(f"#f{i} = :f{i}")
+        self._up(entity_pk(entity), sk, "SET " + ", ".join(sets), names, vals)
 
     def counters(self, entity, prefix, limit=500):
         return [(r["sk"], {k: (sorted(v) if isinstance(v, set) else v) for k, v in r.items() if k not in ("ttl", "pk", "sk")})

@@ -19,7 +19,7 @@ from urllib.parse import unquote_plus
 
 from botocore.exceptions import ClientError
 
-from . import alerts, heuristics, riskbrake, logread, riskadapter, riskdata, riskdetect, riskepisode, risksignals
+from . import alerts, heuristics, riskbrake, logread, riskadapter, riskcluster, riskdata, riskdetect, riskepisode, risksignals
 from . import riskcontracts as rc
 from .aws_io import Aws
 from .config import Config
@@ -153,6 +153,10 @@ def observations_from_logs(aws, cfg, policy, keys, budget, now, stats=None, stor
         cand, skipped = _from_summary(s, policy, now)
         more, joins, hits, meta = col.observations(now)
         more += riskdetect.fp_fanout(col, now, est)
+        cres = riskcluster.build(col, est, meta["shared"])
+        more += riskcluster.observations(cres, now, lambda c: (riskdetect._iso(min(col.ipinfo[a]["first"][0] for a in c["members"])),
+                                                              riskdetect._iso(max(col.ipinfo[a]["last"][0] for a in c["members"]))))
+        stats["_clusters"], stats["cluster_links"], stats["cluster_wide"] = cres, cres["stats"]["cluster_links"], cres["stats"]["cluster_wide"]
         cand = list(cand) + more
         stats.update({"waf_" + k: v for k, v in col.stats.items() if k != "waf_lines"})
         if store is not None:
@@ -264,6 +268,7 @@ def risk_run(aws: Aws, cfg: Config, event, now, store=None):
     recs = (event or {}).get("Records") if isinstance(event, dict) else None
     is_sqs = isinstance(recs, list) and bool(recs)
     cand, hour = [], now[:13]
+    wstats = {}
 
     if is_sqs:
         keys, by_msg = [], {}
@@ -279,7 +284,7 @@ def risk_run(aws: Aws, cfg: Config, event, now, store=None):
         out["flow_objects"] = sum(1 for k in keys if FLOW_MARKER in k)
         budget = logread.Budget(max_seconds=lim["run_seconds"]).start()
         try:
-            stats = {}
+            stats = wstats
             cand, skipped = observations_from_logs(aws, cfg, policy, keys, budget, now, stats, store=store)
             out["objects_missing"] = stats.get("objects_missing", 0)
         except Exception:                       # noqa: BLE001 - an unexpected failure (not a bad line): every message of the batch is retried
@@ -350,6 +355,14 @@ def risk_run(aws: Aws, cfg: Config, event, now, store=None):
         out["written"] += 1
         touched.add(p[2])
 
+    member_of, cluster_info = _cluster_rows(store, wstats.get("_clusters"), now, out)
+    for e in list(touched):                       # a touched address that joined a cluster earlier (a stored pointer) makes its cluster touched too
+        if e.startswith("addr:") and "#" not in e and e not in member_of:
+            ptr = (store.get_state(e) or {}).get("cluster")
+            if ptr:
+                member_of[e] = ptr
+    touched |= {member_of[e] for e in touched if e in member_of}
+
     # score from the stored rows: the entities just written, and every entity with an open episode (decay and close)
     if not is_sqs:
         touched |= set(open_eps)
@@ -357,16 +370,24 @@ def risk_run(aws: Aws, cfg: Config, event, now, store=None):
         touched |= {e for e in open_eps if e in by_entity}
     events, opening = [], []
     for e in sorted(touched):
-        rows = store.observations(e)
+        rows = _cluster_union(store, e) if e.startswith("cl:") else store.observations(e)
         res = riskepisode.evaluate_entity(e, rows, now, settings, episode=open_eps.get(e))
         out["entities_scored"] += 1
+        if e in member_of and open_eps.get(e) is None:
+            res = dict(res, episode=None, events=[])          # an address that belongs to a cluster has no episode of its own: its cluster has
+        if e.startswith("cl:") and res["episode"] is not None:
+            info = _cluster_receipt(store, e, cluster_info, member_of)
+            res["episode"]["receipt"] = dict(res["episode"].get("receipt") or {}, cluster=info)
+            for rec in res["events"]:
+                rec.update(cluster=info, member_count=info["members"])
         if res["episode"] is not None and open_eps.get(e) is None:
             opening.append((max(res["scores"].values()), e, res))
         elif res["episode"] is not None and (res["events"] or _moved(open_eps[e], res["episode"])):
             _persist(store, res, now, events)
         prev = store.get_state(e)
         st = riskepisode.state_row(e, res["results"], res["scores"], res["episode"], prev, now)
-        if prev is None or st["peaks"] != prev["peaks"] or st["episode"] != prev["episode"]:
+        st["cluster"] = member_of.get(e, st["cluster"])
+        if prev is None or st["peaks"] != prev["peaks"] or st["episode"] != prev["episode"] or st["cluster"] != prev["cluster"]:
             store.put_state(e, st, now)
     keep, dropped = riskepisode.select_openings([(s, e) for s, e, _ in opening], len(open_eps), 0, lim)
     if keep:
@@ -400,6 +421,57 @@ def risk_run(aws: Aws, cfg: Config, event, now, store=None):
     out["skipped"] = skipped
     out["batchItemFailures"] = failures
     return out
+
+
+def _cluster_rows(store, cres, now, out):
+    """Write the members and links of the clusters this run found (rows are skipped when they are there already) and say which cluster each member belongs to.
+    Returns ({addr entity: cluster entity}, {cluster entity: {links, bridges, wide}})."""
+    member_of, info = {}, {}
+    for cid, c in sorted(((cres or {}).get("clusters") or {}).items()):
+        have = {sk for sk, _ in store.counters(cid, "m#", 100)}
+        info[cid] = {"links": c["links"], "wide": c["wide"], "bridges": [b["evidence"] for b in cres["bridges"] if cid in (b["from"], b["to"])]}
+        for ip in c["members"]:
+            ent = riskadapter._addr(ip)
+            if ent is None:
+                continue
+            member_of[ent] = cid
+            if "m#" + ent not in have:
+                store.put_row(cid, "m#" + ent, {"address": ent}, now)
+                out["cluster_rows"] = out.get("cluster_rows", 0) + 1
+        for l in c["links"][:20]:
+            sk = "l#" + hashlib.sha256((l["key"] + "|" + "|".join(l["between"])).encode()).hexdigest()[:16]
+            store.put_row(cid, sk, {"kind": l["kind"], "strength": l["strength"], "evidence": l["evidence"]}, now)
+    return member_of, info
+
+
+def _members(store, cid):
+    return [sk[2:] for sk, _ in store.counters(cid, "m#", riskcluster.MAX_MEMBERS + 1)]
+
+
+def _cluster_union(store, cid):
+    """A cluster's observations: its own, and its members', each (rule, evidence) counted once with the widest first and last."""
+    merged = {}
+    for o in store.observations(cid) + [o for m in _members(store, cid) for o in store.observations(m)]:
+        k = (o["rule"], o["evidence"])
+        cur = merged.get(k)
+        if cur is None:
+            merged[k] = dict(o, entity=cid)
+        else:
+            cur["first"], cur["last"] = min(cur["first"], o["first"]), max(cur["last"], o["last"])
+            cur["days"] = sorted(set(cur["days"]) | set(o["days"]))
+    return [merged[k] for k in sorted(merged)]
+
+
+def _cluster_receipt(store, cid, info, member_of):
+    """What the finding shows of a cluster: its size, its links with their evidence, bridges seen, and which members pay their own way (15 points of their own)."""
+    mem = _members(store, cid)
+    mine = info.get(cid) or {"links": [], "wide": False, "bridges": []}
+    pays = 0
+    for m in mem[:riskcluster.MAX_MEMBERS]:
+        if sum(o["points"] for o in store.observations(m)) >= 15:
+            pays += 1
+    links = list(mine["links"]) or [{"kind": sk[:1], "strength": r.get("strength"), "evidence": r.get("evidence")} for sk, r in store.counters(cid, "l#", 10)]
+    return {"members": len(mem), "wide": bool(mine["wide"]) or len(mem) >= riskcluster.MAX_MEMBERS, "links": links[:10], "bridges": mine["bridges"][:5], "proposable": pays}
 
 
 def _moved(old, new):

@@ -58,6 +58,7 @@ RULES = {
     "indicator": _rule(15, "normal", "indicator", label="a value on the customer's own list of suspect values", max_points=30),
     "profile_combo": _rule(45, "normal", "profile", label="several different client-profile traits from one client in minutes", max_points=49),
     "ai_agent_attack": _rule(8, "normal", "profile", label="a person's own AI agent was seen with attack traffic from the same client", max_points=16),
+    "rotation_continuity": _rule(20, "normal", "rotating", label="addresses were joined into one actor by a strong link", max_points=40),
     # ---- step 8 of the batch (B): the other inbound rules
     "block_adapt": _rule(35, "normal", "block_adapt", label="after WAF blocked a request, the same client came back to the route with a changed shape", max_points=49),
     "exploit_attempt": _rule(8, "normal", "exploit_attempt", label="a request matched a managed rule group's exploit label", max_points=40),
