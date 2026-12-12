@@ -93,3 +93,43 @@ def test_plan_function_is_pure_and_orders_reserved_first():
     o = [{"entity": "x", "score": 55, "reserved": False}, {"entity": "y", "score": 60, "reserved": False}, {"entity": "z", "score": 52, "reserved": False}, {"entity": "w", "score": 95, "reserved": True}]
     p = riskepisode.plan_openings(c, o, lim)
     assert [k["entity"] for k in p["keep"]] == ["b", "a"] and sorted(k["victim"] for k in p["keep"]) == ["x", "z"] and p["dropped"] == []
+
+
+# ---- the hourly write budget has a share per tier, and new entities have their own cap -----------------------------------------------
+def loud(n, lo=0, t=10):
+    return [riskadapter.make_observation(f"addr:192.0.{(lo + i) // 250 + 2}.{(lo + i) % 250 + 1}", "loud_address", "volume", at(t), at(t + 5), NOW) for i in range(n)]
+
+
+def test_a_flood_of_new_entities_cannot_starve_an_open_episode_or_a_known_entity(rig, monkeypatch):
+    aws, cfg, called = rig
+    set_policy(cfg, policy(write_budget_per_hour=200, max_new_entities_per_run=100, opens_per_hour=100))
+    known = cheap(0)
+    go(rig, monkeypatch, known + loud(1, 900))                                           # one entity with an open episode, one that is only known
+    assert "addr:198.51.0.1" in opened(aws)
+    for i in range(4):                                                                   # four runs of a hundred new entities each, in the same hour
+        go(rig, monkeypatch, loud(100, i * 100), at(310 + i))
+    used_by_new = sum(1 for r in aws.scan_table(TABLE) if r["sk"].startswith("o#loud_address"))
+    assert used_by_new <= 200 * 0.25 + 1, used_by_new                                   # new entities took their share and no more
+    later = [riskadapter.make_observation("addr:198.51.0.1", "loud_address", "volume 2", at(1000), at(1010), NOW),            # the open episode's entity: a new fact
+             riskadapter.make_observation("addr:192.0.5.151", "probing", "path scan", at(1000), at(1010), NOW)]                # a known entity: a new fact
+    out = go(rig, monkeypatch, later, at(1500))
+    assert out["written"] == 2 and out["write_denied"] == 0
+
+
+def test_new_entities_have_a_cap_per_hour_whatever_the_run_cap(rig, monkeypatch):
+    aws, cfg, called = rig
+    set_policy(cfg, policy(write_budget_per_hour=3000, max_new_entities_per_run=100))
+    for i in range(6):
+        go(rig, monkeypatch, loud(100, i * 100), at(310 + i))
+    n = len({r["pk"] for r in aws.scan_table(TABLE) if r["sk"].startswith("o#loud_address")})
+    from reflex import riskdata
+    assert n <= riskdata.LIMITS["max_new_entities_per_hour"] and n >= riskdata.LIMITS["max_new_entities_per_hour"] - 100
+
+
+def test_heavy_signals_that_anyone_can_make_are_capped_below_the_deception_ones(rig, monkeypatch):
+    aws, cfg, called = rig
+    set_policy(cfg, policy(write_budget_per_hour=100, max_new_entities_per_run=100, opens_per_hour=100))
+    heavy = [riskadapter.make_observation(f"addr:192.0.2.{i % 250 + 1}", "tool_token", f"tok{i}", at(10), at(15), NOW) for i in range(100)]
+    go(rig, monkeypatch, heavy)
+    out = go(rig, monkeypatch, decoy(), at(320))
+    assert out["episodes_opened"] == 1 and out["write_denied"] == 0 and "addr:203.0.113.99" in opened(aws)

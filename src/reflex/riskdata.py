@@ -113,7 +113,11 @@ CLOSE_SHARE = 0.6                  # an episode closes when every window is belo
 CLOSE_AFTER_HOURS = 24             # ... for this long
 UPDATE_MINUTES = 15                # at most one update event per episode in this time
 LIMITS = {"max_open_episodes": 200, "opens_per_hour": 20, "write_budget_per_hour": 3000, "max_new_entities_per_run": 100,
-          "max_queue_age_minutes": 10, "run_seconds": 90, "max_future_minutes": 10, "max_late_days": 7, "bucket_minutes": 10}
+          "max_queue_age_minutes": 10, "run_seconds": 90, "max_future_minutes": 10, "max_late_days": 7, "bucket_minutes": 10,
+          "max_new_entities_per_hour": 300}
+# The share of the hourly write budget each tier of the flood order may use (0.4.0), and the share held back for deception. A tier takes from its own share AND from the shared total,
+# so no kind of observation can use the whole hour: a flood of new entities, or of signals anyone can send, leaves the rest of the order its room.
+TIER_SHARES = {"heavy": 0.4, "open": 0.4, "known": 0.3, "new": 0.2}
 OBS_RETENTION_DAYS = 8             # an observation row is kept this long after `last`
 STATE_RETENTION_DAYS = 15
 EPISODE_RETENTION_DAYS = 90

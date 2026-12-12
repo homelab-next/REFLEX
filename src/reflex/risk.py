@@ -32,7 +32,7 @@ from .waf_summary import summarise_waf
 FMT = "%Y-%m-%dT%H:%M:%SZ"
 WAF_MARKER, FLOW_MARKER, ALB_MARKER = "/WAFLogs/", "/vpcflowlogs/", "/elasticloadbalancing/"
 MAX_KEY = 1024
-RESERVE_SHARE = 0.1             # of the hourly write budget, held back for deception and heavy observations
+RESERVE_SHARE = 0.1             # of the hourly write budget, held back for deception observations alone (the other tiers also have their own share: riskdata.TIER_SHARES)
 MAX_ENTITIES_READ = 500         # entities one run reads and scores; the rest are counted as dropped
 TIMER_LOOKBACK_MINUTES = 30     # how far back the timer looks for the slow lane's summaries and findings when it has no cursor
 
@@ -361,22 +361,32 @@ def risk_run(aws: Aws, cfg: Config, event, now, store=None):
             if is_redundant(have.get((o["rule"], o["evidence"])), o):
                 out["folded_skipped"] += 1
                 continue
-            tier = 0 if o["class"] in ("deception", "heavy") else 1 if e in open_eps else 2 if existing[e] else 3
+            tier = 0 if o["class"] == "deception" else 1 if o["class"] == "heavy" else 2 if e in open_eps else 3 if existing[e] else 4
             plan.append((tier, -o["points"], e, o["rule"], o["evidence"], o))
     plan.sort(key=lambda p: p[:5])
     new_ents = []
     for p in plan:
-        if p[0] == 3 and p[2] not in new_ents:
+        if p[0] == 4 and p[2] not in new_ents:
             new_ents.append(p[2])
-    allowed_new = set(new_ents[:lim["max_new_entities_per_run"]])
-    kept = [p for p in plan if p[0] != 3 or p[2] in allowed_new]
+    per_run = new_ents[:lim["max_new_entities_per_run"]]
+    g_new = store.take_budget("newent#" + hour, len(per_run), lim["max_new_entities_per_hour"], now) if per_run else 0         # new entities per hour, whatever the run cap
+    allowed_new = set(per_run[:g_new])
+    kept = [p for p in plan if p[0] != 4 or p[2] in allowed_new]
     out["new_entities_dropped"] += len(new_ents) - len(allowed_new)
-    reserve = int(lim["write_budget_per_hour"] * RESERVE_SHARE)
-    n0 = sum(1 for p in kept if p[0] == 0)
-    g0 = store.take_budget(hour, n0, lim["write_budget_per_hour"], now) if n0 else 0
-    n1 = len(kept) - n0
-    g1 = store.take_budget(hour, n1, lim["write_budget_per_hour"] - reserve, now) if n1 else 0
-    allow = [p for p in kept if p[0] == 0][:g0] + [p for p in kept if p[0] != 0][:g1]
+    B = lim["write_budget_per_hour"]
+    reserve = int(B * RESERVE_SHARE)
+    sh = riskdata.TIER_SHARES
+    allow = []
+    # tier 0 (deception) may use the whole hour; the others use the hour less the reserve, and each its own share
+    for tier, share_key in ((0, None), (1, "heavy"), (2, "open"), (3, "known"), (4, "new")):
+        mine = [p for p in kept if p[0] == tier]
+        if not mine:
+            continue
+        n = len(mine)
+        if share_key:
+            n = store.take_budget(f"{hour}#{share_key}", n, max(1, int(B * sh[share_key])), now)
+        n = store.take_budget(hour, n, B if tier == 0 else B - reserve, now) if n else 0
+        allow += mine[:n]
     out["write_denied"] = len(kept) - len(allow)
     touched = set()
     for p in allow:
