@@ -143,6 +143,13 @@ def build_rate_block_rule(f, never_arn, priority=0):
     return r
 
 
+def touches_protected(prefix, protected):
+    """A path-prefix rule overlaps a protected path if either is under the other."""
+    pre = prefix.rstrip("/")
+    return any(q.rstrip("/") == pre or q.startswith(pre + "/") or pre.startswith(q.rstrip("/") + "/") for q in protected) \
+        or (prefix == "/" and bool(protected))
+
+
 def build(proposal, ctx):
     """ctx needs .never_block_arn. Returns ('rule', rule) or ('watch_add', cidr)."""
     k, f = proposal["kind"], proposal["fields"]

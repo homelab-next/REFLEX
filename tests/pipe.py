@@ -11,12 +11,22 @@ from reflex.aws_io import Aws
 BASE = "AWSLogs/111122223333/WAFLogs/us-east-1/example-fw-test/2026/12/12/10/00/"
 
 
-def setup(env, monkeypatch, policy, logs=(), **cfg_changes):
+def sync_never_block(aws, cfg, policy):
+    """What the install page tells the customer to do: the policy's never-block, proxy and known-good lists go into the WAF
+    never-block IP set too (the agent may read that set and never write it)."""
+    want = sorted({c for k in ("never_block", "proxy_list", "known_good") for c in policy.get(k, [])})
+    _, token = aws.get_ip_set(cfg.never_block_arn)
+    aws.update_ip_set(cfg.never_block_arn, want, token)
+
+
+def setup(env, monkeypatch, policy, logs=(), sync_never=True, **cfg_changes):
     aws, cfg = env
     # moto stamps objects with the real clock; the test clock is the fixtures' own, so listing ignores `since`
     monkeypatch.setattr(Aws, "list_keys", lambda self, b, p, since=None, limit=500: [
         (o["Key"], o["Size"]) for o in boto3.client("s3").list_objects_v2(Bucket=b, Prefix=p).get("Contents", [])][-limit:])
     boto3.client("ssm").put_parameter(Name=cfg.policy_param, Type="String", Value=json.dumps(policy), Overwrite=True)
+    if sync_never:
+        sync_never_block(aws, cfg, policy)
     for i, name in enumerate(logs):
         boto3.client("s3").put_object(Bucket=cfg.log_bucket, Key=f"{BASE}{i}.log.gz", Body=gzip.compress((FIX / name).read_bytes()))
     return aws, dataclasses.replace(cfg, **cfg_changes)

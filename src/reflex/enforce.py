@@ -5,6 +5,7 @@ parameter is not set; with the install default (`observe`) this module makes no 
 
 Every write: a snapshot first, the lock token, a ledger row after, and the same drift rule as the
 shadow writes (a hand edit stops writing to that object; the product never overwrites a person)."""
+import ipaddress
 import json
 from datetime import datetime, timedelta, timezone
 
@@ -126,6 +127,8 @@ def refusal(p, policy, never):
     elif p["kind"] == "rate_limit":
         if p["fields"]["limit"] < rb.MIN_RATE_LIMIT or p["fields"]["count_by"] not in ("address", *rb.FINGERPRINT_KEY):
             return "rate limit fields are out of bounds"
+        if rb.touches_protected(p["fields"]["path_prefix"], policy["protected_paths"]):
+            return "rate limit covers a protected path"
     elif p["kind"] == "decoy_path":
         path = p["fields"]["path"]
         if path not in policy["decoy_paths"]["confirmed"]:
@@ -133,6 +136,20 @@ def refusal(p, policy, never):
         if any(path == q or path.startswith(q.rstrip("/") + "/") for q in policy["protected_paths"]):
             return "path is under a protected path"
     return None
+
+
+def uncovered(policy, never_addresses):
+    """The entries of the policy's never_block, proxy_list and known_good that the WAF never-block IP set does not cover.
+    Every rule the product writes excludes only that IP set (the agent may read it but never write it, design section 8),
+    so a rule that is not tied to one address (a rate rule, an answering decoy) would still act on a listed address that
+    is only in the policy."""
+    nets = [n for n in (parse_network(c) for c in never_addresses) if n is not None]
+    out = []
+    for c in list(policy["never_block"]) + list(policy["proxy_list"]) + list(policy["known_good"]):
+        n = parse_network(c)
+        if n is not None and not any(n.version == m.version and n.subnet_of(m) for m in nets):
+            out.append(str(n))
+    return out
 
 
 def expiry_of(p, policy, now):
@@ -206,7 +223,15 @@ def promote(aws: Aws, cfg: Config, policy, now):
         return {"promoted": 0, "mode": mode}
     never, _ = aws.get_ip_set(cfg.never_block_arn)
     c, caps = counts(aws, cfg, now), policy["caps"]
-    addr, decoy, rate, events, waiting = [], [], [], [], 0
+    gap = uncovered(policy, never["Addresses"])
+    if gap and any(person_route(r["proposal"]) in ("decoy", "rate") if r["state"] == "approved" else route(r["proposal"], policy) == "decoy"
+                   for r in rows):
+        events_gap = [alerts.alert(f"never-block-gap|{now[:10]}", "high", "The WAF never-block set does not cover your policy's lists",
+                                   f"{len(gap)} entries of never_block, proxy_list or known_good are not in the WAF never-block IP set, so rules not tied "
+                                   "to one address (a rate rule, an answering decoy) are held back. Add them to the IP set (only you may edit it).", now, "never_block_gap")]
+    else:
+        events_gap = []
+    addr, decoy, rate, events, waiting = [], [], [], list(events_gap), 0
     for r in rows:
         p = r["proposal"]
         why = refusal(p, policy, never["Addresses"])
@@ -214,6 +239,12 @@ def promote(aws: Aws, cfg: Config, policy, now):
             ap.write_state(aws, cfg, r, "rejected", now, "promote", "refused at promotion: " + why)
             continue
         where = person_route(p) if r["state"] == "approved" else route(p, policy)
+        if where in ("decoy", "rate") and gap:
+            ap.write_state(aws, cfg, r, "waiting", now, "promote",
+                           f"waits: the WAF never-block set does not cover {len(gap)} entr{'y' if len(gap) == 1 else 'ies'} of the policy's never_block, "
+                           "proxy_list or known_good (e.g. " + ", ".join(gap[:3]) + "); put them in the IP set, then approve again")
+            waiting += 1
+            continue
         if where == "person":
             ap.write_state(aws, cfg, r, "waiting", now, "promote", "waits for a person (not an action the agent may take alone)")
             waiting += 1

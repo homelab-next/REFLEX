@@ -148,6 +148,7 @@ def test_an_approved_range_and_rate_limit_promote_within_the_caps_and_lists(env,
     aws, cfg = pipe.setup(env, monkeypatch, dict(WAIT, never_block=["203.0.113.64/26"]), [])
     pols = {"mode": "enforce", "never_block": ["203.0.113.64/26"]}
     boto3.client("ssm").put_parameter(Name=cfg.policy_param, Type="String", Value=json.dumps(pols), Overwrite=True)
+    pipe.sync_never_block(aws, cfg, pols)
     now = "2026-12-12T10:00:00Z"
     rng = make("watch_address", {"address": "203.0.113.0/28"}, "r", "loud_address", [{"table": "addresses", "key": "203.0.113.1"}], now)
     never = make("watch_address", {"address": "203.0.113.64/28"}, "r", "loud_address", [{"table": "addresses", "key": "203.0.113.65"}], now)
@@ -402,3 +403,44 @@ def test_promote_looks_at_halt_again_just_before_writing(env, monkeypatch):
     monkeypatch.setattr(enforce, "counts", counts_then_the_switch_is_pulled)
     out = stages.apply_stage(aws, cfg, T5)
     assert out["promoted"] == 0 and aws.get_ip_set(cfg.block_set_arn)[0]["Addresses"] == []
+
+
+# ---- v0.1.1: the policy's lists reach the rules, and a rate rule stays off protected paths -----------------------------
+def test_a_rate_limit_over_a_protected_path_is_refused_at_validate_and_at_promotion():
+    from reflex import enforce, validate as val
+    from reflex.contracts import default_policy
+    pol = default_policy()
+    pol["protected_paths"] = ["/api/checkout"]
+    now = "2026-12-12T10:00:00Z"
+    summary = {"addresses": [{"ip": "203.0.113.2", "requests": 50, "top_prefix": pfx} for pfx in ("/api", "/api/checkout/pay", "/blog")],
+               "actors": [], "login": [], "decoy_hits": []}
+    for pfx, refused in (("/api", True), ("/api/checkout", True), ("/api/checkout/pay", True), ("/", True), ("/blog", False)):
+        q = make("rate_limit", {"path_prefix": pfx, "limit": 20, "window_s": 300, "count_by": "address"}, "r", "login_pressure",
+                 [{"table": "addresses", "key": "203.0.113.2"}], now)
+        summary["addresses"][0]["top_prefix"] = pfx
+        ctx = val.Context(policy=pol, summary=summary)
+        bad = [x for x in val.validate_one(q, ctx) if "protected" in x]
+        assert bool(bad) == refused, pfx
+        assert bool(enforce.refusal(q, pol, [])) == refused, pfx
+
+
+def test_rules_not_tied_to_an_address_wait_until_the_waf_never_block_set_covers_the_policy_lists(env, monkeypatch):
+    pols = {"mode": "enforce", "never_block": ["203.0.113.64/26"], "known_good": ["198.51.100.20/32"]}
+    aws, cfg = pipe.setup(env, monkeypatch, pols, [], sync_never=False)             # the customer filled the policy but not the IP set
+    now = "2026-12-12T10:00:00Z"
+    rate = make("rate_limit", {"path_prefix": "/login", "limit": 20, "window_s": 300, "count_by": "address"}, "r", "login_pressure",
+                [{"table": "addresses", "key": "203.0.113.2"}], now)
+    one = make("watch_address", {"address": "203.0.113.2/32"}, "r", "loud_address", [{"table": "addresses", "key": "203.0.113.2"}], now)
+    for p in (rate, one):
+        aws.put_item(cfg.ledger_table, {"pk": p["id"], "sk": "STATE", "state": "approved", "kind": p["kind"], "proposal": p,
+                                        "actor": {"type": "person", "name": "approver"}, "updated": "2026-12-13T10:30:00Z"})
+    out = stages.apply_stage(aws, cfg, T5)
+    assert out["promoted"] == 1 and rate["id"] in pipe.ledger(aws, cfg, "waiting") and one["id"] in pipe.ledger(aws, cfg, "promoted")
+    assert "never-block set does not cover" in pipe.ledger(aws, cfg, "waiting")[rate["id"]]["detail"]
+    alerts = [json.loads(aws.get_text(cfg.work_bucket, k)) for k, _ in aws.list_keys(cfg.work_bucket, "findings/")]
+    assert any(a["type"] == "never_block_gap" for a in alerts)
+    # the customer puts the lists in the IP set and approves again: now the rate rule goes in
+    pipe.sync_never_block(aws, cfg, pols)
+    w = pipe.ledger(aws, cfg, "waiting")[rate["id"]]
+    assert call(aws, cfg, w, now="2026-12-13T10:55:00Z")["ok"]
+    assert stages.apply_stage(aws, cfg, "2026-12-13T10:56:00Z")["promoted"] == 1

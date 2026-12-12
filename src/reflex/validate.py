@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass, field
 
 from . import contracts, untrusted
-from .rulebuilder import MIN_RATE_LIMIT, RULE_WCU_ESTIMATE, rate_rule_name
+from .rulebuilder import MIN_RATE_LIMIT, RULE_WCU_ESTIMATE, rate_rule_name, touches_protected
 from .scoring import established_clients
 
 PATH_RE = re.compile(r"^/[\x21-\x7e]{1,199}$")
@@ -119,6 +119,8 @@ def validate_one(p, ctx):
         pol = ctx.policy
         if not PATH_RE.match(f["path_prefix"]) or f["path_prefix"] == "/":
             v.append("path prefix must be printable, without spaces, and not the root")
+        if touches_protected(f["path_prefix"], pol["protected_paths"]):
+            v.append("a rate limit may not cover a protected path")
         if f["limit"] < MIN_RATE_LIMIT:
             v.append(f"limit is below the lowest the firewall accepts ({MIN_RATE_LIMIT})")
         if not _evidence_for_rate(f, p, ctx):
