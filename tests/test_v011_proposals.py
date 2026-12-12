@@ -116,3 +116,31 @@ def test_a_real_opener_is_still_seen():
     assert _out([_flow("10.0.1.10", "198.51.100.77", 49152, 22, 19, "egress")]) == [("198.51.100.77", 22)]       # SYN, ACK and FIN aggregated
     assert _out([_flow("10.0.1.10", "198.51.100.77", 8080, 22, 2, "egress")]) == [("198.51.100.77", 22)]          # a lone SYN is an opener from any source port
     assert _out([_flow("10.0.1.10", "198.51.100.77", 8080, 22, 18, "egress")]) == []                              # SYN-ACK from a low port: a reply
+
+
+# ---- item 6: what a browser embed looks like ---------------------------------------------------------------------
+def _hdr_line(ip, extra):
+    d = json.loads(_line(ip, "/.env"))
+    d["httpRequest"]["headers"] += extra
+    return json.dumps(d)
+
+
+def test_decoy_hits_are_marked_browser_like_by_referer_fetch_headers_or_image_accept():
+    cases = {"203.0.113.1": [{"name": "Referer", "value": "https://www.example.com/page"}],
+             "203.0.113.2": [{"name": "Sec-Fetch-Dest", "value": "script"}],
+             "203.0.113.3": [{"name": "Accept", "value": "image/avif,image/webp,*/*"}],
+             "203.0.113.4": [{"name": "Accept", "value": "*/*"}],          # curl
+             "203.0.113.5": []}
+    s = summarise_waf([_hdr_line(ip, h) for ip, h in cases.items()], ["/.env"])
+    by = {h["ip"]: h["browser_like"] for h in s["decoy_hits"]}
+    assert by == {"203.0.113.1": 1, "203.0.113.2": 1, "203.0.113.3": 1, "203.0.113.4": 0, "203.0.113.5": 0}
+
+
+def test_the_heuristic_names_a_browser_like_hit_apart():
+    from reflex.contracts import default_policy
+    from reflex.heuristics import decoy_hit
+    pol = default_policy()
+    pol["decoy_paths"]["confirmed"] = ["/.env"]
+    s = summarise_waf([_hdr_line("203.0.113.1", [{"name": "Sec-Fetch-Dest", "value": "image"}]), _hdr_line("203.0.113.5", [])], ["/.env"])
+    names = {p["fields"]["address"]: p["source"]["name"] for p in decoy_hit(s, pol, T1) if p["kind"] == "watch_address"}
+    assert names == {"203.0.113.1/32": "decoy_hit_browser", "203.0.113.5/32": "decoy_hit"}

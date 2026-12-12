@@ -189,7 +189,7 @@ def default_policy():
                     "breadth_requests_max_share": 0.02, "breadth_clients_max_share": 0.01,
                     "protected_path_max_clients": 5},
         "expiry": {"address_hours": 24, "pattern_days": 7},
-        "autonomy": {"promote_address": True, "promote_decoy": True, "block_decoy_hit_address": True},
+        "autonomy": {"promote_address": False, "promote_decoy": True, "block_decoy_hit_address": True},   # a loud address waits for a person; a decoy hit that does not look like a browser's is the one automatic block
         "alerts": {"severity_floor": 4, "max_per_day": 100},          # 4 = High; people see High and above, every approval request and every kill
         "login_paths": [],                                          # customer-named login paths (login-pressure heuristic)
         "login": {"requests_per_5min": 20},

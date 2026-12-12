@@ -55,11 +55,19 @@ def parse_waf_line(line, max_bytes=16384):
         uri = req.get("uri")
         if not isinstance(uri, str):
             return None
-        ua = ""
-        for h in req.get("headers") or []:
-            if isinstance(h, dict) and str(h.get("name", "")).lower() == "user-agent":
-                ua = str(h.get("value", ""))[:500]
-                break
+        ua, browserish = "", False
+        for h in (req.get("headers") or [])[:200]:
+            if not isinstance(h, dict):
+                continue
+            name, value = str(h.get("name", "")).lower(), str(h.get("value", ""))[:500]
+            if name == "user-agent" and not ua:
+                ua = value
+            elif name == "referer" and value.strip():
+                browserish = True                  # a page sent this request on a person's behalf (internal or not)
+            elif name.startswith("sec-fetch-"):
+                browserish = True                  # only a browser sets these (a fetch of an image, script, frame, link)
+            elif name == "accept" and re.match(r"(?i)\s*(image/|text/css)", value):
+                browserish = True                  # what a browser asks for when a page embeds an image or a style sheet
         args = req.get("args") if isinstance(req.get("args"), str) else ""
         action = d.get("action") if d.get("action") in ("ALLOW", "BLOCK", "COUNT", "CAPTCHA", "CHALLENGE") else "OTHER"
         counted = [str(r.get("ruleId", ""))[:80] for r in (d.get("nonTerminatingMatchingRules") or [])
@@ -77,7 +85,7 @@ def parse_waf_line(line, max_bytes=16384):
                 "rule": str(d.get("terminatingRuleId", ""))[:80], "rule_ids": ids, "counted_rules": counted,
                 "ja4": j4 if isinstance(j4, str) and 0 < len(j4) <= 64 else None,
                 "ja3": j3 if isinstance(j3, str) and 0 < len(j3) <= 64 else None,
-                "oversized": len(line) > max_bytes}
+                "browserish": browserish, "oversized": len(line) > max_bytes}
     except (ValueError, KeyError, TypeError, AttributeError):
         return None
 
@@ -160,7 +168,7 @@ def summarise_waf(lines, decoy_paths=(), caps=None, login_paths=()):
     path_clients = defaultdict(set)
     path_count = Counter()
     countries, uas, rules = Counter(), Counter(), Counter()
-    decoy_hits = Counter()
+    decoy_hits, decoy_browser = Counter(), Counter()
     actors = {}
     actions = Counter()
     first_ts = last_ts = None
@@ -207,6 +215,7 @@ def summarise_waf(lines, decoy_paths=(), caps=None, login_paths=()):
                 rules[(cr, "COUNT")] += 1
         if path in decoys:
             decoy_hits[(r["ip"], path)] += 1
+            decoy_browser[(r["ip"], path)] += bool(r.get("browserish"))
         if path in logins and (len(login_times[(r["ip"], path)]) < 2000 and (len(login_times) <= caps["login_tracked"])):
             login_times[(r["ip"], path)].append(r["ts"])
         key = r["ja4"] or r["ja3"]
@@ -273,7 +282,7 @@ def summarise_waf(lines, decoy_paths=(), caps=None, login_paths=()):
         "countries": [{"country": c, "requests": n} for c, n in countries.most_common(caps["countries"])],
         "user_agents": [{"ua": clean_text(u, 80), "requests": n} for u, n in uas.most_common(caps["user_agents"])],
         "rule_matches": rule_rows,
-        "decoy_hits": [{"ip": ip, "path": p, "requests": n}
+        "decoy_hits": [{"ip": ip, "path": p, "requests": n, "browser_like": decoy_browser[(ip, p)]}
                        for (ip, p), n in sorted(decoy_hits.items(), key=lambda kv: (-kv[1], kv[0]))[:caps["decoy_hits"]]],
         "actors": actor_rows,
         "login": [{"ip": ip, "path": clean_text(p, 120), "requests": len(ts), "max_5min": _max_in_window(sorted(ts))}

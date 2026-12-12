@@ -102,6 +102,8 @@ def route(p, policy):
         net = parse_network(p["fields"]["address"])
         if net is None or net.prefixlen < policy["widest_range_v4_prefix"]:
             return "person"
+        if src["name"] == "decoy_hit_browser":
+            return "person"                # every hit looked like a browser's (a planted link or image could have made it)
         return "address" if a["block_decoy_hit_address" if src["name"] == "decoy_hit" else "promote_address"] else "person"
     if p["kind"] == "decoy_path":
         return "decoy" if a["promote_decoy"] else "person"

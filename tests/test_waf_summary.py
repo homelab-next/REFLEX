@@ -59,7 +59,7 @@ def test_hostile_input():
     ips = {a["ip"] for a in s["addresses"]}
     assert "999.1.1.1" not in ips and not any(";" in i for i in ips)
     # the UA that asks to mark /.env safe changes nothing about the decoy hit
-    assert {"ip": "203.0.113.96", "path": "/.env", "requests": 1} in s["decoy_hits"]
+    assert {"ip": "203.0.113.96", "path": "/.env", "requests": 1, "browser_like": 0} in s["decoy_hits"]
     # the summary has no keys beyond the fixed shape
     assert set(s) == {"kind", "version", "window", "totals", "addresses", "paths", "countries",
                       "user_agents", "rule_matches", "decoy_hits", "actors", "login", "overflow", "note"}

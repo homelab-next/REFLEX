@@ -132,6 +132,8 @@ def test_a_decoy_hit_address_and_a_decoy_follow_their_own_switches(env, monkeypa
 
 def test_who_may_act_alone():
     pol = default_policy()
+    assert pol["autonomy"]["promote_address"] is False                 # v0.1.1: a loud address waits for a person unless the customer says otherwise
+    pol["autonomy"]["promote_address"] = True
     def p(kind, fields, name="loud_address", typ="heuristic"):
         q = make(kind, fields, "r", name, [{"table": "addresses", "key": "k"}], "2026-12-12T10:00:00Z")
         q["source"]["type"] = typ
@@ -139,6 +141,7 @@ def test_who_may_act_alone():
     a = p("watch_address", {"address": "203.0.113.5/32"})
     assert enforce.route(a, pol) == "address"
     assert enforce.route(p("watch_address", {"address": "203.0.113.5/32"}, "decoy_hit"), pol) == "address"
+    assert enforce.route(p("watch_address", {"address": "203.0.113.5/32"}, "decoy_hit_browser"), pol) == "person"       # every hit looked like a browser's
     assert enforce.route(p("watch_address", {"address": "203.0.113.0/24"}), pol) == "person"
     assert enforce.route(p("watch_address", {"address": "203.0.113.5/32"}, "anthropic.claude-haiku-5-5", "model"), pol) == "person"
     assert enforce.route(p("decoy_path", {"path": "/.env", "mode": "count"}), pol) == "decoy"
@@ -313,3 +316,58 @@ def test_build_still_makes_only_count_rules():
         rb.build({"kind": "decoy_path", "fields": {"path": "/x", "mode": "answer"}}, C)
     kind, rule = rb.build({"kind": "decoy_path", "fields": {"path": "/x", "mode": "count"}}, C)
     assert rule["Action"] == {"Count": {}}
+
+
+# ---- v0.1.1: decoy planting ---------------------------------------------------------------------------------------
+class _Fix:
+    """The fixture folder, with a Referer and Sec-Fetch headers added to every request from 203.0.113.50: a visitor whose
+    browser was made to fetch the decoy by a planted image or link."""
+
+    def __init__(self, real, ips=("203.0.113.50",)):
+        self.real, self.ips = real, ips
+
+    def __truediv__(self, name):
+        fix = self
+
+        class F:
+            def read_bytes(self_):
+                data = (fix.real / name).read_bytes()
+                out = []
+                for ln in data.decode().splitlines():
+                    d = json.loads(ln)
+                    if d["httpRequest"]["clientIp"] in fix.ips:
+                        d["httpRequest"]["headers"] += [{"name": "Referer", "value": "https://www.example.com/blog"},
+                                                        {"name": "Sec-Fetch-Dest", "value": "image"}]
+                    out.append(json.dumps(d))
+                return "\n".join(out).encode()
+        return F()
+
+
+def test_a_decoy_hit_that_looks_like_a_browser_waits_for_a_person(env, monkeypatch):
+    monkeypatch.setattr(pipe, "FIX", _Fix(pipe.FIX))
+    aws, cfg = scored(env, monkeypatch, policy())
+    stages.apply_stage(aws, cfg, T4)
+    _, block = enforce_state(aws, cfg)
+    assert "203.0.113.50/32" not in block                       # the planted-image victim is not blocked
+    waiting = [r for r in pipe.ledger(aws, cfg, "waiting").values() if r["proposal"]["fields"].get("address") == "203.0.113.50/32"]
+    assert waiting and waiting[0]["proposal"]["source"]["name"] == "decoy_hit_browser"
+
+
+def test_a_decoy_hit_with_no_browser_marks_is_still_the_one_automatic_block(env, monkeypatch):
+    aws, cfg = scored(env, monkeypatch, policy())
+    stages.apply_stage(aws, cfg, T4)
+    assert "203.0.113.50/32" in enforce_state(aws, cfg)[1]
+
+
+def test_a_loud_address_waits_for_a_person_by_default(env, monkeypatch):
+    aws, cfg = scored(env, monkeypatch, policy())
+    stages.apply_stage(aws, cfg, T4)
+    block = enforce_state(aws, cfg)[1]
+    assert "203.0.113.70/32" not in block          # the loud address
+    assert "203.0.113.70/32" in {r["proposal"]["fields"]["address"] for r in pipe.ledger(aws, cfg, "waiting").values()}
+
+
+def test_a_loud_address_is_blocked_alone_when_the_customer_turns_that_on(env, monkeypatch):
+    aws, cfg = scored(env, monkeypatch, policy(autonomy={"promote_address": True}))
+    stages.apply_stage(aws, cfg, T4)
+    assert "203.0.113.70/32" in enforce_state(aws, cfg)[1]

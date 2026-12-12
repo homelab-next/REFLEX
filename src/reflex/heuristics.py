@@ -46,20 +46,30 @@ def probing(summary, policy, now):
 
 
 def decoy_hit(summary, policy, now):
+    """A confirmed decoy path was requested. The address is named `decoy_hit` (the one source that may be blocked with no
+    person) only if at least one of its hits does not look like a browser's: no Referer, no Sec-Fetch headers, not an image or
+    style-sheet fetch. Otherwise the planted-decoy trick (a link or image on a page a visitor opens) would get an innocent
+    visitor blocked, so the address is named `decoy_hit_browser`, which always waits for a person."""
     confirmed = set(policy["decoy_paths"]["confirmed"])
-    out, seen_paths = [], set()
+    out, seen_paths, hits = [], set(), {}
     for h in summary["decoy_hits"]:
-        if h["path"] not in confirmed:
-            continue            # a suggested but unconfirmed decoy is not a decoy
-        ev = [{"table": "decoy_hits", "key": f"{h['ip']} {h['path']}"}]
-        out.append(make("watch_address", {"address": _host(h["ip"])},
-                        "This address requested a decoy path that no honest client has a reason to request.",
-                        "decoy_hit", ev, now))
-        if h["path"] not in seen_paths:
-            seen_paths.add(h["path"])
-            out.append(make("decoy_path", {"path": h["path"], "mode": "count"},
-                            "A confirmed decoy path was requested; count further requests to it in shadow.",
-                            "decoy_hit", ev, now))
+        if h["path"] in confirmed:                  # a suggested but unconfirmed decoy is not a decoy
+            hits.setdefault(h["ip"], []).append(h)
+    for ip in sorted(hits):
+        mine = hits[ip]
+        non_browser = any(h["requests"] - h.get("browser_like", h["requests"]) > 0 for h in mine)
+        h0 = mine[0]
+        out.append(make("watch_address", {"address": _host(ip)},
+                        "This address requested a decoy path that no honest client has a reason to request."
+                        + ("" if non_browser else " Every such request looked like a browser's, so a person decides."),
+                        "decoy_hit" if non_browser else "decoy_hit_browser",
+                        [{"table": "decoy_hits", "key": f"{ip} {h0['path']}"}], now))
+        for h in mine:
+            if h["path"] not in seen_paths:
+                seen_paths.add(h["path"])
+                out.append(make("decoy_path", {"path": h["path"], "mode": "count"},
+                                "A confirmed decoy path was requested; count further requests to it in shadow.",
+                                "decoy_hit", [{"table": "decoy_hits", "key": f"{ip} {h['path']}"}], now))
     return out
 
 

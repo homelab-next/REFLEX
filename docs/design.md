@@ -217,7 +217,7 @@ Fixed rules in code produce proposals. Version 1 has eight; the first four below
 
 | Heuristic | Fires when | Proposes |
 |---|---|---|
-| Decoy hit | any client requests a decoy path | add the address to the watch set; in `enforce` mode, the one case where an address may be blocked after a single run |
+| Decoy hit | any client requests a decoy path | add the address to the watch set; in `enforce` mode, the one case where an address may be blocked after a single run, and only when at least one of its hits does not look like a browser's (v0.1.1: no Referer, no fetch headers) |
 | Path mutation | one actor sends a fast run of requests, each a small edit of the one before | add the address to the watch set; a rate limit on that path prefix |
 | Rotating actor | one TLS fingerprint shows the same path order and timing from many addresses and user-agent strings | a rate limit counted by fingerprint and path prefix, not by address; always asks a person |
 | First-time outbound | a machine inside opens a connection to a destination and port never seen from it before | an alert only; no rule |
@@ -925,7 +925,7 @@ In the first slice **the enforce group does not exist**. There is nothing in the
 | 4 | May an egress block ever be automatic? | No, in every version planned here. A wrong outbound block breaks the customer's own systems in ways the product cannot see. Alert, and let a person approve |
 | 5 | First-seen learning period, and how long an unseen entry is kept? | 7 days of learning, with port 22 alerting from day one; forget an entry after 90 days unseen. Both customer settings |
 | 6 | Does the template switch flow logs on, or must the customer supply them? | The template switches them on for the VPCs the customer names, in the product's format. Accept an existing delivery if its format has the needed fields |
-| 7 | Who chooses the decoy paths, and may a decoy hit block alone? | The product suggests a short list; the customer confirms it; nothing is a decoy until confirmed. In `enforce` mode a decoy hit may block that one address after one run, within caps. In `observe` it only counts |
+| 7 | Who chooses the decoy paths, and may a decoy hit block alone? | The product suggests a short list; the customer confirms it; nothing is a decoy until confirmed. In `enforce` mode a decoy hit may block that one address after one run, within caps, if it does not look like a browser's (v0.1.1). In `observe` it only counts |
 | 8 | What does an answering decoy return? | A plain "not found" (404) with a fixed body by default, so nothing false is claimed. Offer a more inviting fixed response (a 200 with an inert page) as a customer choice, never model-written, never containing anything that looks like a real credential |
 | 9 | May the product ever block on a TLS fingerprint alone? | No. Rate-limit on fingerprint plus path prefix, through shadow and the breadth score, with a person's approval. One fingerprint can be a whole browser version |
 | 10 | Level 2 (the graph): which release, and on by default? | v1.1, off by default. Level 1 on Haiku is the default whenever the model is on. Decide after level 1 has run on real traffic whether the graph finds anything one agent does not |
