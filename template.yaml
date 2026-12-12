@@ -233,6 +233,7 @@ Globals:
         SNAPSHOT_BUCKET: !Ref SnapshotBucket
         ARCHIVE_BUCKET: !Ref ArchiveBucket
         LEDGER_TABLE: !Ref LedgerTable
+        APPROVALS_TABLE: !Ref ApprovalsTable
         FIRST_SEEN_TABLE: !Ref FirstSeenTable
         POLICY_PARAM: !Sub "/${Prefix}/policy"
         SHADOW_GROUP_ARN: !GetAtt ShadowRuleGroup.Arn
@@ -398,6 +399,22 @@ Resources:
             - {AttributeName: updated, KeyType: RANGE}
           Projection: {ProjectionType: ALL}
       TimeToLiveSpecification: {AttributeName: ttl, Enabled: true}      # only the approval-link rows carry one; everything else is kept
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
+      SSESpecification: {SSEEnabled: true}
+  # The approval records. A person's approval is a row HERE, and promotion acts on an `approved` ledger row only when the matching record exists. Only the
+  # approve function (mode A) and the link function (mode B) may write this table; every other role has no write action on it. The ledger alone could not say this:
+  # IAM cannot tell a row with `state: approved` from any other row of the same table.
+  ApprovalsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${Prefix}-approvals"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: pk, AttributeType: S}
+        - {AttributeName: sk, AttributeType: S}
+      KeySchema:
+        - {AttributeName: pk, KeyType: HASH}
+        - {AttributeName: sk, KeyType: RANGE}
       PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
       SSESpecification: {SSEEnabled: true}
   FirstSeenTable:
@@ -1215,6 +1232,7 @@ Resources:
               - {Sid: WriteAlertsAndLastWrite, Effect: Allow, Action: "s3:PutObject", Resource: [!Sub "${WorkBucket.Arn}/findings/*", !Sub "${WorkBucket.Arn}/lastwrite/*"]}
               - {Sid: ReadPolicyAndHaltFlag, Effect: Allow, Action: "ssm:GetParameter", Resource: [!Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy", !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/halt"]}
               - {Sid: LedgerReadWrite, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query"], Resource: [!GetAtt LedgerTable.Arn, !Sub "${LedgerTable.Arn}/index/state-index"]}
+              - {Sid: ReadApprovalRecords, Effect: Allow, Action: "dynamodb:GetItem", Resource: !GetAtt ApprovalsTable.Arn}      # read only: promotion trusts an approved row only with its record
               - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
               - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${ApplyLogs.Arn}:*"}
 
@@ -1413,6 +1431,7 @@ Resources:
               - {Sid: WriteAlerts, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/findings/*"}
               - {Sid: ReadPolicyAndHaltFlag, Effect: Allow, Action: "ssm:GetParameter", Resource: [!Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy", !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/halt"]}
               - {Sid: LedgerReadWrite, Effect: Allow, Action: ["dynamodb:PutItem", "dynamodb:Query"], Resource: [!GetAtt LedgerTable.Arn, !Sub "${LedgerTable.Arn}/index/state-index"]}
+              - {Sid: ReadApprovalRecords, Effect: Allow, Action: "dynamodb:GetItem", Resource: !GetAtt ApprovalsTable.Arn}
               - Sid: NeverAnythingButEntries
                 Effect: Deny
                 Action:
@@ -1459,6 +1478,7 @@ Resources:
             Version: "2012-10-17"
             Statement:
               - {Sid: LedgerReadWrite, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem"], Resource: !GetAtt LedgerTable.Arn, Condition: {"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["link-*", "p-*"]}}}      # link records, markers and counters; the proposal rows it decides
+              - {Sid: WriteApprovalRecords, Effect: Allow, Action: "dynamodb:PutItem", Resource: !GetAtt ApprovalsTable.Arn}      # the signed link decides through the same code as the approve function
               - {Sid: OwnSigningSecret, Effect: Allow, Action: "secretsmanager:GetSecretValue", Resource: !If [OwnLinkSecret, !Ref ApprovalLinkSecretArn, !Ref LinkSecret]}
               - {Sid: ReadPolicyAndHaltFlag, Effect: Allow, Action: "ssm:GetParameter", Resource: [!Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy", !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/halt"]}
               - {Sid: WriteEvents, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/findings/*"}
@@ -1495,6 +1515,7 @@ Resources:
             Version: "2012-10-17"
             Statement:
               - {Sid: LedgerReadWrite, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query"], Resource: [!GetAtt LedgerTable.Arn, !Sub "${LedgerTable.Arn}/index/state-index"]}
+              - {Sid: WriteApprovalRecords, Effect: Allow, Action: "dynamodb:PutItem", Resource: !GetAtt ApprovalsTable.Arn}      # one of the TWO roles that may (the other is the link function)
               - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
               - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${ApproveLogs.Arn}:*"}
 
@@ -1524,6 +1545,7 @@ Resources:
             Statement:
               - {Sid: InvokeApproveAndKillOnly, Effect: Allow, Action: "lambda:InvokeFunction", Resource: [!Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve", !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-kill"]}
               - {Sid: ReadTheLedger, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:Query"], Resource: [!GetAtt LedgerTable.Arn, !Sub "${LedgerTable.Arn}/index/state-index"]}
+              - {Sid: ReadApprovalRecords, Effect: Allow, Action: "dynamodb:GetItem", Resource: !GetAtt ApprovalsTable.Arn}
 
   SlackRole:
     Type: AWS::IAM::Role

@@ -23,7 +23,7 @@ def make_env(with_watch_rule=True):
                               VisibilityConfig=VIS)["Summary"]
     block = waf.create_ip_set(Name=NAMES.block_set, Scope="REGIONAL", IPAddressVersion="IPV4", Addresses=[])["Summary"]
     enforce = waf.create_rule_group(Name=NAMES.enforce_group, Scope="REGIONAL", Capacity=100, VisibilityConfig=VIS)["Summary"]
-    for t in ("example-ledger", "example-first-seen"):
+    for t in ("example-ledger", "example-first-seen", "example-approvals"):
         gsi = {"GlobalSecondaryIndexes": [{"IndexName": "state-index", "KeySchema": [
             {"AttributeName": "gsi_state", "KeyType": "HASH"}, {"AttributeName": "updated", "KeyType": "RANGE"}],
             "Projection": {"ProjectionType": "ALL"}}]} if t == "example-ledger" else {}
@@ -36,7 +36,7 @@ def make_env(with_watch_rule=True):
             KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}], **gsi)
     cfg = Config(names=NAMES, log_bucket="aws-waf-logs-example", work_bucket="example-work",
                  snapshot_bucket="example-snap", archive_bucket="example-archive",
-                 ledger_table="example-ledger", first_seen_table="example-first-seen",
+                 ledger_table="example-ledger", first_seen_table="example-first-seen", approvals_table="example-approvals",
                  policy_param="/example-fw/policy", shadow_group_arn=g["ARN"], watch_set_arn=watch["ARN"],
                  never_block_arn=never["ARN"], topic_arn="", shadow_capacity=100,
                  enforce_group_arn=enforce["ARN"], block_set_arn=block["ARN"], halt_param=NAMES.halt_param)

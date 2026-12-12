@@ -44,7 +44,7 @@ EXPECTED_ACTIONS = {
     "GuardDutyRole": {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility", "s3:PutObject", "logs:CreateLogStream", "logs:PutLogEvents"},
     "ReportRole": {"s3:GetObject", "s3:ListBucket", "s3:PutObject", "dynamodb:GetItem", "dynamodb:Query", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
     "HeartbeatRole": {"s3:ListBucket", "s3:PutObject", "s3:GetObject", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
-    "NaclRole": {"ec2:CreateNetworkAclEntry", "ec2:DeleteNetworkAclEntry", "ec2:DescribeNetworkAcls", "wafv2:GetIPSet", "s3:PutObject", "s3:GetObject", "ssm:GetParameter", "dynamodb:PutItem", "dynamodb:Query", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "NaclRole": {"ec2:CreateNetworkAclEntry", "ec2:DeleteNetworkAclEntry", "ec2:DescribeNetworkAcls", "wafv2:GetIPSet", "s3:PutObject", "s3:GetObject", "ssm:GetParameter", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "logs:CreateLogStream", "logs:PutLogEvents"},
     "LinkRole": {"dynamodb:GetItem", "dynamodb:PutItem", "secretsmanager:GetSecretValue", "ssm:GetParameter", "s3:PutObject", "logs:CreateLogStream", "logs:PutLogEvents"},
     "LinkMintRole": {"dynamodb:GetItem", "dynamodb:PutItem", "secretsmanager:GetSecretValue", "ssm:GetParameter", "s3:PutObject", "logs:CreateLogStream", "logs:PutLogEvents"},
     "ApproveRole": {"dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "logs:CreateLogStream", "logs:PutLogEvents"},
@@ -214,7 +214,7 @@ def test_apply_role_matches_design_section_8():
     assert seen == {"OwnWafRuleGroupsOnly", "OwnIpSetsOnly", "ReadNeverBlock", "CapacityCheck", "NeverTheCustomersObjects"}
     # beyond the design's JSON, "write access to the snapshot bucket and the ledger table": exactly these
     extras = {s["Sid"] for s in ours.values()} - seen
-    assert extras == {"WriteSnapshots", "ReadSnapshotsForRollback", "WriteAlertsAndLastWrite", "ReadPolicyAndHaltFlag", "LedgerReadWrite", "OwnLogs", "NeverInvokeApprove"}
+    assert extras == {"WriteSnapshots", "ReadSnapshotsForRollback", "WriteAlertsAndLastWrite", "ReadPolicyAndHaltFlag", "LedgerReadWrite", "ReadApprovalRecords", "OwnLogs", "NeverInvokeApprove"}
 
 
 # ---- the write role cannot touch anything but the product's own objects ----------------------

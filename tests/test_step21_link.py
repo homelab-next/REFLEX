@@ -502,9 +502,9 @@ def test_the_link_roles_match_design_section_8(role):
     for d in design_link_roles():
         o = ours[d["Sid"]]
         assert o["Effect"] == d["Effect"] and cfn.as_list(o["Action"]) == cfn.as_list(d["Action"]) and cfn.as_list(o["Resource"]) == cfn.as_list(d["Resource"]), d["Sid"]
-    ledger = {"LedgerReadWrite"} if role == "LinkRole" else {"LedgerRead", "LedgerWriteLinksOnly"}
+    ledger = {"LedgerReadWrite", "WriteApprovalRecords"} if role == "LinkRole" else {"LedgerRead", "LedgerWriteLinksOnly"}
     assert set(ours) - {d["Sid"] for d in design_link_roles()} == ledger | {"WriteEvents", "OwnLogs"}
-    acts = sorted(a for k in ledger for a in cfn.as_list(ours[k]["Action"]))
+    acts = sorted(a for k in ledger - {"WriteApprovalRecords"} for a in cfn.as_list(ours[k]["Action"]))
     assert acts == ["dynamodb:GetItem", "dynamodb:PutItem"]                              # no Query: the door cannot list proposals
 
 
@@ -657,7 +657,7 @@ def test_no_ledger_key_the_door_or_the_mint_writes_or_reads_falls_outside_its_pr
     seen = {"put": set(), "get": set()}
     rp, rl, rg = Aws.put_item, Aws.put_items_locked, Aws.get_item
     monkeypatch.setattr(Aws, "put_item", lambda self, t, item, if_absent=False: seen["put"].add(item["pk"]) or rp(self, t, item, if_absent))
-    monkeypatch.setattr(Aws, "put_items_locked", lambda self, t, lock, items: seen["put"].update([lock["pk"]] + [i["pk"] for i in items]) or rl(self, t, lock, items))
+    monkeypatch.setattr(Aws, "put_items_locked", lambda self, t, lock, items, extra=(): seen["put"].update([lock["pk"]] + [i["pk"] for i in items] + [i["pk"] for _, i in extra]) or rl(self, t, lock, items, extra))
     monkeypatch.setattr(Aws, "get_item", lambda self, t, pk, sk: seen["get"].add(pk) or rg(self, t, pk, sk))
     row = put_waiting(aws, cfg)
     seen["put"].clear()

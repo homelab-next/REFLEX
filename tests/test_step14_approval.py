@@ -156,8 +156,7 @@ def test_an_approved_range_and_rate_limit_promote_within_the_caps_and_lists(env,
     rate = make("rate_limit", {"path_prefix": "/login", "limit": 20, "window_s": 300, "count_by": "address"}, "r", "login_pressure",
                 [{"table": "addresses", "key": "203.0.113.2"}], now)
     for p in (rng, never, wide, rate):
-        aws.put_item(cfg.ledger_table, {"pk": p["id"], "sk": "STATE", "state": "approved", "kind": p["kind"], "proposal": p,
-                                        "actor": {"type": "person", "name": "approver"}, "updated": "2026-12-13T10:30:00Z"})
+        pipe.put_approved(aws, cfg, p, "2026-12-13T10:30:00Z")
     out = stages.apply_stage(aws, cfg, T5)
     assert out["promoted"] == 2
     assert aws.get_ip_set(cfg.block_set_arn)[0]["Addresses"] == ["203.0.113.0/28"]
@@ -432,8 +431,7 @@ def test_rules_not_tied_to_an_address_wait_until_the_waf_never_block_set_covers_
                 [{"table": "addresses", "key": "203.0.113.2"}], now)
     one = make("watch_address", {"address": "203.0.113.2/32"}, "r", "loud_address", [{"table": "addresses", "key": "203.0.113.2"}], now)
     for p in (rate, one):
-        aws.put_item(cfg.ledger_table, {"pk": p["id"], "sk": "STATE", "state": "approved", "kind": p["kind"], "proposal": p,
-                                        "actor": {"type": "person", "name": "approver"}, "updated": "2026-12-13T10:30:00Z"})
+        pipe.put_approved(aws, cfg, p, "2026-12-13T10:30:00Z")
     out = stages.apply_stage(aws, cfg, T5)
     assert out["promoted"] == 1 and rate["id"] in pipe.ledger(aws, cfg, "waiting") and one["id"] in pipe.ledger(aws, cfg, "promoted")
     assert "never-block set does not cover" in pipe.ledger(aws, cfg, "waiting")[rate["id"]]["detail"]

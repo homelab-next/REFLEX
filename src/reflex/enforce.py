@@ -202,6 +202,16 @@ def approval_valid(row, policy, now):
     return h == "never" or _dt(now) - _dt(row["updated"]) <= timedelta(hours=h)
 
 
+def approval_recorded(aws: Aws, cfg: Config, row):
+    """Is there a genuine approval record for this `approved` row? The record lives in a table only the approve function and the approval link can
+    write; it must carry the hash of the stored proposal and the time of the row. A row some other role wrote with `state: approved` has none."""
+    if not cfg.approvals_table or "proposal" not in row:
+        return False
+    rec = aws.get_item(cfg.approvals_table, row["pk"], "APPROVAL")
+    return bool(rec and rec.get("decision") == "approved" and rec.get("at") == row.get("updated")
+                and rec.get("content_hash") == rb.digest(row["proposal"]))
+
+
 def lapse_approvals(aws: Aws, cfg: Config, policy, now):
     """Runs in every mode (it only takes a permission away): an approval older than its hour goes back to waiting, so that
     switching a policy to `enforce` days later cannot fire it. A person approves again; the hash is the same."""
@@ -221,7 +231,7 @@ def promote(aws: Aws, cfg: Config, policy, now):
     rows = [r for r in aws.query_state(cfg.ledger_table, "scored", limit=200)
             if r.get("score", {}).get("verdict") == "pass" and "proposal" in r and r.get("kind") not in MODULE_KINDS]
     approved = [r for r in aws.query_state(cfg.ledger_table, "approved", limit=200)
-                if "proposal" in r and r.get("kind") not in MODULE_KINDS and approval_valid(r, policy, now)]
+                if "proposal" in r and r.get("kind") not in MODULE_KINDS and approval_valid(r, policy, now) and approval_recorded(aws, cfg, r)]
     rows = sorted(rows, key=lambda r: r["updated"]) + sorted(approved, key=lambda r: r["updated"])
     if not rows:
         return {"promoted": 0, "mode": mode}

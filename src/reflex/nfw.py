@@ -233,7 +233,7 @@ def nfw_stage(aws: Aws, cfg: Config, now):
             ap.write_state(aws, cfg, r, "waiting", now, "nfw", "the shadow period is over; waits for a person. Read the alert log of the group first: this rule is not scored, and an egress block is never automatic")
             out["waiting"] += 1
     # 7. approved: into the drop group
-    approved = [r for r in nfw_rows(aws, cfg, "approved") if enforce.approval_valid(r, policy, now)]
+    approved = [r for r in nfw_rows(aws, cfg, "approved") if enforce.approval_valid(r, policy, now) and enforce.approval_recorded(aws, cfg, r)]
     if approved and mode == "enforce":
         out["promoted"] = _nfw_promote(aws, cfg, policy, approved, now, items)
     alerts.emit(aws, cfg, items, now)

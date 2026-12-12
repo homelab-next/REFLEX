@@ -243,18 +243,19 @@ class Aws:
                 return False
             raise
 
-    def put_items_locked(self, table, lock, items):
-        """ONE transaction: the `lock` item (written only if no item with its key exists) and every item of `items`, all or none. Returns True if
+    def put_items_locked(self, table, lock, items, extra=()):
+        """ONE transaction: the `lock` item (written only if no item with its key exists) and every item of `items`, all or none. `extra` is a list of
+        (table, item) pairs for another table (the approval record), in the same transaction. Returns True if
         written, False if the lock was already there (nothing at all was written). Any other failure raises and nothing was written."""
-        def put(item, cond=False):
+        def put(item, cond=False, tbl=table):
             if item.get("sk") == "STATE" and "state" in item:
                 item = dict(item, gsi_state=item["state"])
-            p = {"TableName": table, "Item": item_to_ddb(item)}
+            p = {"TableName": tbl, "Item": item_to_ddb(item)}
             if cond:
                 p["ConditionExpression"] = "attribute_not_exists(pk)"
             return {"Put": p}
         try:
-            self.c("dynamodb").transact_write_items(TransactItems=[put(lock, True)] + [put(i) for i in items])
+            self.c("dynamodb").transact_write_items(TransactItems=[put(lock, True)] + [put(i) for i in items] + [put(i, tbl=t) for t, i in extra])
             return True
         except ClientError as e:
             if e.response["Error"]["Code"] == "TransactionCanceledException" and \

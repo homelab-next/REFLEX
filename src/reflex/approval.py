@@ -24,6 +24,10 @@ def content_hash(proposal):
     return rb.digest(proposal)
 
 
+def approval_record(pid, proposal, now, who=""):
+    return {"pk": pid, "sk": "APPROVAL", "decision": "approved", "content_hash": content_hash(proposal), "at": now, "by": who[:200]}
+
+
 def view(row):
     """One waiting proposal as a person is shown it: the rule as fixed code renders it, never the
     model's description, and the hash to quote back."""
@@ -87,10 +91,15 @@ def decide_one(aws, cfg, event, now, lock=None):
     by = clean_reason(event.get("by"), 60)
     who = f"a person (self-declared: {by}; the authenticated caller is in CloudTrail)" if by else "a person (the authenticated caller is in CloudTrail)"
     new = DECISIONS[decision]
+    # An approval is a record in its OWN table, which only this function and the approval link may write (IAM). Promotion trusts an `approved`
+    # ledger row only when this record exists, carries the hash of the proposal and the same time.
+    extra = [(cfg.approvals_table, approval_record(pid, p, now, who))] if new == "approved" else []
     if lock is not None:
         rows = ap.state_rows(row, new, now, "approver", f"{new} by {who}", actor_type="person")
-        if not aws.put_items_locked(cfg.ledger_table, lock, rows):
+        if not aws.put_items_locked(cfg.ledger_table, lock, rows, extra=extra):
             return {"ok": False, "error": "the single-use lock was already taken", "locked": True}
         return {"ok": True, "proposal_id": pid, "state": new}
+    for t, rec in extra:                        # the record first: a ledger row that says approved never exists without it
+        aws.put_item(t, rec)
     ap.write_state(aws, cfg, row, new, now, "approver", f"{new} by {who}", actor_type="person")
     return {"ok": True, "proposal_id": pid, "state": new}

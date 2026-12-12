@@ -52,3 +52,11 @@ def drive(aws, cfg):
                                   Body=gzip.compress((FIX / "waf_after_shadow.jsonl").read_bytes()))
     stages.score_stage(aws, cfg, "2026-12-12T10:40:00Z")
     stages.score_stage(aws, cfg, T3)
+
+
+def put_approved(aws, cfg, p, updated, actor="approver"):
+    """An `approved` ledger row AND the approval record the approve function would have written with it (promotion trusts no row without the record)."""
+    from reflex import approval
+    aws.put_item(cfg.ledger_table, {"pk": p["id"], "sk": "STATE", "state": "approved", "kind": p["kind"], "proposal": p,
+                                    "actor": {"type": "person", "name": actor}, "updated": updated})
+    aws.put_item(cfg.approvals_table, approval.approval_record(p["id"], p, updated))

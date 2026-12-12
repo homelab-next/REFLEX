@@ -151,7 +151,7 @@ def nacl_stage(aws: Aws, cfg: Config, now):
         if r.get("kind") == "nacl_deny" and "proposal" in r:
             ap.write_state(aws, cfg, r, "discarded", now, "nacl", "a person refused it; nothing had been written to the network ACL")
     approved = [r for r in aws.query_state(cfg.ledger_table, "approved", limit=200)
-                if r.get("kind") == "nacl_deny" and "proposal" in r and enforce.approval_valid(r, policy, now)]
+                if r.get("kind") == "nacl_deny" and "proposal" in r and enforce.approval_valid(r, policy, now) and enforce.approval_recorded(aws, cfg, r)]
     if approved and mode == "enforce":
         out.update(_nacl_promote(aws, cfg, policy, approved, owned, now, items, out))
     alerts.emit(aws, cfg, items, now)

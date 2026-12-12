@@ -38,6 +38,7 @@ class Config:
     nacl_first_rule: int = 10       # the first of the 8 reserved rule numbers (per direction) REFLEX owns in that ACL
     nfw_enabled: bool = False       # the optional Network Firewall groups (v1.2): off unless the install says so
     nfw_capacity: int = 100         # the capacity each of the two stateful groups was created with
+    approvals_table: str = ""       # the table of approval records: only the approve function and the approval link may write it (IAM), and promotion trusts no `approved` row without one
     link_mint_function: str = ""    # approval mode B (optional): the function that mints a link; "" means mode B is not installed
     link_secret_arn: str = ""       # the signing secret of mode B (a key the customer rotates)
     link_base_url: str = ""         # the https address of the approval API (mode B)
@@ -54,7 +55,7 @@ def from_env(env=None):
     return Config(
         names=names, log_bucket=g("LOG_BUCKET", ""), work_bucket=g("WORK_BUCKET", ""),
         snapshot_bucket=g("SNAPSHOT_BUCKET", ""), archive_bucket=g("ARCHIVE_BUCKET", ""),
-        ledger_table=g("LEDGER_TABLE", ""), first_seen_table=g("FIRST_SEEN_TABLE", ""),
+        ledger_table=g("LEDGER_TABLE", ""), first_seen_table=g("FIRST_SEEN_TABLE", ""), approvals_table=g("APPROVALS_TABLE", ""),
         policy_param=g("POLICY_PARAM", ""), shadow_group_arn=g("SHADOW_GROUP_ARN", ""),
         watch_set_arn=g("WATCH_SET_ARN", ""), never_block_arn=g("NEVER_BLOCK_ARN", ""),
         enforce_group_arn=g("ENFORCE_GROUP_ARN", ""), block_set_arn=g("BLOCK_SET_ARN", ""),
