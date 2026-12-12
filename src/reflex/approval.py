@@ -65,9 +65,10 @@ def decide(aws, cfg, event, now):
     return decide_one(aws, cfg, event, now)
 
 
-def decide_one(aws, cfg, event, now):
+def decide_one(aws, cfg, event, now, lock=None):
     """One decision on one waiting proposal: the part of `decide` that the signed link (mode B) shares, so a link can approve
-    only what mode A could. It lists nothing."""
+    only what mode A could. It lists nothing. With `lock` (the signed link's single-use marker) the marker and the two state rows are ONE transaction:
+    all written or none, so an error cannot leave a used link with no decision; if the marker already exists nothing is written and the answer says so."""
     if not isinstance(event, dict):
         return _err("the call must be a JSON object")
     decision, pid, chash = event.get("decision"), event.get("proposal_id"), event.get("content_hash")
@@ -86,5 +87,10 @@ def decide_one(aws, cfg, event, now):
     by = clean_reason(event.get("by"), 60)
     who = f"a person (self-declared: {by}; the authenticated caller is in CloudTrail)" if by else "a person (the authenticated caller is in CloudTrail)"
     new = DECISIONS[decision]
+    if lock is not None:
+        rows = ap.state_rows(row, new, now, "approver", f"{new} by {who}", actor_type="person")
+        if not aws.put_items_locked(cfg.ledger_table, lock, rows):
+            return {"ok": False, "error": "the single-use lock was already taken", "locked": True}
+        return {"ok": True, "proposal_id": pid, "state": new}
     ap.write_state(aws, cfg, row, new, now, "approver", f"{new} by {who}", actor_type="person")
     return {"ok": True, "proposal_id": pid, "state": new}

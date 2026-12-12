@@ -9,7 +9,7 @@ of mode A:
  * the record behind the id holds the proposal id, the hash of the proposal as it was when the link was made, and the expiry (default 15
    minutes, at most 60). The hash must still match the waiting proposal and the form that is posted;
  * opening the link (GET) only SHOWS the rule as fixed code renders it, its score and two buttons; only a POST of that form acts, and it
-   acts once: a conditional write of a "used" marker is the single-use lock;
+   acts once: a conditional write of a "used" marker is the single-use lock, and it is written in the SAME transaction as the decision, so an error leaves no used link without a decision;
  * the decision goes through the same function mode A uses (`approval.decide_one`), so it can approve only a proposal that is waiting,
    with the exact hash, and an approval releases nothing by itself (the promotion code and its caps, lists and policy do the rest);
  * it refuses while the kill switch says `halted`; it is rate limited (API Gateway throttle, a WAF rate rule on the stage, a per-minute counter here that counts only requests with a valid
@@ -302,9 +302,16 @@ def handle(aws: Aws, cfg: Config, event, now):
     form = _form(event)
     if form is None or not hmac.compare_digest(form[1], link["content_hash"]):
         return refuse("bad_form", pid, signed=True)
-    if not aws.put_item(cfg.ledger_table, {"pk": "link-used-" + link_id, "sk": "USED", "used_at": now, "ttl": int(_dt(now).timestamp()) + 86400}, if_absent=True):
-        return refuse("used", pid, signed=True)                         # lost the race: the single-use lock is a conditional write
-    out = approval.decide_one(aws, cfg, {"decision": form[0], "proposal_id": pid, "content_hash": form[1], "by": "an approval link"}, now)
+    lock = {"pk": "link-used-" + link_id, "sk": "USED", "used_at": now, "ttl": int(_dt(now).timestamp()) + 86400}
+    try:                                                   # the single-use marker and the decision are ONE transaction: an error burns no link
+        out = approval.decide_one(aws, cfg, {"decision": form[0], "proposal_id": pid, "content_hash": form[1], "by": "an approval link"}, now, lock=lock)
+    except Exception:           # noqa: BLE001 - a ledger error: nothing was written, the link is still good, and the person is told to try again
+        _event(aws, cfg, now, "decision_error", ip, req, pid, "high", "An approval link decision failed with a ledger error (nothing was changed; the link still works)")
+        r = refused_page()
+        r["statusCode"] = 503
+        return r
+    if out.get("locked"):
+        return refuse("used", pid, signed=True)            # lost the race: the single-use lock is a conditional write
     if not out.get("ok"):
         return refuse("decision_refused", pid, signed=True)
     _event(aws, cfg, now, "approved" if form[0] == "approve" else "refused_by_person", ip, req, pid, "high",

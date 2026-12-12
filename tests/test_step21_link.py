@@ -594,3 +594,38 @@ def test_findings_left_by_the_time_budget_are_an_event_and_the_next_run_carries_
     assert any("Findings were left unread" in t for t in texts)
     cur = json.loads(aws.get_text(cfg.work_bucket, "cursor/normalise.json"))["since"]
     assert cur != "2026-12-12T10:05:00Z"                                              # the cursor stopped at the last object read
+
+
+def _fail_once_on_the_approval_write(aws):
+    """Inject one DynamoDB failure at the client, on the first call that writes the 'approved' state (whatever API call carries it)."""
+    state = {"left": 1}
+
+    def hook(params, **kw):
+        items = [params.get("Item")] if "Item" in params else [t.get("Put", {}).get("Item") for t in params.get("TransactItems", [])]
+        if state["left"] and any(i and i.get("state") == {"S": "approved"} for i in items):
+            state["left"] -= 1
+            raise RuntimeError("injected DynamoDB failure")
+    aws.c("dynamodb").meta.events.register("before-parameter-build.dynamodb.*", hook)
+    return state
+
+
+def test_a_dynamodb_error_while_deciding_does_not_burn_the_link(env, monkeypatch):
+    aws, cfg = setup(env, monkeypatch)
+    row = put_waiting(aws, cfg)
+    url = mint(aws, cfg, row)
+    _fail_once_on_the_approval_write(aws)
+    first = decide(aws, cfg, url, row)
+    assert first["statusCode"] != 200 and aws.get_item(cfg.ledger_table, row["pk"], "STATE")["state"] == "waiting"
+    again = decide(aws, cfg, url, row, rid="retry")
+    assert again["statusCode"] == 200 and aws.get_item(cfg.ledger_table, row["pk"], "STATE")["state"] == "approved"
+    assert door(aws, cfg, req(url, rid="third"))["statusCode"] == 404          # and now it is used, once
+    assert aws.get_item(cfg.ledger_table, "link-used-" + url.rsplit("/", 1)[1].split(".")[0], "USED") is not None
+
+
+def test_two_posts_still_race_for_one_decision(env, monkeypatch):
+    aws, cfg = setup(env, monkeypatch)
+    row = put_waiting(aws, cfg)
+    url = mint(aws, cfg, row)
+    assert decide(aws, cfg, url, row)["statusCode"] == 200
+    assert decide(aws, cfg, url, row, rid="second")["statusCode"] == 404
+    assert outcomes(aws, cfg).count("approved") == 1 and "used" in outcomes(aws, cfg)

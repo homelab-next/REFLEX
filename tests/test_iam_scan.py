@@ -10,7 +10,8 @@ SRC = Path(cfn.ROOT) / "src" / "reflex"
 T = cfn.load()
 R = T["Resources"]
 
-OVERRIDE = {"list_objects_v2": "ListBucket", "head_object": "GetObject", "converse": "InvokeModel", "invoke": "InvokeFunction",
+OVERRIDE = {"transact_write_items": "PutItem",       # DynamoDB has no TransactWriteItems action: a transaction needs the item permissions (here Put) on each item
+            "list_objects_v2": "ListBucket", "head_object": "GetObject", "converse": "InvokeModel", "invoke": "InvokeFunction",
             "list_web_acls": "ListWebACLs", "get_web_acl": "GetWebACL", "get_ip_set": "GetIPSet", "update_ip_set": "UpdateIPSet"}
 PREFIX = {"bedrock-runtime": "bedrock", "lambda": "lambda"}
 # actions every function's role carries for its own log group, and that the service itself uses (not called by our code)

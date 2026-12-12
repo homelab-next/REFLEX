@@ -37,13 +37,18 @@ def last_write(aws: Aws, cfg: Config, name):
         raise
 
 
-def write_state(aws, cfg, row, state, now, actor, detail, actor_type="system", **extra):
-    """A new current-state row and one history row, carrying over what the old row knew."""
+def state_rows(row, state, now, actor, detail, actor_type="system", **extra):
+    """The two rows of a state change: the new current-state row and one history row, carrying over what the old row knew."""
     base = {k: row[k] for k in ("pk", "kind", "proposal", "summary_key", "hash_before", "hash_after",
                                 "snapshot_key", "promoted_at", "expires_at", "score", "nacl_entry", "nfw_sid") if k in row}
     base.update(state=state, actor={"type": actor_type, "name": actor}, updated=now, detail=detail[:500], **extra)
-    aws.put_item(cfg.ledger_table, dict(base, sk="STATE"))
-    aws.put_item(cfg.ledger_table, dict(base, sk=f"EVENT#{now}#{state}"))
+    return [dict(base, sk="STATE"), dict(base, sk=f"EVENT#{now}#{state}")]
+
+
+def write_state(aws, cfg, row, state, now, actor, detail, actor_type="system", **extra):
+    """A new current-state row and one history row, carrying over what the old row knew."""
+    for r in state_rows(row, state, now, actor, detail, actor_type, **extra):
+        aws.put_item(cfg.ledger_table, r)
 
 
 def _row(pid, state, kind, actor, now, seq, **extra):

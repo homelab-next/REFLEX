@@ -243,6 +243,25 @@ class Aws:
                 return False
             raise
 
+    def put_items_locked(self, table, lock, items):
+        """ONE transaction: the `lock` item (written only if no item with its key exists) and every item of `items`, all or none. Returns True if
+        written, False if the lock was already there (nothing at all was written). Any other failure raises and nothing was written."""
+        def put(item, cond=False):
+            if item.get("sk") == "STATE" and "state" in item:
+                item = dict(item, gsi_state=item["state"])
+            p = {"TableName": table, "Item": item_to_ddb(item)}
+            if cond:
+                p["ConditionExpression"] = "attribute_not_exists(pk)"
+            return {"Put": p}
+        try:
+            self.c("dynamodb").transact_write_items(TransactItems=[put(lock, True)] + [put(i) for i in items])
+            return True
+        except ClientError as e:
+            if e.response["Error"]["Code"] == "TransactionCanceledException" and \
+                    (e.response.get("CancellationReasons") or [{}])[0].get("Code") == "ConditionalCheckFailed":
+                return False
+            raise
+
     def get_item(self, table, pk, sk):
         r = self.c("dynamodb").get_item(TableName=table, Key=item_to_ddb({"pk": pk, "sk": sk}))
         return item_from_ddb(r["Item"]) if "Item" in r else None
