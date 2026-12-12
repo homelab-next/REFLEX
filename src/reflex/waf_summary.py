@@ -86,7 +86,7 @@ def parse_waf_line(line, max_bytes=16384):
                 "ja4": j4 if isinstance(j4, str) and 0 < len(j4) <= 64 else None,
                 "ja3": j3 if isinstance(j3, str) and 0 < len(j3) <= 64 else None,
                 "browserish": browserish, "oversized": len(line) > max_bytes}
-    except (ValueError, KeyError, TypeError, AttributeError):
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return None
 
 
