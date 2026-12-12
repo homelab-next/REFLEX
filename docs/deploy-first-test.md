@@ -1,6 +1,6 @@
 # Deploying REFLEX for a first test, in observe mode, into an account that already runs other things
 
-This was checked against version 0.3.0 (it described 0.1.1 before). It is written for someone who does not know AWS well. It tells you what to type, what each step does and how to undo it. **REFLEX has never run in a real account.** That is the reason for this test, and the reason the test is built so that it cannot block anything and touches nothing it did not create, with one exception that is named in section 5 and undone in section 9.
+This was checked against version 0.3.1 (it described 0.1.1 before). It is written for someone who does not know AWS well. It tells you what to type, what each step does and how to undo it. **REFLEX has never run in a real account.** That is the reason for this test, and the reason the test is built so that it cannot block anything and touches nothing it did not create, with one exception that is named in section 5 and undone in section 9.
 
 How long it takes: about an hour to set up, then 7 days of watching (a few minutes a day), then half an hour to remove everything. About what it costs: REFLEX itself is about $20 to $30 a month, so about $5 to $8 for a week; the load balancer in section 5 is about $0.55 to $0.75 a day; WAF's own charges are a few dollars. Call it **$10 to $20 for the week** (a little more with the fast lane of section 7b), on top of what your instance already costs. These are list prices as I know them and they differ by region. Read every figure as "about".
 
@@ -75,11 +75,11 @@ wc -l before.txt
 
 ## 2. Get REFLEX and check it
 
-Put the three release files and `SHA256SUMS` in one folder and run `sha256sum -c SHA256SUMS`. Every line must say `OK`. Then unpack the source and read `template.yaml` (it is the only thing that creates anything; the roles section says what each function may do):
+Put the four release files (`reflex-0.3.1-source.tar.gz`, `reflex-0.3.1-lambda.zip`, `reflex-0.3.1-template.yaml` and `SHA256SUMS`) in one folder and run `sha256sum -c SHA256SUMS`. Every line must say `OK`. Then unpack the source and read `template.yaml` (it is the only thing that creates anything; the roles section says what each function may do):
 
 ```
-tar xzf reflex-0.3.0-source.tar.gz
-cd reflex-0.3.0
+tar xzf reflex-0.3.1-source.tar.gz
+cd reflex-0.3.1
 ```
 
 ## 3. Deploy
@@ -274,9 +274,9 @@ aws ssm put-parameter --name "/$PREFIX/policy" --type String --overwrite --value
 
 **Day 7.** Read the weekly report. Look at what was proposed, shadowed, scored and discarded (`aws dynamodb query ... "discarded"` and `"scored"` the same way as above, with the state changed). Do not change the mode to `enforce` on this test.
 
-## 7b. The fast lane, in observe mode (version 0.3.0)
+## 7b. The fast lane, in observe mode (version 0.3.0 and later)
 
-The fast lane is a second, quick reaction beside the chain above: one decoy hit, a honeytoken or a High GuardDuty finding, and it would block one address within seconds. **In `observe` it blocks nothing.** It writes one ledger row per address per hour that says "would have blocked 203.0.113.9/32 (decoy), 4.2 seconds after the request", which is the first real measurement of REFLEX's own reaction time (`docs/timing.md`, steps 1 to 4; every figure there marked **check** is still an estimate). Do this only after sections 3 to 7 work.
+The fast lane is a second, quick reaction beside the chain above: one decoy hit, a honeytoken or a High GuardDuty finding, and it would block one address within seconds. **In `observe` it blocks nothing.** It writes one ledger row per address, trigger kind and hour that says "would have blocked 203.0.113.9/32 (decoy), 4.2 seconds after the request", which is the first real measurement of REFLEX's own reaction time (`docs/timing.md`, steps 1 to 4; every figure there marked **check** is still an estimate). Do this only after sections 3 to 7 work.
 
 **What changes in the account.** `FastLane=true` creates the `$PREFIX-fast` function, a CloudWatch Logs group `aws-waf-logs-$PREFIX-fast`, two subscription filters on it and a Firehose stream that keeps the slow lane's log bucket fed. A web ACL has **one** logging destination, so the test web ACL now logs to that group instead of straight to S3; this is a change of the stack's own web ACL only. Extra cost: CloudWatch Logs and Firehose charges per gigabyte (about $0.53 per GB against about $0.25 for the S3 route, **check**): nothing at test volumes. Deploy with the strong credentials again, then put them away:
 
@@ -316,7 +316,7 @@ aws dynamodb query --table-name "$PREFIX-ledger" --index-name state-index \
 aws logs tail "/aws/lambda/$PREFIX-fast" --since 10m
 ```
 
-What to expect: one row, "would have blocked YOUR-ADDRESS/32 (decoy), N seconds after the request" with N roughly 2 to 15. Only one row per address per hour is written, so a honeytoken request from the same address in the same hour is **not** recorded as a second row (the lab found this; it is how the code is written): to see the honeytoken fire, ask for it from a different address, or wait an hour. If no row appears, check in this order: the standing rules exist; the web ACL logs to the `aws-waf-logs-$PREFIX-fast` group (`aws wafv2 get-logging-configuration --resource-arn "$ACL_ARN"`); the group receives records (`aws logs describe-log-streams --log-group-name aws-waf-logs-$PREFIX-fast`); the subscription filter's pattern matches the label names WAF really wrote (the "check" in design section 19); and `fast_lane.mode` is `observe`. Repeat from a few addresses over a day and read the median and worst in the weekly report. Do **not** set `enforce` on this test.
+What to expect: one row, "would have blocked YOUR-ADDRESS/32 (decoy), N seconds after the request" with N roughly 2 to 15. One row is written per address, trigger kind (decoy, honeytoken, GuardDuty) and hour, so at most three per address and hour: a second request of the same kind in the same hour adds nothing (that is what bounds a flood), and a different kind from the same address adds its own row (version 0.3.0 wrote one row per address per hour, which hid the second kind; the lab found it). If no row appears, check in this order: the standing rules exist; the web ACL logs to the `aws-waf-logs-$PREFIX-fast` group (`aws wafv2 get-logging-configuration --resource-arn "$ACL_ARN"`); the group receives records (`aws logs describe-log-streams --log-group-name aws-waf-logs-$PREFIX-fast`); the subscription filter's pattern matches the label names WAF really wrote (the "check" in design section 19); and `fast_lane.mode` is `observe`. Repeat from a few addresses over a day and read the median and worst in the weekly report. Do **not** set `enforce` on this test.
 
 To switch the lane off again, set `"fast_lane": {"mode": "off"}` (or remove the section); `FastLane=true` can stay deployed, and section 9 removes it with the stack.
 
