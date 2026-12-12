@@ -18,6 +18,9 @@ from .env import lab_account, put_policy, sync_never_block, fake_credentials
 from .simclock import START, iso
 
 
+PUBLIC_FIRST_OCTET = 45          # synthetic: the load run needs more distinct public addresses than the documentation ranges hold
+
+
 def waf_line(ts_ms, ip, uri, ua="Mozilla/5.0 Firefox/130.0", args="", action="ALLOW", extra_headers=()):
     return json.dumps({"timestamp": ts_ms, "formatVersion": 1, "action": action, "terminatingRuleId": "Default_Action", "labels": [],
                        "httpRequest": {"clientIp": ip, "country": "ZZ", "uri": uri, "args": args, "httpMethod": "GET", "requestId": f"r-{ts_ms}-{ip}",
@@ -37,7 +40,7 @@ def make_lines(n, ts0, seed=7, heavy=True):
         elif k < 0.75:
             out.append(waf_line(ts, "198.51.100.9", f"/probe/{i}", ua="python-requests/2.31.0"))
         elif k < 0.85:
-            out.append(waf_line(ts, f"10.{(i >> 8) & 255}.{i & 255}.{r.randint(1, 250)}".replace("10.", "45.", 1), f"/p/{i}"))     # many distinct public addresses and paths
+            out.append(waf_line(ts, f"{PUBLIC_FIRST_OCTET}.{(i >> 8) & 255}.{i & 255}.{r.randint(1, 250)}", f"/p/{i}"))     # many distinct public-looking addresses and paths
         elif k < 0.91:
             out.append(dup)
         elif k < 0.95:
@@ -78,7 +81,7 @@ def run(n_lines, small_budget=False, heavy=True):
         for i in range(0, len(lines), chunk):
             put(s3, cfg.log_bucket, f"AWSLogs/111122223333/WAFLogs/us-east-1/example-fw-test/2026/12/12/10/{i // chunk:02d}/load{i}.log.gz", lines[i:i + chunk], mtimes, t_base + 300)
         flow = ["version account-id interface-id srcaddr dstaddr srcport dstport protocol packets bytes start end action log-status instance-id flow-direction tcp-flags pkt-srcaddr pkt-dstaddr"]
-        flow += [f"2 111122223333 eni-0aaa1111bbbb2222c 10.0.1.10 45.{(i >> 8) & 255}.{i & 255}.9 49152 {1024 + i % 5000} 6 1 60 {int(t_base)} {int(t_base) + 60} ACCEPT OK i-0123456789abcdef0 egress 2 10.0.1.10 45.0.0.1"
+        flow += [f"2 111122223333 eni-0aaa1111bbbb2222c 10.0.1.10 {PUBLIC_FIRST_OCTET}.{(i >> 8) & 255}.{i & 255}.9 49152 {1024 + i % 5000} 6 1 60 {int(t_base)} {int(t_base) + 60} ACCEPT OK i-0123456789abcdef0 egress 2 10.0.1.10 {PUBLIC_FIRST_OCTET}.0.0.1"
                  for i in range(20_000)] + ["garbage line", "", "2 x"] * 200
         put(s3, cfg.log_bucket, "AWSLogs/111122223333/vpcflowlogs/us-east-1/2026/12/12/load_flow.log.gz", flow, mtimes, t_base + 300)
         res["flow_lines"] = len(flow)

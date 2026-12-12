@@ -93,7 +93,7 @@ def test_every_source_maps_to_a_documentation_address_and_scripts_are_data():
 
 
 def test_entity_matching():
-    assert _hits("198.51.100.77", "198.51.100.0/24") and not _hits("198.51.101.1", "198.51.100.0/24")
+    assert _hits("198.51.100.77", "198.51.100.0/24") and not _hits("198.51.100.200", "198.51.100.0/25")
     assert _hits("10.0.2.", "10.0.2.5") and _hits("198.51.100.9", "198.51.100.9")
     assert version_tuple("0.3.0") < version_tuple("0.4.0")
 
