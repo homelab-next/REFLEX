@@ -436,7 +436,7 @@ The settings live in one document in Parameter Store, created from the template'
 | **Approval channel** | console or command line only (mode A below) | |
 | **Model** | off | off (level 0); one agent (level 1, Haiku unless another id is given); or the graph (level 2, from v1.1). With token ceilings per run, per day and per month, and the caps in section 4 |
 | **Escalation model** | none | level 2 only: a stronger model id and a number of cases per day |
-| **Circuit breaker** | on: if the product's own rules block more than 5% of requests over 10 minutes, halt | the customer's threshold |
+| **Circuit breaker** | on: if the product's own rules block more than 5% of the requests over 10 minutes that a person might have sent (not those from addresses already blocked, nor decoy hits and answers, v0.1.1), halt | the customer's threshold |
 
 ### The never-block list is enforced twice
 

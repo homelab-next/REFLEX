@@ -143,10 +143,10 @@ def breaker_env(env, monkeypatch, lines, **pol):
 
 def test_breaker_trips_and_pulls_the_kill_switch(env, monkeypatch):
     lines = [rec(1797069600000 + i, f"198.51.100.{i % 9 + 1}") for i in range(80)] + \
-            [rec(1797069700000 + i, "203.0.113.5", "BLOCK", "reflex-block-set", "example-fw-enforce") for i in range(20)]      # 20 percent
+            [rec(1797069700000 + i, "203.0.113.5", "BLOCK", "reflex-rate-0123456789ab", "example-fw-enforce") for i in range(20)]      # 20 percent
     aws, cfg, calls = breaker_env(env, monkeypatch, lines)
     out = breaker.check(aws, cfg, "2026-12-12T10:30:00Z")
-    assert out == {"tripped": 1, "total": 100, "blocked": 20}
+    assert out == {"tripped": 1, "total": 100, "blocked": 20, "excluded": 0}
     assert calls == [("example-fw-kill", {"reason": "the circuit breaker tripped"})]
     assert aws.get_parameter(cfg.halt_param) == "halted"
     alerts = [json.loads(aws.get_text(cfg.work_bucket, k)) for k, _ in aws.list_keys(cfg.work_bucket, "findings/")]
@@ -232,3 +232,35 @@ def test_the_agent_still_has_no_permission_to_connect_anything():
     for f in (Path(checks.__file__).parent).glob("*.py"):
         text = f.read_text()
         assert "update_web_acl" not in text and "associate_web_acl" not in text, f.name
+
+
+# ---- v0.1.1: the breaker measures would-be-legitimate traffic -------------------------------------------------------
+def _botnet(n_addr=30, per=7, answers=60):
+    blocked = [rec(1797069700000 + i, f"203.0.113.{i % n_addr + 1}", "BLOCK", "reflex-block-set", "example-fw-enforce") for i in range(n_addr * per)]
+    decoys = [rec(1797069750000 + i, f"203.0.113.{200 + i % 20}", "BLOCK", "reflex-answer-0123456789ab", "example-fw-enforce") for i in range(answers)]
+    return blocked, decoys
+
+
+def test_a_blocked_botnet_and_decoy_answers_do_not_trip_the_breaker(env, monkeypatch):
+    blocked, decoys = _botnet()
+    legit = [rec(1797069600000 + i, f"198.51.100.{i % 9 + 1}") for i in range(80)]
+    aws, cfg, calls = breaker_env(env, monkeypatch, legit + blocked + decoys)           # 270 of 350 requests blocked by the product's own rules
+    out = breaker.check(aws, cfg, "2026-12-12T10:30:00Z")
+    assert out["tripped"] == 0 and calls == [] and out["total"] == 80 and out["blocked"] == 0 and out["excluded"] == 270
+
+
+def test_a_rule_that_blocks_established_clients_still_trips_amid_a_blocked_botnet(env, monkeypatch):
+    blocked, decoys = _botnet()
+    legit = [rec(1797069600000 + i, f"198.51.100.{i % 9 + 1}") for i in range(80)]
+    wrong = [rec(1797069800000 + i, f"198.51.100.{i % 9 + 1}", "BLOCK", "reflex-rate-0123456789ab", "example-fw-enforce") for i in range(20)]
+    aws, cfg, calls = breaker_env(env, monkeypatch, legit + wrong + blocked + decoys)
+    out = breaker.check(aws, cfg, "2026-12-12T10:30:00Z")
+    assert out["tripped"] == 1 and out["blocked"] == 20 and len(calls) == 1
+
+
+def test_the_old_measure_would_have_tripped_on_the_botnet():
+    """The attack, shown on the plain count: every one of these is 'blocked by the product'."""
+    blocked, decoys = _botnet()
+    cfg = type("C", (), {"names": type("N", (), {"enforce_group": "example-fw-enforce"})()})()
+    recs = [breaker.parse_waf_line(x) for x in blocked + decoys]
+    assert all(breaker.blocked_by_product(r, cfg) for r in recs)

@@ -5,6 +5,7 @@ record counts as 'blocked by the product' only by comparing its rule ids to the 
 from datetime import datetime, timedelta, timezone
 
 from . import alerts
+from . import rulebuilder as rb
 from .aws_io import Aws
 from .config import Config
 from .contracts import load_policy
@@ -21,35 +22,59 @@ def blocked_by_product(rec, cfg: Config):
     return any(i.startswith("reflex-") or cfg.names.enforce_group in i for i in rec["rule_ids"] if i)
 
 
-def measure(lines, cfg: Config):
-    total = blocked = 0
+def measure(lines, cfg: Config, decoys=()):
+    """(total, blocked, excluded) over would-be-legitimate traffic. Left out, on both sides of the share:
+    every request from an address the block-set rule blocked in this window (an attacker already stopped; the block
+    set is capped and each entry was judged on its own), and every request that hit a decoy path or was answered by a
+    decoy rule (nothing honest asks for those). What is left is traffic a person might have sent; the product's other
+    rules (a rate rule, say) blocking much of it is the one thing the breaker exists to catch."""
+    per_ip = {}
+    stopped = set()
+    excluded = 0
+    decoys = set(decoys)
     for ln in lines:
         r = parse_waf_line(ln)
         if r is None:
             continue
-        total += 1
-        blocked += blocked_by_product(r, cfg)
-    return total, blocked
+        ids = [i for i in r["rule_ids"] if i]
+        if r["uri"] in decoys or any(i.startswith(rb.ANSWER_PREFIX) for i in ids):
+            excluded += 1
+            continue
+        e = per_ip.setdefault(r["ip"], [0, 0])
+        e[0] += 1
+        if blocked_by_product(r, cfg):
+            if rb.BLOCK_RULE in ids:
+                stopped.add(r["ip"])
+            else:
+                e[1] += 1
+    total = blocked = 0
+    for ip, (t, b) in per_ip.items():
+        if ip in stopped:
+            excluded += t
+        else:
+            total += t
+            blocked += b
+    return total, blocked, excluded
 
 
 def check(aws: Aws, cfg: Config, now):
     policy = load_policy(aws.get_parameter(cfg.policy_param))
     br = policy["breaker"]
     if not br["enabled"]:
-        return {"tripped": 0, "total": 0, "blocked": 0}
+        return {"tripped": 0, "total": 0, "blocked": 0, "excluded": 0}
     since = datetime.strptime(now, FMT).replace(tzinfo=timezone.utc) - timedelta(minutes=br["window_minutes"])
 
     def lines():
         for k, size in aws.list_keys(cfg.log_bucket, "AWSLogs/", since, cfg.max_log_objects):
             if "/WAFLogs/" in k and size <= MAX_OBJECT_BYTES:
                 yield from aws.get_text(cfg.log_bucket, k).splitlines()
-    total, blocked = measure(lines(), cfg)
+    total, blocked, excluded = measure(lines(), cfg, policy["decoy_paths"]["confirmed"])
     if total < br["min_requests"] or blocked <= br["threshold_share"] * total:
-        return {"tripped": 0, "total": total, "blocked": blocked}
+        return {"tripped": 0, "total": total, "blocked": blocked, "excluded": excluded}
     alerts.emit(aws, cfg, [alerts.alert(
         f"breaker|{now}", "critical", "Circuit breaker tripped",
-        f"The product's own rules blocked {blocked} of {total} requests in {br['window_minutes']} minutes, more than the "
-        f"{round(br['threshold_share'] * 100, 1)}% limit. The kill switch was pulled.", now, "breaker",
-        {"blocked": blocked, "total": total})], now)
+        f"The product's own rules blocked {blocked} of {total} requests in {br['window_minutes']} minutes (not counting {excluded} from "
+        f"addresses already blocked or aimed at decoys), more than the {round(br['threshold_share'] * 100, 1)}% limit. The kill switch was pulled.", now, "breaker",
+        {"blocked": blocked, "total": total, "excluded": excluded})], now)
     aws.invoke_function(cfg.kill_function, {"reason": "the circuit breaker tripped"})
-    return {"tripped": 1, "total": total, "blocked": blocked}
+    return {"tripped": 1, "total": total, "blocked": blocked, "excluded": excluded}
