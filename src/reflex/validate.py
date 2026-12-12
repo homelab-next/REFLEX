@@ -62,6 +62,15 @@ def _evidence_for_address(p, net, ctx):
     return False
 
 
+def precheck_decoy(path, records, policy):
+    """A path any established client has requested can never be a decoy."""
+    recs = [r for r in records if r is not None]
+    est = established_clients(recs, policy["scoring"]["established_days"])
+    if any(r["uri"] == path and r["ip"] in est for r in recs):
+        return "pre-check: an established client has requested this path"
+    return None
+
+
 def validate_one(p, ctx):
     errs = contracts.check_proposal(p)
     if errs:
@@ -93,9 +102,9 @@ def validate_one(p, ctx):
         if not any(h["path"] == path and h["requests"] >= 1 for h in ctx.summary["decoy_hits"]):
             v.append("evidence check: the path is not in the summary's decoy hits")
         if ctx.stored_records is not None:
-            est = established_clients(ctx.stored_records, pol["scoring"]["established_days"])
-            if any(r["uri"] == path and r["ip"] in est for r in ctx.stored_records):
-                v.append("pre-check: an established client has requested this path")
+            why = precheck_decoy(path, ctx.stored_records, pol)
+            if why:
+                v.append(why)
         if path in ctx.existing_decoys:
             v.append("already in the shadow group")
         elif len(ctx.existing_decoys) >= pol["caps"]["shadow_decoys_total"]:

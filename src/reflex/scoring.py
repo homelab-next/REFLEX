@@ -41,15 +41,17 @@ def _under(path, prefixes):
     return any(path == q or path.startswith(q.rstrip("/") + "/") for q in prefixes)
 
 
-def evaluate(proposal, records, policy, require_matches=True):
+def evaluate(proposal, records, policy, require_matches=True, since_ms=None):
     """Score one proposal against stored records. Returns the proxies and a verdict:
-    pass, fail or discard (it matched nothing, which proves nothing)."""
-    recs = [r for r in records if r is not None]
+    pass, fail or discard (it matched nothing, which proves nothing). With since_ms only
+    requests from then on are counted; earlier ones still say who is an established client."""
+    all_recs = [r for r in records if r is not None]
+    est = established_clients(all_recs, policy["scoring"]["established_days"])
+    recs = [r for r in all_recs if since_ms is None or r["ts"] >= since_ms]
     sc = policy["scoring"]
     hit = [r for r in recs if matches(proposal, r)]
     clients = {r["ip"] for r in recs}
     hit_clients = {r["ip"] for r in hit}
-    est = established_clients(recs, sc["established_days"])
     est_hits = [r for r in hit if r["ip"] in est]
     good = list(policy["never_block"]) + list(policy["known_good"]) + list(policy["proxy_list"])
     good_hits = [r for r in hit if overlaps_any(ipaddress.ip_network(r["ip"]), good)]
@@ -94,11 +96,12 @@ def shadow_period_elapsed(proposal, shadow_since, now, policy):
     return now - shadow_since >= need
 
 
-def score(proposal, records_since_shadow, shadow_since, now, policy):
-    """The post-shadow score: wait until the shadow period is over, then evaluate."""
+def score(proposal, records, shadow_since, now, policy):
+    """The post-shadow score: wait until the shadow period is over, then evaluate what the
+    rule matched since it went into shadow."""
     if not shadow_period_elapsed(proposal, shadow_since, now, policy):
         return {"verdict": "wait", "matches": 0, "failures": [], "proxies": {}}
-    out = evaluate(proposal, records_since_shadow, policy)
+    out = evaluate(proposal, records, policy, since_ms=int(shadow_since.timestamp() * 1000))
     if out["verdict"] == "pass" and out["matches"] < policy["shadow"]["min_matches"]:
         out["verdict"], out["failures"] = "discard", ["fewer matches than the minimum"]
     return out

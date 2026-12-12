@@ -130,6 +130,8 @@ class Aws:
     def put_item(self, table, item, if_absent=False):
         """Returns True if written, False if the condition failed."""
         kw = {"ConditionExpression": "attribute_not_exists(pk)"} if if_absent else {}
+        if item.get("sk") == "STATE" and "state" in item:   # sparse index: only current-state rows
+            item = dict(item, gsi_state=item["state"])
         try:
             self.c("dynamodb").put_item(TableName=table, Item=item_to_ddb(item), **kw)
             return True
@@ -147,10 +149,13 @@ class Aws:
                                      ExpressionAttributeValues=item_to_ddb({":p": pk}))
         return [item_from_ddb(i) for i in r["Items"]]
 
-    def query_state(self, table, state, limit=100):
+    def query_state(self, table, state, since=None, limit=100):
+        cond, vals = "gsi_state = :s", {":s": state}
+        if since:
+            cond, vals[":u"] = "gsi_state = :s AND updated >= :u", since
         r = self.c("dynamodb").query(
-            TableName=table, IndexName="state-index", KeyConditionExpression="#s = :s",
-            ExpressionAttributeNames={"#s": "state"}, ExpressionAttributeValues=item_to_ddb({":s": state}),
+            TableName=table, IndexName="state-index", KeyConditionExpression=cond,
+            ExpressionAttributeValues=item_to_ddb(vals),
             Limit=limit)
         return [item_from_ddb(i) for i in r["Items"]]
 

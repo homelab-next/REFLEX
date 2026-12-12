@@ -96,7 +96,7 @@ def check_proposal(p):
 
 
 # ---- ledger record --------------------------------------------------------
-STATES = ("proposed", "validated", "rejected", "shadow", "scored", "discarded",
+STATES = ("proposed", "validated", "cleared", "rejected", "shadow", "scored", "discarded",
           "drift_stopped", "apply_failed")
 ACTOR_TYPES = ("heuristic", "model", "person", "system")
 
@@ -106,7 +106,7 @@ def check_ledger_record(r):
         return ["ledger record must be an object"]
     e = []
     allowed = {"pk", "sk", "state", "kind", "actor", "proposal_hash", "hash_before",
-               "hash_after", "snapshot_key", "updated", "detail", "score", "proposal"}
+               "hash_after", "snapshot_key", "updated", "detail", "score", "proposal", "summary_key", "gsi_state"}
     if set(r) - allowed:
         e.append(f"unknown keys {sorted(set(r) - allowed)}")
     if not (isinstance(r.get("pk"), str) and ID_RE.match(r["pk"])):

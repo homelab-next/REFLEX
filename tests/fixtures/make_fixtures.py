@@ -157,3 +157,11 @@ wflow("flow_hostile.log", [
     flow("10.0.1.10", "198.51.100.90", 49152, 22, inst="i-0abc1234567890def", t=5),
 ])
 (HERE / "flow_noheader.log").write_text(run1[0] + "\n")
+
+# ---- traffic after the rules went into shadow (half an hour later) -----------------
+after = honest(T0 + 1800000, 600000, 150)
+after.append(rec(T0 + 1900000, "203.0.113.50", "/.env", ua="curl/8.5.0", country="NL"))
+after.append(rec(T0 + 1950000, "203.0.113.50", "/.env", ua="curl/8.5.0", country="NL"))
+for i in range(30):
+    after.append(rec(T0 + 1800000 + i * 3000, "203.0.113.70", "/search", args="q=%d" % i, ua="python-requests/2.32", country="CN"))
+write("waf_after_shadow.jsonl", after)

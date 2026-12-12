@@ -23,11 +23,11 @@ def make_env(with_watch_rule=True):
                               VisibilityConfig=VIS)["Summary"]
     for t in ("example-ledger", "example-first-seen"):
         gsi = {"GlobalSecondaryIndexes": [{"IndexName": "state-index", "KeySchema": [
-            {"AttributeName": "state", "KeyType": "HASH"}, {"AttributeName": "updated", "KeyType": "RANGE"}],
+            {"AttributeName": "gsi_state", "KeyType": "HASH"}, {"AttributeName": "updated", "KeyType": "RANGE"}],
             "Projection": {"ProjectionType": "ALL"}}]} if t == "example-ledger" else {}
         attrs = [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}]
         if gsi:
-            attrs += [{"AttributeName": "state", "AttributeType": "S"}, {"AttributeName": "updated", "AttributeType": "S"}]
+            attrs += [{"AttributeName": "gsi_state", "AttributeType": "S"}, {"AttributeName": "updated", "AttributeType": "S"}]
         ddb.create_table(
             TableName=t, BillingMode="PAY_PER_REQUEST",
             AttributeDefinitions=attrs,
