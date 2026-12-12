@@ -2,7 +2,7 @@
 
 REFLEX is a standalone agentic firewall for **one AWS account**. You install it with one template, it runs entirely inside your account, and the only things that leave are the messages you configure (events to a SIEM, alerts to people). **AWS WAF does the enforcing; REFLEX only reads logs and writes rules into two rule groups and three IP sets that it creates and owns.** A language model is optional, is never in the traffic path, and never calls AWS. The full design is in [`docs/design.md`](docs/design.md); the four data contracts are in [`docs/contracts.md`](docs/contracts.md).
 
-**Status: version 0.1.0. Built and tested on a laptop against an in-memory imitation of AWS. It has never been deployed to any AWS account and has never seen real traffic.** Read "What is unproven" before you trust any AWS-facing detail, and run it first in a throwaway account or, at most, in `observe` mode as `docs/deploy-first-test.md` describes.
+**Status: version 0.1.1 (the fixes of an adversarial review of 0.1.0 are in the resolved list below, marked v0.1.1). Built and tested on a laptop against an in-memory imitation of AWS. It has never been deployed to any AWS account and has never seen real traffic.** Read "What is unproven" before you trust any AWS-facing detail, and run it first in a throwaway account or, at most, in `observe` mode as `docs/deploy-first-test.md` describes.
 
 **With the install defaults nothing blocks.** The policy mode is `observe`, the enforce rule group and the block IP set start empty, and the optional test web ACL forces both rule groups to Count. Blocking needs you to set `mode` to `enforce` and to attach the enforce group to your web ACL without the Count override.
 
@@ -27,8 +27,8 @@ Every line must say `OK`. Then read `template.yaml`: it is the one file that say
 ## Install
 
 ```
-tar xzf reflex-0.1.0-source.tar.gz
-cd reflex-0.1.0
+tar xzf reflex-0.1.1-source.tar.gz
+cd reflex-0.1.1
 sam build
 sam deploy --stack-name reflex --resolve-s3 \
   --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND \
@@ -89,7 +89,7 @@ python3 -m venv .venv
 .venv/bin/python -m pytest
 ```
 
-`cfn-lint` is in the requirements and the template test runs it. The webhook test starts a throwaway local HTTPS receiver on the loopback interface (it needs `openssl`; otherwise that one test is skipped). Sample inputs are invented; see [`tests/fixtures/README.md`](tests/fixtures/README.md), which also lists the field names that could not be verified. `python3 tools/placeholder_scan.py` checks that nothing unfinished (a to-do word, a slot such as an angle-bracket name) is left in a shipped file; `python3 tools/release.py` (after `git tag v0.1.0`) builds the release files and `SHA256SUMS` into `dist/` and publishes nothing.
+`cfn-lint` is in the requirements and the template test runs it. The webhook test starts a throwaway local HTTPS receiver on the loopback interface (it needs `openssl`; otherwise that one test is skipped). Sample inputs are invented; see [`tests/fixtures/README.md`](tests/fixtures/README.md), which also lists the field names that could not be verified. `python3 tools/placeholder_scan.py` checks that nothing unfinished (a to-do word, a slot such as an angle-bracket name) is left in a shipped file; `python3 tools/release.py` (after `git tag v0.1.1`) builds the release files and `SHA256SUMS` into `dist/` and publishes nothing.
 
 ## What it does
 
@@ -101,7 +101,7 @@ No level 2 graph of agents, no Suricata or Zeek ingest, no NACL or Network Firew
 
 ## Where things are
 
-`src/reflex/`: `contracts`, `waf_summary`, `heuristics`, `validate`, `rulebuilder`, `scoring`, `apply`, `events`, `webhook`, `connectors`, `flow`, `first_seen`, `guardduty`, `report`, `heartbeat`, `approval` are plain Python; `aws_io.py` is the one file that calls AWS and `model.py` the one that calls the model; `agent.py` (level 1), `enforce.py` (promote, expire, discard, roll back), `kill.py`, `breaker.py`, `checks.py` and `alerts.py`; `stages.py` and `handlers.py` wire the scheduled chain (summarise, first-seen, propose, validate, score, apply, normalise, each a minute after the last, handing over through the work bucket and the ledger). `tools/` holds `placeholder_scan.py`, the release builder and `normal_traffic.py` (a gentle browsing script for a known-good baseline).
+`src/reflex/`: `contracts`, `waf_summary`, `heuristics`, `validate`, `rulebuilder`, `scoring`, `apply`, `events`, `webhook`, `connectors`, `flow`, `first_seen`, `guardduty`, `report`, `heartbeat`, `approval` are plain Python; `aws_io.py` is the one file that calls AWS and `model.py` the one that calls the model; `agent.py` (level 1), `enforce.py` (promote, expire, discard, roll back), `kill.py`, `breaker.py`, `checks.py`, `alerts.py` and `logread.py` (budgeted streaming of log objects); `stages.py` and `handlers.py` wire the scheduled chain (summarise, first-seen, propose, validate, score, apply, normalise, each a minute after the last, handing over through the work bucket and the ledger). `tools/` holds `placeholder_scan.py`, the release builder and `normal_traffic.py` (a gentle browsing script for a known-good baseline).
 
 ## Costs and the caps that bound them
 

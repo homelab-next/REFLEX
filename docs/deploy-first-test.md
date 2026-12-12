@@ -78,8 +78,8 @@ wc -l before.txt
 Put the three release files and `SHA256SUMS` in one folder and run `sha256sum -c SHA256SUMS`. Every line must say `OK`. Then unpack the source and read `template.yaml` (it is the only thing that creates anything; the roles section says what each function may do):
 
 ```
-tar xzf reflex-0.1.0-source.tar.gz
-cd reflex-0.1.0
+tar xzf reflex-0.1.1-source.tar.gz
+cd reflex-0.1.1
 ```
 
 ## 3. Deploy
