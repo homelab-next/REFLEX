@@ -23,6 +23,7 @@ class Config:
     window_minutes: int = 15
     lookback_hours: int = 96
     max_log_objects: int = 200
+    model_id: str = "none"          # an install parameter; "none" means no model call is possible
 
 
 def from_env(env=None):
@@ -38,4 +39,4 @@ def from_env(env=None):
         watch_set_arn=g("WATCH_SET_ARN", ""), never_block_arn=g("NEVER_BLOCK_ARN", ""),
         topic_arn=g("TOPIC_ARN", ""), webhook_secret_arn=g("WEBHOOK_SECRET_ARN", ""),
         shadow_capacity=int(g("SHADOW_CAPACITY", "100")), window_minutes=int(g("WINDOW_MINUTES", "15")),
-        lookback_hours=int(g("LOOKBACK_HOURS", "96")), max_log_objects=int(g("MAX_LOG_OBJECTS", "200")))
+        lookback_hours=int(g("LOOKBACK_HOURS", "96")), max_log_objects=int(g("MAX_LOG_OBJECTS", "200")), model_id=g("MODEL_ID", "none"))

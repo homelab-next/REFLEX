@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from . import apply as apply_mod
 from . import events as ev
 from . import first_seen as fs
-from . import heuristics, validate as val
+from . import agent, heuristics, validate as val
 from . import rulebuilder as rb
 from .aws_io import Aws
 from .config import Config
@@ -73,14 +73,55 @@ def first_seen(aws, cfg, now, store=None):
     return {"findings": n}
 
 
-# ---- 3. propose (level 0: heuristics only) --------------------------------------------
-def propose(aws, cfg, now):
+# ---- 3. propose (level 0: heuristics; level 1: plus one small model, if the customer turned it on) ----
+class LedgerUsage:
+    """Token counts per day and per month, kept as plain rows in the ledger table (no stage but
+    propose writes them). Reserved concurrency of one makes read-then-write safe."""
+
+    def __init__(self, aws, cfg):
+        self.aws, self.cfg = aws, cfg
+
+    def _get(self, pk):
+        r = self.aws.get_item(self.cfg.ledger_table, pk, "TOKENS")
+        return int(r["tokens"]) if r else 0
+
+    def used(self, day, month):
+        return self._get("usage-day-" + day), self._get("usage-month-" + month)
+
+    def add(self, day, month, tokens):
+        for pk in ("usage-day-" + day, "usage-month-" + month):
+            self.aws.put_item(self.cfg.ledger_table, {"pk": pk, "sk": "TOKENS", "tokens": self._get(pk) + int(tokens)})
+
+
+def model_level(policy, cfg):
+    """1 only when the customer's policy says one_agent AND a model id was given at install."""
+    return 1 if policy["model"] == "one_agent" and cfg.model_id not in ("", "none") else 0
+
+
+def write_findings(aws, cfg, events, now):
+    for f in events:
+        uid = ev.stable_id("finding", f["key"])
+        aws.put_object(cfg.work_bucket, f"findings/{now[:10]}/{uid}.json", json.dumps(f))
+
+
+def propose(aws, cfg, now, invoke=None, usage=None):
     policy = get_policy(aws, cfg)
+    level = model_level(policy, cfg)
+    if level and invoke is None:
+        from .model import bedrock_invoke
+        invoke = lambda system, user, max_tokens: bedrock_invoke(cfg.model_id, system, user, max_tokens, region=cfg.names.region)  # noqa: E731
+    usage = usage or LedgerUsage(aws, cfg)
     n = 0
     for key, summary in _recent_summaries(aws, cfg, "waf", _dt(now) - timedelta(minutes=cfg.window_minutes)):
-        for p in heuristics.propose(summary, policy, now):
+        proposals = heuristics.propose(summary, policy, now)
+        if level:
+            extra, events = agent.propose(summary, policy, now, proposals, invoke, cfg.model_id, usage)
+            have = {p["id"] for p in proposals}
+            proposals += [p for p in extra if p["id"] not in have]       # the model adds; it never removes
+            write_findings(aws, cfg, events, now)
+        for p in proposals:
             row = {"pk": p["id"], "sk": "STATE", "state": "proposed", "kind": p["kind"], "proposal": p,
-                   "actor": {"type": "heuristic", "name": p["source"]["name"]}, "updated": now,
+                   "actor": {"type": p["source"]["type"], "name": p["source"]["name"]}, "updated": now,
                    "summary_key": key, "detail": p["reason"]}
             if aws.put_item(cfg.ledger_table, row, if_absent=True):
                 aws.put_item(cfg.ledger_table, dict(row, sk=f"EVENT#{now}#proposed"))

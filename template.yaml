@@ -26,6 +26,13 @@ Parameters:
     Type: String
     Default: '{"version":1,"mode":"observe","model":"off"}'
     Description: The policy document (JSON). The agent can read it and cannot change it.
+  ModelId:
+    Type: String
+    Default: none
+    AllowedPattern: "^(none|[a-zA-Z0-9.:_-]{3,100})$"
+    Description: >-
+      The Bedrock model id for level 1 (for example the Haiku id; check it for your region), or none. The propose role
+      may call exactly this one model. Even with an id, the model is used only if the policy says model one_agent.
   CreateTestWebAcl:
     Type: String
     Default: "false"
@@ -79,6 +86,7 @@ Globals:
         NEVER_BLOCK_ARN: !GetAtt NeverBlockIpSet.Arn
         TOPIC_ARN: !Ref EventsTopic
         SHADOW_CAPACITY: !Ref ShadowCapacity
+        MODEL_ID: !Ref ModelId
 
 Resources:
   # ---------------------------------------------------------------- buckets
@@ -407,7 +415,9 @@ Resources:
             Statement:
               - {Sid: ReadWafSummaries, Effect: Allow, Action: "s3:GetObject", Resource: !Sub "${WorkBucket.Arn}/summaries/waf/*"}
               - {Sid: ListWork, Effect: Allow, Action: "s3:ListBucket", Resource: !GetAtt WorkBucket.Arn}
-              - {Sid: WriteProposals, Effect: Allow, Action: "dynamodb:PutItem", Resource: !GetAtt LedgerTable.Arn}
+              - {Sid: WriteProposalsAndTokenCounts, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem"], Resource: !GetAtt LedgerTable.Arn}
+              - {Sid: WriteModelAlerts, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/findings/*"}
+              - {Sid: CallTheOneNamedModel, Effect: Allow, Action: "bedrock:InvokeModel", Resource: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${ModelId}"}
               - {Sid: ReadPolicy, Effect: Allow, Action: "ssm:GetParameter", Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy"}
               - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${ProposeLogs.Arn}:*"}
 

@@ -179,6 +179,8 @@ def default_policy():
                     "breadth_requests_max_share": 0.02, "breadth_clients_max_share": 0.01,
                     "protected_path_max_clients": 5},
         "expiry": {"address_hours": 24, "pattern_days": 7},
+        "model_limits": {"tokens_in_per_run": 12000, "tokens_out_per_run": 2000, "tokens_per_day": 100000,
+                         "tokens_per_month": 1500000, "max_proposals": 5, "include_text": False},
         "first_seen": {"learning_days": 7, "port22_alerts_during_learning": True,
                        "forget_days": 90, "max_alerts_per_run": 10,
                        "private_ranges_excluded": True},
@@ -189,7 +191,7 @@ _POLICY_SHAPE = {
     "version": int, "mode": str, "model": str, "never_block": list, "known_good": list,
     "proxy_list": list, "protected_paths": list, "decoy_paths": dict, "thresholds": dict,
     "caps": dict, "widest_range_v4_prefix": int, "shadow": dict, "scoring": dict,
-    "expiry": dict, "first_seen": dict,
+    "expiry": dict, "first_seen": dict, "model_limits": dict,
 }
 
 
@@ -223,7 +225,7 @@ def check_policy(doc):
             for p in d.get(lst, []):
                 if not (isinstance(p, str) and p.startswith("/") and len(p) <= 200):
                     e.append(f"decoy_paths.{lst} entries must be paths starting with /")
-    for sect in ("thresholds", "caps", "shadow", "scoring", "expiry", "first_seen"):
+    for sect in ("thresholds", "caps", "shadow", "scoring", "expiry", "first_seen", "model_limits"):
         if isinstance(doc.get(sect), dict):
             for k, v in doc[sect].items():
                 if k not in base[sect]:

@@ -28,7 +28,7 @@ ROLES = {k: v for k, v in R.items() if v["Type"] == "AWS::IAM::Role"}
 EXPECTED_ACTIONS = {
     "SummariseRole": {"s3:GetObject", "s3:ListBucket", "s3:PutObject", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
     "FirstSeenRole": {"s3:GetObject", "s3:ListBucket", "s3:PutObject", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
-    "ProposeRole": {"s3:GetObject", "s3:ListBucket", "dynamodb:PutItem", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "ProposeRole": {"s3:GetObject", "s3:ListBucket", "s3:PutObject", "dynamodb:GetItem", "dynamodb:PutItem", "bedrock:InvokeModel", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
     "ValidateRole": {"s3:GetObject", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "wafv2:GetIPSet", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
     "ScoreRole": {"s3:GetObject", "s3:ListBucket", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
     "ApplyRole": {"wafv2:GetRuleGroup", "wafv2:UpdateRuleGroup", "wafv2:GetIPSet", "wafv2:UpdateIPSet", "wafv2:CheckCapacity", "s3:PutObject", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "logs:CreateLogStream", "logs:PutLogEvents"},
@@ -118,11 +118,13 @@ def test_no_wildcard_actions_and_no_star_resource_on_a_write():
                 continue
             for a in cfn.as_list(st["Action"]):
                 assert not a.endswith("*"), (role, a)
-                assert not a.startswith(("iam:", "bedrock:", "network-firewall:", "ec2:")), (role, a)
+                assert not a.startswith(("iam:", "network-firewall:", "ec2:")), (role, a)
+                assert not a.startswith("bedrock:") or (role, a) == ("ProposeRole", "bedrock:InvokeModel"), (role, a)
                 if "*" in cfn.as_list(st["Resource"]):
                     assert (role, a) == ("ApplyRole", "wafv2:CheckCapacity"), (role, a)
-    # one function reaches the model in a later slice; none does in this one
-    assert "bedrock" not in (ROOT / "template.yaml").read_text().replace("bedrock:*", "")
+    # one function reaches the model, and only the one model named at install
+    text = (ROOT / "template.yaml").read_text().replace("bedrock:*", "")
+    assert text.count("bedrock:InvokeModel") == 1 and "foundation-model/${ModelId}" in text
 
 
 def test_only_the_apply_role_can_write_a_firewall_object():
@@ -227,7 +229,7 @@ def test_no_role_can_read_another_roles_secret_or_the_model():
     for role in ROLES:
         if role != "DeliverRole":
             assert not allows(role, "secretsmanager:GetSecretValue", "*")
-        assert not allows(role, "bedrock:InvokeModel", "*")
+        assert not allows(role, "bedrock:InvokeModel", "*")        # even the propose role: only its one named model
 
 
 def test_functions_have_their_own_role_and_no_inbound_door():
