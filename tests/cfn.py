@@ -39,7 +39,7 @@ def defaults(t):
 
 
 # The optional modules, all switched on (the install defaults switch them off): what a role may do when they are installed.
-ALL_ON = {"NaclId": "acl-0123456789abcdef0", "NetworkFirewallGroups": "true", "ApprovalLinkEnabled": "true",
+ALL_ON = {"NaclId": "acl-0123456789abcdef0", "NetworkFirewallGroups": "true", "ApprovalLinkEnabled": "true", "FastLane": "true",
           "ApprovalLinkSecretArn": "arn:aws:secretsmanager:us-east-1:111122223333:secret:example-fw/link-AbCdEf"}
 
 

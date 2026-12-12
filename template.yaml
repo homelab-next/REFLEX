@@ -157,6 +157,15 @@ Parameters:
       Approval mode B only. LEAVE EMPTY and the stack generates the key that signs every link (64 random characters, made by Secrets Manager, never shown to the
       template or a log). Or give the ARN of your own secret holding {"key": "<32 to 200 characters of high entropy>"}; a repeated or low-entropy key is refused at run time.
       Either way you rotate it by putting a new value, which makes every outstanding link useless at once. Only the two link functions can read it.
+  FastLane:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      OPT-IN, OFF BY DEFAULT. THE FAST LANE (design section 19): "true" creates the `reflex` function that blocks ONE address in seconds on three fixed triggers (a decoy hit, a High
+      GuardDuty finding about an address attacking you, a honeytoken), a CloudWatch Logs group that becomes the test web ACL's one logging destination, a subscription filter that sends the
+      function only labelled records, and a Firehose stream that keeps feeding the log bucket for the slow lane. It acts only if the policy also says fast_lane.mode observe or enforce
+      (the policy default is off). If you use your own web ACL, point its logging at the group named in the stack outputs. Costs: see design section 11.
   RetentionDays:
     Type: Number
     Default: 90
@@ -185,6 +194,7 @@ Conditions:
   HasNacl: !Not [!Equals [!Ref NaclId, ""]]
   UseNfw: !Equals [!Ref NetworkFirewallGroups, "true"]
   ApprovalLink: !Equals [!Ref ApprovalLinkEnabled, "true"]
+  FastLaneOn: !Equals [!Ref FastLane, "true"]
   OwnLinkSecret: !Not [!Equals [!Ref ApprovalLinkSecretArn, ""]]
   GenerateLinkSecret: !And [!Equals [!Ref ApprovalLinkEnabled, "true"], !Equals [!Ref ApprovalLinkSecretArn, ""]]
 
@@ -460,7 +470,100 @@ Resources:
     Condition: CreateTestAcl
     Properties:
       ResourceArn: !GetAtt TestWebAcl.Arn
-      LogDestinationConfigs: [!GetAtt LogBucket.Arn]
+      LogDestinationConfigs:
+        - !If
+          - FastLaneOn
+          - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${FastLogGroup}"      # the fast lane: one destination, two filters on it (below)
+          - !GetAtt LogBucket.Arn
+
+  # ---------------------------------------------------- the fast lane's log path (optional, design section 19)
+  # A web ACL has ONE logging destination. With the fast lane the destination is this group; filter 1 hands the `reflex` function only the records
+  # that carry a trigger label, filter 2 hands every record to a Firehose stream that writes them, one WAF record a line, gzipped, into the log
+  # bucket under AWSLogs/<account>/WAFLogs/ (the layout the slow lane reads). Every name, option and delay here is a "check" until run on AWS.
+  FastLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: FastLaneOn
+    Properties:
+      LogGroupName: !Sub "aws-waf-logs-${Prefix}-fast"
+      RetentionInDays: 1
+  FastLogGroupPolicy:
+    Type: AWS::Logs::ResourcePolicy
+    Condition: FastLaneOn
+    Properties:
+      PolicyName: !Sub "${Prefix}-waf-to-fast-logs"
+      PolicyDocument: !Sub |
+        {"Version": "2012-10-17", "Statement": [{"Sid": "WafDelivery", "Effect": "Allow", "Principal": {"Service": "delivery.logs.amazonaws.com"},
+          "Action": ["logs:CreateLogStream", "logs:PutLogEvents"], "Resource": "${FastLogGroup.Arn}",
+          "Condition": {"StringEquals": {"aws:SourceAccount": "${AWS::AccountId}"}}}]}
+  FastTrigger:
+    Type: AWS::Logs::SubscriptionFilter
+    Condition: FastLaneOn
+    DependsOn: FastLanePermissionLogs
+    Properties:
+      LogGroupName: !Ref FastLogGroup
+      FilterPattern: '{ ($.labels[*].name = "*reflex:decoy*") || ($.labels[*].name = "*reflex:honeytoken*") }'
+      DestinationArn: !GetAtt FastLaneFunction.Arn
+  FastTap:
+    Type: AWS::Logs::SubscriptionFilter
+    Condition: FastLaneOn
+    Properties:
+      LogGroupName: !Ref FastLogGroup
+      FilterPattern: ""
+      DestinationArn: !GetAtt FastTapStream.Arn
+      RoleArn: !GetAtt FastTapSubscriptionRole.Arn
+  FastTapStream:
+    Type: AWS::KinesisFirehose::DeliveryStream
+    Condition: FastLaneOn
+    Properties:
+      DeliveryStreamName: !Sub "${Prefix}-waf-tap"
+      DeliveryStreamType: DirectPut
+      ExtendedS3DestinationConfiguration:
+        BucketARN: !GetAtt LogBucket.Arn
+        RoleARN: !GetAtt FastTapRole.Arn
+        Prefix: !Sub "AWSLogs/${AWS::AccountId}/WAFLogs/${AWS::Region}/${Prefix}-fast/!{timestamp:yyyy/MM/dd/HH}/"
+        ErrorOutputPrefix: !Sub "firehose-errors/${Prefix}/!{firehose:error-output-type}/!{timestamp:yyyy/MM/dd}/"
+        BufferingHints: {IntervalInSeconds: 60, SizeInMBs: 1}
+        CompressionFormat: GZIP
+        ProcessingConfiguration:
+          Enabled: true
+          Processors:
+            - Type: Decompression
+              Parameters: [{ParameterName: CompressionFormat, ParameterValue: GZIP}]
+            - Type: CloudWatchLogProcessing
+              Parameters: [{ParameterName: DataMessageExtraction, ParameterValue: "true"}]
+            - Type: AppendDelimiterToRecord
+              Parameters: [{ParameterName: Delimiter, ParameterValue: "\\n"}]
+  FastLanePermissionLogs:
+    Type: AWS::Lambda::Permission
+    Condition: FastLaneOn
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref FastLaneFunction
+      Principal: logs.amazonaws.com
+      SourceArn: !GetAtt FastLogGroup.Arn
+      SourceAccount: !Ref AWS::AccountId
+  FastGuardDutyRule:
+    Type: AWS::Events::Rule
+    Condition: FastLaneOn
+    Properties:
+      Name: !Sub "${Prefix}-fast-guardduty-high"
+      Description: GuardDuty findings of severity High or more go to the fast lane function at once (it still checks direction INBOUND, the lists and every guard).
+      EventPattern:
+        source: [aws.guardduty]
+        detail-type: [GuardDuty Finding]
+        detail:
+          severity: [{numeric: [">=", 7]}]
+      State: ENABLED
+      Targets:
+        - {Id: fast, Arn: !GetAtt FastLaneFunction.Arn}
+  FastLanePermissionEvents:
+    Type: AWS::Lambda::Permission
+    Condition: FastLaneOn
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref FastLaneFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt FastGuardDutyRule.Arn
 
   # -------------------------------------------------------------- flow logs
   TestVpcFlowLog:
@@ -807,6 +910,7 @@ Resources:
   NaclLogs: {Type: AWS::Logs::LogGroup, Condition: HasNacl, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-nacl", RetentionInDays: 30}}
   LinkLogs: {Type: AWS::Logs::LogGroup, Condition: ApprovalLink, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-link", RetentionInDays: 30}}
   LinkMintLogs: {Type: AWS::Logs::LogGroup, Condition: ApprovalLink, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-link-mint", RetentionInDays: 30}}
+  FastLaneLogs: {Type: AWS::Logs::LogGroup, Condition: FastLaneOn, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-fast", RetentionInDays: 30}}
   ApproveLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-approve", RetentionInDays: 30}}
   SlackLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-slack", RetentionInDays: 30}}
   TeamsLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-teams", RetentionInDays: 30}}
@@ -899,8 +1003,9 @@ Resources:
               - {Sid: ReadLogs, Effect: Allow, Action: "s3:GetObject", Resource: !Sub "${LogBucket.Arn}/AWSLogs/*"}
               - {Sid: ListLogs, Effect: Allow, Action: "s3:ListBucket", Resource: !GetAtt LogBucket.Arn}
               - {Sid: LedgerReadWrite, Effect: Allow, Action: ["dynamodb:PutItem", "dynamodb:Query"], Resource: [!GetAtt LedgerTable.Arn, !Sub "${LedgerTable.Arn}/index/state-index"]}
-              - {Sid: WriteFindings, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/findings/*"}
+              - {Sid: WriteFindingsAndEstablished, Effect: Allow, Action: "s3:PutObject", Resource: [!Sub "${WorkBucket.Arn}/findings/*", !Sub "${WorkBucket.Arn}/established/*"]}
               - {Sid: ReadPolicy, Effect: Allow, Action: "ssm:GetParameter", Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy"}
+              - {Sid: ReadEstablishedAge, Effect: Allow, Action: "s3:GetObject", Resource: !Sub "${WorkBucket.Arn}/established/*"}
               - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
               - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${ScoreLogs.Arn}:*"}
 
@@ -1387,6 +1492,93 @@ Resources:
               - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
               - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${GuardDutyLogs.Arn}:*"}
 
+  # ---- the fast lane (optional, design section 19). Least privilege: it reads the policy and the halt flag, the established list, the never-block set,
+  # the block set and the enforce group; it can write ONE thing in WAF, the block set, and nothing else. No rule, no web ACL, no model.
+  FastLaneRole:
+    Type: AWS::IAM::Role
+    Condition: FastLaneOn
+    Properties:
+      RoleName: !Sub "${Prefix}-fast"
+      AssumeRolePolicyDocument: {Version: "2012-10-17", Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}]}
+      Policies:
+        - PolicyName: fast
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: WriteTheBlockSetOnly
+                Effect: Allow
+                Action: "wafv2:UpdateIPSet"
+                Resource: !Sub ["arn:${AWS::Partition}:wafv2:${AWS::Region}:${AWS::AccountId}:${ArnScopePart}/ipset/${Prefix}-block/*", {ArnScopePart: !FindInMap [ScopeMap, !Ref Scope, Arn]}]
+              - Sid: ReadTheBlockSetAndTheNeverBlockSet
+                Effect: Allow
+                Action: "wafv2:GetIPSet"
+                Resource:
+                  - !Sub ["arn:${AWS::Partition}:wafv2:${AWS::Region}:${AWS::AccountId}:${ArnScopePart}/ipset/${Prefix}-block/*", {ArnScopePart: !FindInMap [ScopeMap, !Ref Scope, Arn]}]
+                  - !Sub ["arn:${AWS::Partition}:wafv2:${AWS::Region}:${AWS::AccountId}:${ArnScopePart}/ipset/${Prefix}-never-block/*", {ArnScopePart: !FindInMap [ScopeMap, !Ref Scope, Arn]}]
+              - Sid: ReadTheEnforceGroupToSeeTheBlockRule
+                Effect: Allow
+                Action: "wafv2:GetRuleGroup"
+                Resource: !Sub ["arn:${AWS::Partition}:wafv2:${AWS::Region}:${AWS::AccountId}:${ArnScopePart}/rulegroup/${Prefix}-enforce/*", {ArnScopePart: !FindInMap [ScopeMap, !Ref Scope, Arn]}]
+              - Sid: NeverTheCustomersObjects
+                Effect: Deny
+                Action:
+                  - "wafv2:UpdateWebACL"
+                  - "wafv2:DeleteWebACL"
+                  - "wafv2:CreateWebACL"
+                  - "wafv2:AssociateWebACL"
+                  - "wafv2:DisassociateWebACL"
+                  - "wafv2:CreateRuleGroup"
+                  - "wafv2:UpdateRuleGroup"
+                  - "wafv2:DeleteRuleGroup"
+                  - "wafv2:CreateIPSet"
+                  - "wafv2:DeleteIPSet"
+                  - "wafv2:PutPermissionPolicy"
+                  - "wafv2:PutLoggingConfiguration"
+                  - "wafv2:DeleteLoggingConfiguration"
+                  - "network-firewall:*"
+                  - "ec2:*"
+                  - "iam:*"
+                  - "ssm:PutParameter"
+                  - "bedrock:*"
+                Resource: "*"
+              - {Sid: ReadPolicyAndHaltFlag, Effect: Allow, Action: "ssm:GetParameter", Resource: [!Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy", !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/halt"]}
+              - {Sid: ReadEstablishedClients, Effect: Allow, Action: "s3:GetObject", Resource: !Sub "${WorkBucket.Arn}/established/*"}
+              - {Sid: WriteSnapshots, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${SnapshotBucket.Arn}/snapshots/*"}
+              - {Sid: WriteAlertsAndLastWrite, Effect: Allow, Action: "s3:PutObject", Resource: [!Sub "${WorkBucket.Arn}/findings/*", !Sub "${WorkBucket.Arn}/lastwrite/*"]}
+              - {Sid: LedgerRead, Effect: Allow, Action: "dynamodb:GetItem", Resource: !GetAtt LedgerTable.Arn, Condition: {"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["p-*", "resource-*"]}}}
+              - {Sid: LedgerWrite, Effect: Allow, Action: "dynamodb:PutItem", Resource: !GetAtt LedgerTable.Arn, Condition: {"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["p-*", "fast-seen-*", "fast-obs-*"]}}}
+              - {Sid: LedgerCounts, Effect: Allow, Action: "dynamodb:Query", Resource: !Sub "${LedgerTable.Arn}/index/state-index"}
+              - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
+              - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${FastLaneLogs.Arn}:*"}
+  # the two roles of the log tap: CloudWatch Logs may put records into the one Firehose stream; Firehose may write the one prefix of the log bucket
+  FastTapSubscriptionRole:
+    Type: AWS::IAM::Role
+    Condition: FastLaneOn
+    Properties:
+      RoleName: !Sub "${Prefix}-fast-tap-subscription"
+      AssumeRolePolicyDocument: {Version: "2012-10-17", Statement: [{Effect: Allow, Principal: {Service: logs.amazonaws.com}, Action: "sts:AssumeRole", Condition: {StringEquals: {"aws:SourceAccount": !Ref AWS::AccountId}}}]}
+      Policies:
+        - PolicyName: put-to-the-one-stream
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Sid: OneStreamOnly, Effect: Allow, Action: ["firehose:PutRecord", "firehose:PutRecordBatch"], Resource: !Sub "arn:${AWS::Partition}:firehose:${AWS::Region}:${AWS::AccountId}:deliverystream/${Prefix}-waf-tap"}
+              - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
+  FastTapRole:
+    Type: AWS::IAM::Role
+    Condition: FastLaneOn
+    Properties:
+      RoleName: !Sub "${Prefix}-fast-tap"
+      AssumeRolePolicyDocument: {Version: "2012-10-17", Statement: [{Effect: Allow, Principal: {Service: firehose.amazonaws.com}, Action: "sts:AssumeRole", Condition: {StringEquals: {"sts:ExternalId": !Ref AWS::AccountId}}}]}
+      Policies:
+        - PolicyName: write-the-log-bucket
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Sid: WriteLogsAndErrors, Effect: Allow, Action: ["s3:PutObject", "s3:AbortMultipartUpload"], Resource: [!Sub "${LogBucket.Arn}/AWSLogs/${AWS::AccountId}/WAFLogs/*", !Sub "${LogBucket.Arn}/firehose-errors/*"]}
+              - {Sid: BucketLocation, Effect: Allow, Action: ["s3:GetBucketLocation", "s3:ListBucket", "s3:ListBucketMultipartUploads"], Resource: !GetAtt LogBucket.Arn}
+              - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
+
   ReportRole:
     Type: AWS::IAM::Role
     Properties:
@@ -1775,6 +1967,16 @@ Resources:
             Queue: !GetAtt GuardDutyQueue.Arn
             BatchSize: 10
 
+  FastLaneFunction:
+    Type: AWS::Serverless::Function
+    Condition: FastLaneOn
+    Properties:
+      FunctionName: !Sub "${Prefix}-fast"
+      Handler: reflex.handlers.fast_handler
+      Role: !GetAtt FastLaneRole.Arn
+      Timeout: 30
+      LoggingConfig: {LogGroup: !Ref FastLaneLogs}
+
   ReportFunction:
     Type: AWS::Serverless::Function
     Properties:
@@ -1954,6 +2156,22 @@ Resources:
       Namespace: AWS/Lambda
       MetricName: Errors
       Dimensions: [{Name: FunctionName, Value: !Ref BreakerFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  FastLaneErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: FastLaneOn
+    Properties:
+      AlarmName: !Sub "${Prefix}-fast-errors"
+      AlarmDescription: A fast lane run failed. The slow lane is unaffected; the trigger it missed is seen by the slow lane's next run.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref FastLaneFunction}]
       Statistic: Sum
       Period: 300
       EvaluationPeriods: 1
@@ -2304,6 +2522,10 @@ Outputs:
     Condition: UseNfw
     Description: Attach BOTH groups to your own firewall policy by hand (stateful rule group references). REFLEX never edits your firewall or policy.
     Value: !Sub "${NfwAlertGroup.RuleGroupArn} ${NfwDropGroup.RuleGroupArn}"
+  FastLaneLogGroup:
+    Condition: FastLaneOn
+    Value: !Ref FastLogGroup
+    Description: The fast lane's log group. The test web ACL logs here when FastLane is true; for your own web ACL set its one logging destination to this group (the slow lane keeps being fed through the Firehose tap).
   ApprovalLinkBaseUrl:
     Condition: ApprovalLink
     Value: !Sub "https://${LinkApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/prod"

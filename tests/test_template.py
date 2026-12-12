@@ -21,10 +21,12 @@ ALLOWED_TYPES = {
     "AWS::WAFv2::WebACL", "AWS::WAFv2::LoggingConfiguration", "AWS::EC2::FlowLog", "AWS::SNS::Topic",
     "AWS::SNS::Subscription", "AWS::SQS::Queue", "AWS::SQS::QueuePolicy", "AWS::Logs::LogGroup",
     "AWS::SNS::TopicPolicy", "AWS::Lambda::Permission", "AWS::CloudWatch::Alarm", "AWS::Events::Rule", "AWS::Serverless::LayerVersion", "AWS::IAM::ManagedPolicy",
-    "AWS::Serverless::Api", "AWS::WAFv2::WebACLAssociation", "AWS::NetworkFirewall::RuleGroup", "AWS::SecretsManager::Secret"}   # the last two only behind ApprovalLink (mode B)
+    "AWS::Serverless::Api", "AWS::WAFv2::WebACLAssociation", "AWS::NetworkFirewall::RuleGroup", "AWS::SecretsManager::Secret",
+    "AWS::Logs::SubscriptionFilter", "AWS::Logs::ResourcePolicy", "AWS::KinesisFirehose::DeliveryStream"}   # the last three only behind FastLane (the fast lane, 0.3.0)   # the last two only behind ApprovalLink (mode B)
 
 ROLES = {k: v for k, v in R.items() if v["Type"] == "AWS::IAM::Role"}
 PEOPLE_ROLES = {"ApproverRole"}         # for people, not for a function
+SERVICE_ROLES = {"FastTapRole", "FastTapSubscriptionRole"}   # assumed by a service (Firehose, CloudWatch Logs) for the fast lane's log tap, not by a function
 
 # What each role may do, by action. (Design section 8, plus the plain reads and writes the
 # pipeline needs on its own buckets, tables and queue; the design's table leaves those out.)
@@ -51,6 +53,9 @@ EXPECTED_ACTIONS = {
     "SplunkRole": {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility", "secretsmanager:GetSecretValue", "logs:CreateLogStream", "logs:PutLogEvents"},
     "ElasticRole": {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility", "secretsmanager:GetSecretValue", "logs:CreateLogStream", "logs:PutLogEvents"},
     "TeamsRole": {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility", "secretsmanager:GetSecretValue", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "FastLaneRole": {"ssm:GetParameter", "s3:GetObject", "s3:PutObject", "wafv2:GetIPSet", "wafv2:UpdateIPSet", "wafv2:GetRuleGroup", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "FastTapSubscriptionRole": {"firehose:PutRecord", "firehose:PutRecordBatch"},
+    "FastTapRole": {"s3:PutObject", "s3:AbortMultipartUpload", "s3:GetBucketLocation", "s3:ListBucket", "s3:ListBucketMultipartUploads"},
     "DeliverRole": {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility", "secretsmanager:GetSecretValue", "logs:CreateLogStream", "logs:PutLogEvents"},
 }
 
@@ -176,12 +181,12 @@ def test_only_the_apply_role_can_write_a_firewall_object():
             if st["Effect"] == "Allow":
                 acts |= set(cfn.as_list(st["Action"]))
         writes = {a for a in acts if a.startswith("wafv2:") and a.split(":")[1].startswith(("Update", "Create", "Delete", "Put", "Associate"))}
-        assert writes == (set() if role not in WRITERS else {"wafv2:UpdateRuleGroup", "wafv2:UpdateIPSet"}), role
+        assert writes == (set() if role not in WRITERS else {"wafv2:UpdateRuleGroup", "wafv2:UpdateIPSet"} if role != "FastLaneRole" else {"wafv2:UpdateIPSet"}), role
     # nobody else can even read the rule group; the validator reads only the never-block set
     assert EXPECTED_ACTIONS["ValidateRole"] & {"wafv2:GetRuleGroup"} == set()
 
 
-WRITERS = {"ApplyRole", "KillRole"}      # the only roles that may write a firewall object
+WRITERS = {"ApplyRole", "KillRole", "FastLaneRole"}      # the only roles that may write a firewall object; the fast lane's can update the block set and nothing else
 
 
 def design_apply_role():
@@ -339,8 +344,8 @@ def test_functions_have_their_own_role_and_no_inbound_door():
     """With the defaults nothing in the stack listens for a connection from outside; the one door (approval mode B) exists only behind its condition."""
     fns = {k: v for k, v in R.items() if v["Type"] == "AWS::Serverless::Function"}
     roles = [v["Properties"]["Role"]["Fn::GetAtt"][0] for v in fns.values()]
-    assert len(roles) == len(set(roles)) == len(ROLES) - len(PEOPLE_ROLES)      # one role per function; the people's role has none
-    assert {v["Properties"]["Role"]["Fn::GetAtt"][0] for v in fns.values()} == set(ROLES) - PEOPLE_ROLES
+    assert len(roles) == len(set(roles)) == len(ROLES) - len(PEOPLE_ROLES) - len(SERVICE_ROLES)      # one role per function; the people's role and the log tap's two have none
+    assert {v["Properties"]["Role"]["Fn::GetAtt"][0] for v in fns.values()} == set(ROLES) - PEOPLE_ROLES - SERVICE_ROLES
     for k, v in fns.items():
         assert v["Properties"]["Handler"].startswith("reflex.handlers.")
         assert callable(getattr(handlers, v["Properties"]["Handler"].split(".")[-1])), k
@@ -388,3 +393,85 @@ def test_the_rule_group_is_not_wired_to_a_customer_acl_by_the_agent():
     # the template creates only a test ACL (optional); the Outputs tell the customer to attach by hand
     assert {k for k, v in R.items() if v["Type"] == "AWS::WAFv2::WebACL"} == {"TestWebAcl", "LinkWebAcl"}      # the second is mode B's own, behind its condition
     assert "by hand" in T["Outputs"]["ShadowRuleGroupArn"]["Description"]
+
+
+# ---- the fast lane (0.3.0) -----------------------------------------------------------------------------------------
+def design_fast_role():
+    text = (ROOT / "docs" / "design.md").read_text()
+    i = text.index("### The fast lane role's permissions")
+    return json.loads(re.search(r"```json\n(.*?)\n```", text[i:], re.S).group(1))["Statement"]
+
+
+def test_fast_lane_role_matches_design_section_8():
+    ours = {s["Sid"]: s for s in cfn.role_statements(T, "FastLaneRole") if "Sid" in s}
+    seen = set()
+    for d in design_fast_role():
+        o = ours[d["Sid"]]
+        seen.add(d["Sid"])
+        assert o["Effect"] == d["Effect"]
+        assert cfn.as_list(o["Action"]) == cfn.as_list(d["Action"]), d["Sid"]
+        assert cfn.as_list(o["Resource"]) == cfn.as_list(d["Resource"]), d["Sid"]
+    assert seen == {"WriteTheBlockSetOnly", "ReadTheBlockSetAndTheNeverBlockSet", "ReadTheEnforceGroupToSeeTheBlockRule", "NeverTheCustomersObjects"}
+    assert {s["Sid"] for s in ours.values()} - seen == {"ReadPolicyAndHaltFlag", "ReadEstablishedClients", "WriteSnapshots", "WriteAlertsAndLastWrite", "LedgerRead",
+                                                          "LedgerWrite", "LedgerCounts", "NeverInvokeApprove", "OwnLogs"}
+
+
+@pytest.mark.parametrize("action,resource,expected", [
+    ("wafv2:UpdateIPSet", W + "ipset/example-fw-block/abc", True),
+    ("wafv2:UpdateIPSet", W + "ipset/example-fw-watch/abc", False),
+    ("wafv2:UpdateIPSet", W + "ipset/example-fw-never-block/abc", False),         # it can read the customer's list and never change it
+    ("wafv2:UpdateIPSet", W + "ipset/example-fw-block-evil/abc", False),
+    ("wafv2:GetIPSet", W + "ipset/example-fw-never-block/abc", True),
+    ("wafv2:GetIPSet", W + "ipset/example-fw-watch/abc", False),
+    ("wafv2:GetRuleGroup", W + "rulegroup/example-fw-enforce/abc", True),
+    ("wafv2:GetRuleGroup", W + "rulegroup/example-fw-shadow/abc", False),
+    ("wafv2:UpdateRuleGroup", W + "rulegroup/example-fw-enforce/abc", False),     # it can write no rule
+    ("wafv2:UpdateRuleGroup", W + "rulegroup/example-fw-shadow/abc", False),
+    ("wafv2:UpdateWebACL", W + "webacl/customer-acl/abc", False),
+    ("wafv2:DeleteIPSet", W + "ipset/example-fw-block/abc", False),
+    ("ssm:PutParameter", "arn:aws:ssm:us-east-1:111122223333:parameter/example-fw/halt", False),
+    ("ssm:PutParameter", "arn:aws:ssm:us-east-1:111122223333:parameter/example-fw/policy", False),
+    ("ssm:GetParameter", "arn:aws:ssm:us-east-1:111122223333:parameter/example-fw/halt", True),
+    ("ec2:CreateNetworkAclEntry", "*", False), ("network-firewall:UpdateRuleGroup", "*", False), ("bedrock:InvokeModel", "*", False), ("iam:PassRole", "*", False),
+    ("lambda:InvokeFunction", "arn:aws:lambda:us-east-1:111122223333:function:example-fw-approve", False),
+])
+def test_fast_lane_role_is_fenced(action, resource, expected):
+    assert allows("FastLaneRole", action, resource) is expected
+
+
+def test_fast_lane_ledger_access_is_by_partition_key():
+    st = {s["Sid"]: s for s in cfn.role_statements(T, "FastLaneRole")}
+    assert st["LedgerRead"]["Condition"]["ForAllValues:StringLike"]["dynamodb:LeadingKeys"] == ["p-*", "resource-*"]
+    assert st["LedgerWrite"]["Condition"]["ForAllValues:StringLike"]["dynamodb:LeadingKeys"] == ["p-*", "fast-seen-*", "fast-obs-*"]
+
+
+def test_the_fast_lane_is_off_by_default_and_everything_of_it_is_behind_one_switch():
+    assert T["Parameters"]["FastLane"]["Default"] == "false"
+    assert not cfn.condition("FastLaneOn", T, cfn.defaults(T)) and cfn.condition("FastLaneOn", T, cfn.params_on(T))
+    mine = {k for k, v in R.items() if k.startswith("Fast")}
+    assert {"FastLogGroup", "FastLogGroupPolicy", "FastTrigger", "FastTap", "FastTapStream", "FastLanePermissionLogs", "FastGuardDutyRule", "FastLanePermissionEvents",
+            "FastLaneRole", "FastTapSubscriptionRole", "FastTapRole", "FastLaneFunction", "FastLaneErrorsAlarm", "FastLaneLogs"} <= mine
+    assert all(R[k].get("Condition") == "FastLaneOn" for k in mine)
+    assert json.loads(T["Parameters"]["PolicyDocument"]["Default"]).get("fast_lane") is None          # the policy's own switch is off too (default `off`)
+    assert R["TestWebAclLogging"]["Properties"]["LogDestinationConfigs"][0]["Fn::If"][0] == "FastLaneOn"        # S3 as before when it is off
+
+
+def test_the_fast_lanes_filters_and_tap_say_what_the_design_says():
+    from reflex import rulebuilder as rb
+    f = R["FastTrigger"]["Properties"]
+    assert rb.LABEL_DECOY in f["FilterPattern"] and rb.LABEL_HONEY in f["FilterPattern"]           # only labelled records reach the function
+    assert R["FastTap"]["Properties"]["FilterPattern"] == ""                                       # every record goes to the tap that feeds the slow lane
+    g = R["FastLogGroup"]["Properties"]
+    assert g["LogGroupName"] == {"Fn::Sub": "aws-waf-logs-${Prefix}-fast"}                         # WAF requires the aws-waf-logs- prefix
+    s3 = R["FastTapStream"]["Properties"]["ExtendedS3DestinationConfiguration"]
+    prefix = cfn.resolve(s3["Prefix"], T)
+    assert prefix.startswith("AWSLogs/111122223333/WAFLogs/") and "/WAFLogs/" in prefix           # the slow lane lists AWSLogs/ and reads keys that contain /WAFLogs/
+    assert s3["CompressionFormat"] == "GZIP"
+    kinds = [p["Type"] for p in s3["ProcessingConfiguration"]["Processors"]]
+    assert kinds == ["Decompression", "CloudWatchLogProcessing", "AppendDelimiterToRecord"]       # one WAF record a line, as the slow lane's reader expects
+    rule = R["FastGuardDutyRule"]["Properties"]["EventPattern"]
+    assert rule["detail"]["severity"] == [{"numeric": [">=", 7]}]
+    fn = R["FastLaneFunction"]["Properties"]
+    assert fn["Handler"] == "reflex.handlers.fast_handler" and not fn.get("Events")
+    tap = {s["Sid"]: s for s in cfn.role_statements(T, "FastTapRole")}
+    assert cfn.as_list(tap["WriteLogsAndErrors"]["Resource"])[0].startswith("<LogBucket.Arn>/AWSLogs/111122223333/WAFLogs/")
