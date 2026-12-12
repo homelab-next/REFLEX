@@ -1,0 +1,128 @@
+"""VALIDATE: nothing malformed or out of bounds becomes a rule. Fixed code only.
+The evidence check looks the evidence up in the summary itself; no count claimed by a
+proposal is trusted."""
+import re
+from dataclasses import dataclass, field
+
+from . import contracts, untrusted
+from .rulebuilder import RULE_WCU_ESTIMATE
+from .scoring import established_clients
+
+PATH_RE = re.compile(r"^/[\x21-\x7e]{1,199}$")
+
+
+@dataclass
+class Context:
+    policy: dict
+    summary: dict
+    never_block: list = field(default_factory=list)      # extra entries read from the IP set
+    stored_records: list = None                           # parsed records for the decoy pre-check
+    existing_decoys: set = field(default_factory=set)
+    existing_watch: set = field(default_factory=set)
+    wcu_used: int = 0
+    wcu_capacity: int = 100
+
+
+def _exempt(ctx):
+    p = ctx.policy
+    return list(p["never_block"]) + list(ctx.never_block) + list(p["proxy_list"])
+
+
+def _check_address(f, p, ctx, v):
+    net = untrusted.parse_network(f["address"])
+    if net is None:
+        v.append("address does not parse")
+        return None
+    if net.version != 4:
+        v.append("IPv6 is not handled in this slice")
+        return None
+    if net.prefixlen < ctx.policy["widest_range_v4_prefix"]:
+        v.append("range is wider than the policy allows")
+    if untrusted.is_special_address(net):
+        v.append("private, loopback, link-local or reserved address")
+    if untrusted.overlaps_any(net, _exempt(ctx)):
+        v.append("overlaps the never-block or proxy list")
+    return net
+
+
+def _evidence_for_address(p, net, ctx):
+    floor = ctx.policy["thresholds"]["evidence_floor_requests"]
+    s = ctx.summary
+    rows = {(r["table"], r["key"]) for r in p["evidence"]}
+    ip = str(net.network_address)
+    if ("addresses", ip) in rows:
+        if any(a["ip"] == ip and a["requests"] >= floor for a in s["addresses"]):
+            return True
+    confirmed = set(ctx.policy["decoy_paths"]["confirmed"])
+    for t, k in rows:
+        if t == "decoy_hits":
+            for h in s["decoy_hits"]:
+                if k == f"{h['ip']} {h['path']}" and h["ip"] == ip and h["path"] in confirmed:
+                    return True
+    return False
+
+
+def validate_one(p, ctx):
+    errs = contracts.check_proposal(p)
+    if errs:
+        return ["schema: " + e for e in errs]
+    v = []
+    if p["kind"] not in contracts.SLICE_KINDS:
+        return [f"kind {p['kind']} is not available in this slice"]
+    if untrusted.clean_reason(p["reason"], contracts.MAX_REASON) != p["reason"]:
+        v.append("reason contains links, markup or control characters")
+    f = p["fields"]
+    if p["kind"] == "watch_address":
+        net = _check_address(f, p, ctx, v)
+        if net is not None:
+            if not _evidence_for_address(p, net, ctx):
+                v.append("evidence check: the address is not in the summary at or above the floor")
+            if str(net) in ctx.existing_watch:
+                v.append("already in the watch set")
+            elif len(ctx.existing_watch) >= ctx.policy["caps"]["watch_addresses_total"]:
+                v.append("cap: watch set is full")
+    elif p["kind"] == "decoy_path":
+        path = f["path"]
+        pol = ctx.policy
+        if not PATH_RE.match(path) or path == "/":
+            v.append("decoy path must be printable, without spaces, and not the root")
+        if path not in pol["decoy_paths"]["confirmed"]:
+            v.append("path is not on the customer-confirmed decoy list")
+        if any(path == q or path.startswith(q.rstrip("/") + "/") for q in pol["protected_paths"]):
+            v.append("path is under a protected path")
+        if not any(h["path"] == path and h["requests"] >= 1 for h in ctx.summary["decoy_hits"]):
+            v.append("evidence check: the path is not in the summary's decoy hits")
+        if ctx.stored_records is not None:
+            est = established_clients(ctx.stored_records, pol["scoring"]["established_days"])
+            if any(r["uri"] == path and r["ip"] in est for r in ctx.stored_records):
+                v.append("pre-check: an established client has requested this path")
+        if path in ctx.existing_decoys:
+            v.append("already in the shadow group")
+        elif len(ctx.existing_decoys) >= pol["caps"]["shadow_decoys_total"]:
+            v.append("cap: shadow decoy rules are at the limit")
+        if ctx.wcu_used + RULE_WCU_ESTIMATE["decoy"] > ctx.wcu_capacity:
+            v.append("capacity: the rule group has no room (estimate)")
+    return v
+
+
+def validate_batch(proposals, ctx):
+    """Returns a verdict per proposal. A flood past proposals_per_run is itself reported."""
+    cap = ctx.policy["caps"]["proposals_per_run"]
+    verdicts, accepted, seen = [], 0, set()
+    for p in proposals:
+        pid = p.get("id") if isinstance(p, dict) else None
+        reasons = validate_one(p, ctx) if isinstance(p, dict) else ["proposal is not an object"]
+        if not reasons and pid in seen:
+            reasons = ["duplicate in this run"]
+        if not reasons and accepted >= cap:
+            reasons = ["cap: proposals per run exceeded"]
+        if not reasons:
+            accepted += 1
+            seen.add(pid)
+            if p["kind"] == "decoy_path":
+                ctx.existing_decoys.add(p["fields"]["path"])
+                ctx.wcu_used += RULE_WCU_ESTIMATE["decoy"]
+            else:
+                ctx.existing_watch.add(str(untrusted.parse_network(p["fields"]["address"])))
+        verdicts.append({"proposal_id": pid, "ok": not reasons, "reasons": reasons})
+    return verdicts
