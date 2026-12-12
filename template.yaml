@@ -1,0 +1,664 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >-
+  REFLEX first slice. Watches WAF logs and VPC Flow Logs, proposes rules, and writes them
+  only into a Count-only shadow rule group and a watch IP set. It blocks nothing: there is
+  no enforce group, no block IP set, no network firewall or NACL change. Never deployed.
+
+Parameters:
+  Prefix:
+    Type: String
+    Default: example-fw
+    AllowedPattern: "^[a-z][a-z0-9-]{2,19}$"
+    Description: Name prefix for every resource this stack creates.
+  Scope:
+    Type: String
+    Default: REGIONAL
+    AllowedValues: [REGIONAL, CLOUDFRONT]
+    Description: CLOUDFRONT only in us-east-1. One install per scope.
+  ShadowCapacity:
+    Type: Number
+    Default: 100
+    MinValue: 10
+    MaxValue: 1500
+    Description: WCU of the shadow rule group; fixed when it is created.
+  PolicyDocument:
+    Type: String
+    Default: '{"version":1,"mode":"observe","model":"off"}'
+    Description: The policy document (JSON). The agent can read it and cannot change it.
+  CreateTestWebAcl:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Create a test web ACL that refers to the shadow group with the override forced to Count.
+  TestVpcId:
+    Type: String
+    Default: ""
+    Description: Optional. A VPC to switch flow logs on for (a test VPC).
+  WebhookSecretArn:
+    Type: String
+    Default: ""
+    Description: 'Optional. ARN of a Secrets Manager secret holding {"url": "https://...", "secret": "..."}. Empty means no webhook.'
+  RetentionDays:
+    Type: Number
+    Default: 90
+    MinValue: 1
+    Description: Days to keep logs, work files and the archive.
+
+Mappings:
+  ScopeMap:
+    REGIONAL: {Arn: regional}
+    CLOUDFRONT: {Arn: global}
+
+Conditions:
+  CreateTestAcl: !Equals [!Ref CreateTestWebAcl, "true"]
+  HasVpc: !Not [!Equals [!Ref TestVpcId, ""]]
+  HasWebhook: !Not [!Equals [!Ref WebhookSecretArn, ""]]
+
+Globals:
+  Function:
+    Runtime: python3.13
+    CodeUri: src/
+    Timeout: 120
+    MemorySize: 512
+    ReservedConcurrentExecutions: 1
+    Environment:
+      Variables:
+        PREFIX: !Ref Prefix
+        ACCOUNT_ID: !Ref AWS::AccountId
+        WAF_SCOPE: !Ref Scope
+        LOG_BUCKET: !Ref LogBucket
+        WORK_BUCKET: !Ref WorkBucket
+        SNAPSHOT_BUCKET: !Ref SnapshotBucket
+        ARCHIVE_BUCKET: !Ref ArchiveBucket
+        LEDGER_TABLE: !Ref LedgerTable
+        FIRST_SEEN_TABLE: !Ref FirstSeenTable
+        POLICY_PARAM: !Sub "/${Prefix}/policy"
+        SHADOW_GROUP_ARN: !GetAtt ShadowRuleGroup.Arn
+        WATCH_SET_ARN: !GetAtt WatchIpSet.Arn
+        NEVER_BLOCK_ARN: !GetAtt NeverBlockIpSet.Arn
+        TOPIC_ARN: !Ref EventsTopic
+        SHADOW_CAPACITY: !Ref ShadowCapacity
+
+Resources:
+  # ---------------------------------------------------------------- buckets
+  LogBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "aws-waf-logs-${Prefix}-${AWS::AccountId}"
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      LifecycleConfiguration:
+        Rules:
+          - {Id: expire, Status: Enabled, ExpirationInDays: !Ref RetentionDays}
+  LogBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref LogBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: TlsOnly
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt LogBucket.Arn, !Sub "${LogBucket.Arn}/*"]
+            Condition: {Bool: {"aws:SecureTransport": "false"}}
+          - Sid: LogDeliveryWrite
+            Effect: Allow
+            Principal: {Service: delivery.logs.amazonaws.com}
+            Action: "s3:PutObject"
+            Resource: !Sub "${LogBucket.Arn}/AWSLogs/${AWS::AccountId}/*"
+            Condition:
+              StringEquals: {"aws:SourceAccount": !Ref AWS::AccountId, "s3:x-amz-acl": bucket-owner-full-control}
+          - Sid: LogDeliveryAcl
+            Effect: Allow
+            Principal: {Service: delivery.logs.amazonaws.com}
+            Action: "s3:GetBucketAcl"
+            Resource: !GetAtt LogBucket.Arn
+            Condition: {StringEquals: {"aws:SourceAccount": !Ref AWS::AccountId}}
+
+  WorkBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${Prefix}-work-${AWS::AccountId}"
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      LifecycleConfiguration:
+        Rules:
+          - {Id: expire, Status: Enabled, ExpirationInDays: !Ref RetentionDays}
+  WorkBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref WorkBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: TlsOnly
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt WorkBucket.Arn, !Sub "${WorkBucket.Arn}/*"]
+            Condition: {Bool: {"aws:SecureTransport": "false"}}
+
+  SnapshotBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${Prefix}-snapshots-${AWS::AccountId}"
+      VersioningConfiguration: {Status: Enabled}
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+  SnapshotBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SnapshotBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: TlsOnly
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt SnapshotBucket.Arn, !Sub "${SnapshotBucket.Arn}/*"]
+            Condition: {Bool: {"aws:SecureTransport": "false"}}
+
+  ArchiveBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${Prefix}-archive-${AWS::AccountId}"
+      VersioningConfiguration: {Status: Enabled}
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      LifecycleConfiguration:
+        Rules:
+          - {Id: expire, Status: Enabled, ExpirationInDays: !Ref RetentionDays, NoncurrentVersionExpiration: {NoncurrentDays: 7}}
+  ArchiveBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ArchiveBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: TlsOnly
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt ArchiveBucket.Arn, !Sub "${ArchiveBucket.Arn}/*"]
+            Condition: {Bool: {"aws:SecureTransport": "false"}}
+
+  # ----------------------------------------------------------------- tables
+  LedgerTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${Prefix}-ledger"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: pk, AttributeType: S}
+        - {AttributeName: sk, AttributeType: S}
+        - {AttributeName: gsi_state, AttributeType: S}
+        - {AttributeName: updated, AttributeType: S}
+      KeySchema:
+        - {AttributeName: pk, KeyType: HASH}
+        - {AttributeName: sk, KeyType: RANGE}
+      GlobalSecondaryIndexes:
+        - IndexName: state-index
+          KeySchema:
+            - {AttributeName: gsi_state, KeyType: HASH}
+            - {AttributeName: updated, KeyType: RANGE}
+          Projection: {ProjectionType: ALL}
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
+      SSESpecification: {SSEEnabled: true}
+  FirstSeenTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${Prefix}-first-seen"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: pk, AttributeType: S}
+        - {AttributeName: sk, AttributeType: S}
+      KeySchema:
+        - {AttributeName: pk, KeyType: HASH}
+        - {AttributeName: sk, KeyType: RANGE}
+      TimeToLiveSpecification: {AttributeName: ttl, Enabled: true}
+      SSESpecification: {SSEEnabled: true}
+
+  PolicyParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/${Prefix}/policy"
+      Type: String
+      Value: !Ref PolicyDocument
+      Description: REFLEX policy document. Read-only to the agent.
+
+  # --------------------------------------------------------------- WAF objects
+  WatchIpSet:
+    Type: AWS::WAFv2::IPSet
+    Properties:
+      Name: !Sub "${Prefix}-watch"
+      Scope: !Ref Scope
+      IPAddressVersion: IPV4
+      Addresses: []
+  NeverBlockIpSet:
+    Type: AWS::WAFv2::IPSet
+    Properties:
+      Name: !Sub "${Prefix}-never-block"
+      Scope: !Ref Scope
+      IPAddressVersion: IPV4
+      Addresses: []
+      Description: The customer list. The agent can read it and cannot change it.
+  ShadowRuleGroup:
+    Type: AWS::WAFv2::RuleGroup
+    Properties:
+      Name: !Sub "${Prefix}-shadow"
+      Scope: !Ref Scope
+      Capacity: !Ref ShadowCapacity
+      VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: !Sub "${Prefix}-shadow"}
+      Rules:
+        - Name: reflex-watch-set
+          Priority: 0
+          Action: {Count: {}}
+          VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: reflex-watch-set}
+          Statement:
+            AndStatement:
+              Statements:
+                - IPSetReferenceStatement: {Arn: !GetAtt WatchIpSet.Arn}
+                - NotStatement:
+                    Statement:
+                      IPSetReferenceStatement: {Arn: !GetAtt NeverBlockIpSet.Arn}
+  TestWebAcl:
+    Type: AWS::WAFv2::WebACL
+    Condition: CreateTestAcl
+    Properties:
+      Name: !Sub "${Prefix}-test"
+      Scope: !Ref Scope
+      DefaultAction: {Allow: {}}
+      VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: !Sub "${Prefix}-test"}
+      Rules:
+        - Name: reflex-shadow-group
+          Priority: 0
+          OverrideAction: {Count: {}}
+          VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: reflex-shadow-group}
+          Statement:
+            RuleGroupReferenceStatement: {Arn: !GetAtt ShadowRuleGroup.Arn}
+  TestWebAclLogging:
+    Type: AWS::WAFv2::LoggingConfiguration
+    Condition: CreateTestAcl
+    Properties:
+      ResourceArn: !GetAtt TestWebAcl.Arn
+      LogDestinationConfigs: [!GetAtt LogBucket.Arn]
+
+  # -------------------------------------------------------------- flow logs
+  TestVpcFlowLog:
+    Type: AWS::EC2::FlowLog
+    Condition: HasVpc
+    Properties:
+      ResourceId: !Ref TestVpcId
+      ResourceType: VPC
+      TrafficType: ALL
+      LogDestinationType: s3
+      LogDestination: !GetAtt LogBucket.Arn
+      MaxAggregationInterval: 60
+      LogFormat: "${version} ${account-id} ${interface-id} ${srcaddr} ${dstaddr} ${srcport} ${dstport} ${protocol} ${packets} ${bytes} ${start} ${end} ${action} ${log-status} ${instance-id} ${flow-direction} ${tcp-flags} ${pkt-srcaddr} ${pkt-dstaddr}"
+
+  # ----------------------------------------------------------- fan-out and queues
+  EventsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${Prefix}-events"
+  WebhookDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Condition: HasWebhook
+    Properties:
+      QueueName: !Sub "${Prefix}-webhook-dlq"
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+  WebhookQueue:
+    Type: AWS::SQS::Queue
+    Condition: HasWebhook
+    Properties:
+      QueueName: !Sub "${Prefix}-webhook"
+      VisibilityTimeout: 180
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt WebhookDeadLetterQueue.Arn
+        maxReceiveCount: 5
+  WebhookQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Condition: HasWebhook
+    Properties:
+      Queues: [!Ref WebhookQueue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: sns.amazonaws.com}
+            Action: "sqs:SendMessage"
+            Resource: !GetAtt WebhookQueue.Arn
+            Condition: {ArnEquals: {"aws:SourceArn": !Ref EventsTopic}}
+  WebhookSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasWebhook
+    Properties:
+      TopicArn: !Ref EventsTopic
+      Protocol: sqs
+      Endpoint: !GetAtt WebhookQueue.Arn
+
+  # ------------------------------------------------------------------- log groups
+  SummariseLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-summarise", RetentionInDays: 30}}
+  FirstSeenLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-first-seen", RetentionInDays: 30}}
+  ProposeLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-propose", RetentionInDays: 30}}
+  ValidateLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-validate", RetentionInDays: 30}}
+  ScoreLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-score", RetentionInDays: 30}}
+  ApplyLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-apply", RetentionInDays: 30}}
+  NormaliseLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-normalise", RetentionInDays: 30}}
+  DeliverLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-deliver", RetentionInDays: 30}}
+
+  # ------------------------------------------------------------------------ roles
+  SummariseRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Prefix}-summarise"
+      AssumeRolePolicyDocument: {Version: "2012-10-17", Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}]}
+      Policies:
+        - PolicyName: summarise
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Sid: ReadLogs, Effect: Allow, Action: "s3:GetObject", Resource: !Sub "${LogBucket.Arn}/AWSLogs/*"}
+              - {Sid: ListLogs, Effect: Allow, Action: "s3:ListBucket", Resource: !GetAtt LogBucket.Arn}
+              - {Sid: WriteSummaries, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/summaries/*"}
+              - {Sid: ReadPolicy, Effect: Allow, Action: "ssm:GetParameter", Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy"}
+              - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${SummariseLogs.Arn}:*"}
+
+  FirstSeenRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Prefix}-first-seen"
+      AssumeRolePolicyDocument: {Version: "2012-10-17", Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}]}
+      Policies:
+        - PolicyName: firstseen
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Sid: ReadFlowSummaries, Effect: Allow, Action: "s3:GetObject", Resource: !Sub "${WorkBucket.Arn}/summaries/flow/*"}
+              - {Sid: ListWork, Effect: Allow, Action: "s3:ListBucket", Resource: !GetAtt WorkBucket.Arn}
+              - {Sid: WriteFindings, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/findings/*"}
+              - {Sid: FirstSeenTable, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem"], Resource: !GetAtt FirstSeenTable.Arn}
+              - {Sid: ReadPolicy, Effect: Allow, Action: "ssm:GetParameter", Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy"}
+              - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${FirstSeenLogs.Arn}:*"}
+
+  ProposeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Prefix}-propose"
+      AssumeRolePolicyDocument: {Version: "2012-10-17", Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}]}
+      Policies:
+        - PolicyName: propose
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Sid: ReadWafSummaries, Effect: Allow, Action: "s3:GetObject", Resource: !Sub "${WorkBucket.Arn}/summaries/waf/*"}
+              - {Sid: ListWork, Effect: Allow, Action: "s3:ListBucket", Resource: !GetAtt WorkBucket.Arn}
+              - {Sid: WriteProposals, Effect: Allow, Action: "dynamodb:PutItem", Resource: !GetAtt LedgerTable.Arn}
+              - {Sid: ReadPolicy, Effect: Allow, Action: "ssm:GetParameter", Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy"}
+              - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${ProposeLogs.Arn}:*"}
+
+  ValidateRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Prefix}-validate"
+      AssumeRolePolicyDocument: {Version: "2012-10-17", Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}]}
+      Policies:
+        - PolicyName: validate
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Sid: ReadWafSummaries, Effect: Allow, Action: "s3:GetObject", Resource: !Sub "${WorkBucket.Arn}/summaries/waf/*"}
+              - {Sid: LedgerReadWrite, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query"], Resource: [!GetAtt LedgerTable.Arn, !Sub "${LedgerTable.Arn}/index/state-index"]}
+              - {Sid: ReadNeverBlock, Effect: Allow, Action: "wafv2:GetIPSet", Resource: !GetAtt NeverBlockIpSet.Arn}
+              - {Sid: ReadPolicy, Effect: Allow, Action: "ssm:GetParameter", Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy"}
+              - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${ValidateLogs.Arn}:*"}
+
+  ScoreRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Prefix}-score"
+      AssumeRolePolicyDocument: {Version: "2012-10-17", Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}]}
+      Policies:
+        - PolicyName: score
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Sid: ReadLogs, Effect: Allow, Action: "s3:GetObject", Resource: !Sub "${LogBucket.Arn}/AWSLogs/*"}
+              - {Sid: ListLogs, Effect: Allow, Action: "s3:ListBucket", Resource: !GetAtt LogBucket.Arn}
+              - {Sid: LedgerReadWrite, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query"], Resource: [!GetAtt LedgerTable.Arn, !Sub "${LedgerTable.Arn}/index/state-index"]}
+              - {Sid: ReadPolicy, Effect: Allow, Action: "ssm:GetParameter", Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy"}
+              - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${ScoreLogs.Arn}:*"}
+
+  ApplyRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Prefix}-apply"
+      AssumeRolePolicyDocument: {Version: "2012-10-17", Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}]}
+      Policies:
+        - PolicyName: apply
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: OwnWafRuleGroupsOnly
+                Effect: Allow
+                Action: ["wafv2:GetRuleGroup", "wafv2:UpdateRuleGroup"]
+                Resource:
+                  - !Sub ["arn:${AWS::Partition}:wafv2:${AWS::Region}:${AWS::AccountId}:${ArnScopePart}/rulegroup/${Prefix}-shadow/*", {ArnScopePart: !FindInMap [ScopeMap, !Ref Scope, Arn]}]
+              - Sid: OwnIpSetsOnly
+                Effect: Allow
+                Action: ["wafv2:GetIPSet", "wafv2:UpdateIPSet"]
+                Resource:
+                  - !Sub ["arn:${AWS::Partition}:wafv2:${AWS::Region}:${AWS::AccountId}:${ArnScopePart}/ipset/${Prefix}-watch/*", {ArnScopePart: !FindInMap [ScopeMap, !Ref Scope, Arn]}]
+              - Sid: ReadNeverBlock
+                Effect: Allow
+                Action: "wafv2:GetIPSet"
+                Resource: !Sub ["arn:${AWS::Partition}:wafv2:${AWS::Region}:${AWS::AccountId}:${ArnScopePart}/ipset/${Prefix}-never-block/*", {ArnScopePart: !FindInMap [ScopeMap, !Ref Scope, Arn]}]
+              - Sid: CapacityCheck
+                Effect: Allow
+                Action: "wafv2:CheckCapacity"
+                Resource: "*"
+              - Sid: NeverTheCustomersObjects
+                Effect: Deny
+                Action:
+                  - "wafv2:UpdateWebACL"
+                  - "wafv2:DeleteWebACL"
+                  - "wafv2:CreateWebACL"
+                  - "wafv2:AssociateWebACL"
+                  - "wafv2:DisassociateWebACL"
+                  - "wafv2:CreateRuleGroup"
+                  - "wafv2:DeleteRuleGroup"
+                  - "wafv2:CreateIPSet"
+                  - "wafv2:DeleteIPSet"
+                  - "wafv2:PutPermissionPolicy"
+                  - "wafv2:PutLoggingConfiguration"
+                  - "wafv2:DeleteLoggingConfiguration"
+                  - "network-firewall:UpdateFirewallPolicy"
+                  - "network-firewall:DeleteFirewallPolicy"
+                  - "network-firewall:AssociateFirewallPolicy"
+                  - "network-firewall:DeleteFirewall"
+                  - "network-firewall:CreateRuleGroup"
+                  - "network-firewall:DeleteRuleGroup"
+                  - "network-firewall:UpdateLoggingConfiguration"
+                  - "iam:*"
+                  - "ssm:PutParameter"
+                  - "bedrock:*"
+                Resource: "*"
+              - {Sid: WriteSnapshots, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${SnapshotBucket.Arn}/snapshots/*"}
+              - {Sid: LedgerReadWrite, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query"], Resource: [!GetAtt LedgerTable.Arn, !Sub "${LedgerTable.Arn}/index/state-index"]}
+              - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${ApplyLogs.Arn}:*"}
+
+  NormaliseRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Prefix}-normalise"
+      AssumeRolePolicyDocument: {Version: "2012-10-17", Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}]}
+      Policies:
+        - PolicyName: normalise
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Sid: ReadFindingsAndCursor, Effect: Allow, Action: "s3:GetObject", Resource: [!Sub "${WorkBucket.Arn}/findings/*", !Sub "${WorkBucket.Arn}/cursor/*"]}
+              - {Sid: ListWork, Effect: Allow, Action: "s3:ListBucket", Resource: !GetAtt WorkBucket.Arn}
+              - {Sid: WriteCursor, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/cursor/*"}
+              - {Sid: WriteArchive, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${ArchiveBucket.Arn}/events/*"}
+              - {Sid: ReadLedger, Effect: Allow, Action: "dynamodb:Query", Resource: !Sub "${LedgerTable.Arn}/index/state-index"}
+              - {Sid: FanOut, Effect: Allow, Action: "sns:Publish", Resource: !Ref EventsTopic}
+              - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${NormaliseLogs.Arn}:*"}
+
+  DeliverRole:
+    Type: AWS::IAM::Role
+    Condition: HasWebhook
+    Properties:
+      RoleName: !Sub "${Prefix}-deliver"
+      AssumeRolePolicyDocument: {Version: "2012-10-17", Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}]}
+      Policies:
+        - PolicyName: deliver
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Sid: OwnQueue, Effect: Allow, Action: ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility"], Resource: !GetAtt WebhookQueue.Arn}
+              - {Sid: OwnSecret, Effect: Allow, Action: "secretsmanager:GetSecretValue", Resource: !Ref WebhookSecretArn}
+              - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${DeliverLogs.Arn}:*"}
+
+  SummariseFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${Prefix}-summarise"
+      Handler: reflex.handlers.summarise_handler
+      Role: !GetAtt SummariseRole.Arn
+      LoggingConfig: {LogGroup: !Ref SummariseLogs}
+      Events:
+        Timer:
+          Type: Schedule
+          Properties:
+            Schedule: "cron(0/15 * * * ? *)"
+            Description: !Sub "${Prefix} summarise_handler (a plain chain of scheduled functions; each stage starts a minute after the last)"
+
+  FirstSeenFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${Prefix}-first-seen"
+      Handler: reflex.handlers.first_seen_handler
+      Role: !GetAtt FirstSeenRole.Arn
+      LoggingConfig: {LogGroup: !Ref FirstSeenLogs}
+      Events:
+        Timer:
+          Type: Schedule
+          Properties:
+            Schedule: "cron(1/15 * * * ? *)"
+            Description: !Sub "${Prefix} first_seen_handler (a plain chain of scheduled functions; each stage starts a minute after the last)"
+
+  ProposeFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${Prefix}-propose"
+      Handler: reflex.handlers.propose_handler
+      Role: !GetAtt ProposeRole.Arn
+      LoggingConfig: {LogGroup: !Ref ProposeLogs}
+      Events:
+        Timer:
+          Type: Schedule
+          Properties:
+            Schedule: "cron(2/15 * * * ? *)"
+            Description: !Sub "${Prefix} propose_handler (a plain chain of scheduled functions; each stage starts a minute after the last)"
+
+  ValidateFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${Prefix}-validate"
+      Handler: reflex.handlers.validate_handler
+      Role: !GetAtt ValidateRole.Arn
+      LoggingConfig: {LogGroup: !Ref ValidateLogs}
+      Events:
+        Timer:
+          Type: Schedule
+          Properties:
+            Schedule: "cron(3/15 * * * ? *)"
+            Description: !Sub "${Prefix} validate_handler (a plain chain of scheduled functions; each stage starts a minute after the last)"
+
+  ScoreFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${Prefix}-score"
+      Handler: reflex.handlers.score_handler
+      Role: !GetAtt ScoreRole.Arn
+      LoggingConfig: {LogGroup: !Ref ScoreLogs}
+      Events:
+        Timer:
+          Type: Schedule
+          Properties:
+            Schedule: "cron(4/15 * * * ? *)"
+            Description: !Sub "${Prefix} score_handler (a plain chain of scheduled functions; each stage starts a minute after the last)"
+
+  ApplyFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${Prefix}-apply"
+      Handler: reflex.handlers.apply_handler
+      Role: !GetAtt ApplyRole.Arn
+      LoggingConfig: {LogGroup: !Ref ApplyLogs}
+      Events:
+        Timer:
+          Type: Schedule
+          Properties:
+            Schedule: "cron(5/15 * * * ? *)"
+            Description: !Sub "${Prefix} apply_handler (a plain chain of scheduled functions; each stage starts a minute after the last)"
+
+  NormaliseFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${Prefix}-normalise"
+      Handler: reflex.handlers.normalise_handler
+      Role: !GetAtt NormaliseRole.Arn
+      LoggingConfig: {LogGroup: !Ref NormaliseLogs}
+      Events:
+        Timer:
+          Type: Schedule
+          Properties:
+            Schedule: "cron(6/15 * * * ? *)"
+            Description: !Sub "${Prefix} normalise_handler (a plain chain of scheduled functions; each stage starts a minute after the last)"
+
+  DeliverFunction:
+    Type: AWS::Serverless::Function
+    Condition: HasWebhook
+    Properties:
+      FunctionName: !Sub "${Prefix}-deliver"
+      Handler: reflex.handlers.deliver_handler
+      Role: !GetAtt DeliverRole.Arn
+      LoggingConfig: {LogGroup: !Ref DeliverLogs}
+      Environment:
+        Variables:
+          WEBHOOK_SECRET_ARN: !Ref WebhookSecretArn
+      Events:
+        Queue:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt WebhookQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes: [ReportBatchItemFailures]
+
+Outputs:
+  ShadowRuleGroupArn:
+    Value: !GetAtt ShadowRuleGroup.Arn
+    Description: Add this to your web ACL by hand with the override set to Count (the agent never has that permission).
+  WatchIpSetArn:
+    Value: !GetAtt WatchIpSet.Arn
+  NeverBlockIpSetArn:
+    Value: !GetAtt NeverBlockIpSet.Arn
+    Description: Fill this list with addresses that must never be touched.
+  ArchiveBucketName:
+    Value: !Ref ArchiveBucket

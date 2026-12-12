@@ -1,0 +1,276 @@
+import json
+import re
+import shutil
+import subprocess
+from fnmatch import fnmatchcase
+from pathlib import Path
+
+import pytest
+
+import cfn
+from reflex import handlers
+from reflex.flow import FLOW_FORMAT
+
+T = cfn.load()
+R = T["Resources"]
+ROOT = cfn.ROOT
+
+ALLOWED_TYPES = {
+    "AWS::Serverless::Function", "AWS::IAM::Role", "AWS::S3::Bucket", "AWS::S3::BucketPolicy",
+    "AWS::DynamoDB::Table", "AWS::SSM::Parameter", "AWS::WAFv2::IPSet", "AWS::WAFv2::RuleGroup",
+    "AWS::WAFv2::WebACL", "AWS::WAFv2::LoggingConfiguration", "AWS::EC2::FlowLog", "AWS::SNS::Topic",
+    "AWS::SNS::Subscription", "AWS::SQS::Queue", "AWS::SQS::QueuePolicy", "AWS::Logs::LogGroup"}
+
+ROLES = {k: v for k, v in R.items() if v["Type"] == "AWS::IAM::Role"}
+
+# What each role may do, by action. (Design section 8, plus the plain reads and writes the
+# pipeline needs on its own buckets, tables and queue; the design's table leaves those out.)
+EXPECTED_ACTIONS = {
+    "SummariseRole": {"s3:GetObject", "s3:ListBucket", "s3:PutObject", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "FirstSeenRole": {"s3:GetObject", "s3:ListBucket", "s3:PutObject", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "ProposeRole": {"s3:GetObject", "s3:ListBucket", "dynamodb:PutItem", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "ValidateRole": {"s3:GetObject", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "wafv2:GetIPSet", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "ScoreRole": {"s3:GetObject", "s3:ListBucket", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "ApplyRole": {"wafv2:GetRuleGroup", "wafv2:UpdateRuleGroup", "wafv2:GetIPSet", "wafv2:UpdateIPSet", "wafv2:CheckCapacity", "s3:PutObject", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "NormaliseRole": {"s3:GetObject", "s3:ListBucket", "s3:PutObject", "dynamodb:Query", "sns:Publish", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "DeliverRole": {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility", "secretsmanager:GetSecretValue", "logs:CreateLogStream", "logs:PutLogEvents"},
+}
+
+
+def walk(n):
+    if isinstance(n, dict):
+        yield n
+        for v in n.values():
+            yield from walk(v)
+    elif isinstance(n, list):
+        for v in n:
+            yield from walk(v)
+
+
+def allows(role_id, action, resource):
+    """A tiny IAM evaluator: an explicit Deny wins; otherwise some Allow must match."""
+    allowed = False
+    for st in cfn.role_statements(T, role_id):
+        acts = cfn.as_list(st["Action"])
+        res = cfn.as_list(st["Resource"])
+        if any(fnmatchcase(action, a) for a in acts) and any(fnmatchcase(resource, r) for r in res):
+            if st["Effect"] == "Deny":
+                return False
+            allowed = True
+    return allowed
+
+
+def test_yaml_parses_and_cfn_lint_is_clean():
+    assert T["Transform"] == "AWS::Serverless-2016-10-31"
+    lint = ROOT / ".venv" / "bin" / "cfn-lint"
+    if not lint.exists() and not shutil.which("cfn-lint"):
+        pytest.skip("cfn-lint is not installed")
+    r = subprocess.run([str(lint) if lint.exists() else "cfn-lint", str(ROOT / "template.yaml")], capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_every_resource_type_is_one_the_design_names():
+    assert {v["Type"] for v in R.values()} <= ALLOWED_TYPES
+
+
+def test_nothing_in_the_template_can_block_or_change_the_network():
+    for n in walk(T["Resources"]):
+        assert "Block" not in n, "a Block action"
+    text = json.dumps(T["Resources"])
+    for forbidden in ("NetworkFirewall", "NetworkAcl", "enforce", "block-set", "${Prefix}-block", "Captcha", "Challenge"):
+        assert forbidden not in text, forbidden
+    names = [json.dumps(v.get("Properties", {}).get("Name")) for v in R.values()]
+    assert not any("enforce" in n for n in names)
+    # the only IP sets: the watch set and the customer's never-block list
+    ipsets = {k for k, v in R.items() if v["Type"] == "AWS::WAFv2::IPSet"}
+    assert ipsets == {"WatchIpSet", "NeverBlockIpSet"}
+    groups = {k for k, v in R.items() if v["Type"] == "AWS::WAFv2::RuleGroup"}
+    assert groups == {"ShadowRuleGroup"}
+
+
+def test_shadow_group_holds_only_count_rules_and_the_acl_forces_count():
+    for rule in R["ShadowRuleGroup"]["Properties"]["Rules"]:
+        assert rule["Action"] == {"Count": {}}
+    acl = R["TestWebAcl"]["Properties"]
+    refs = [r for r in acl["Rules"] if "RuleGroupReferenceStatement" in r["Statement"]]
+    assert len(refs) == len(acl["Rules"]) == 1
+    assert refs[0]["OverrideAction"] == {"Count": {}} and "Action" not in refs[0]
+    assert refs[0]["Statement"]["RuleGroupReferenceStatement"]["Arn"] == {"Fn::GetAtt": ["ShadowRuleGroup", "Arn"]}
+    assert R["TestWebAcl"]["Condition"] == "CreateTestAcl"
+    # every shadow rule exempts the never-block set
+    for rule in R["ShadowRuleGroup"]["Properties"]["Rules"]:
+        assert {"NotStatement": {"Statement": {"IPSetReferenceStatement": {"Arn": {"Fn::GetAtt": ["NeverBlockIpSet", "Arn"]}}}}} in rule["Statement"]["AndStatement"]["Statements"]
+
+
+@pytest.mark.parametrize("role", sorted(ROLES))
+def test_each_role_has_exactly_its_actions(role):
+    got = set()
+    for st in cfn.role_statements(T, role):
+        if st["Effect"] == "Allow":
+            got |= set(cfn.as_list(st["Action"]))
+    assert got == EXPECTED_ACTIONS[role]
+
+
+def test_no_wildcard_actions_and_no_star_resource_on_a_write():
+    for role in ROLES:
+        for st in cfn.role_statements(T, role):
+            if st["Effect"] != "Allow":
+                continue
+            for a in cfn.as_list(st["Action"]):
+                assert not a.endswith("*"), (role, a)
+                assert not a.startswith(("iam:", "bedrock:", "network-firewall:", "ec2:")), (role, a)
+                if "*" in cfn.as_list(st["Resource"]):
+                    assert (role, a) == ("ApplyRole", "wafv2:CheckCapacity"), (role, a)
+    # one function reaches the model in a later slice; none does in this one
+    assert "bedrock" not in (ROOT / "template.yaml").read_text().replace("bedrock:*", "")
+
+
+def test_only_the_apply_role_can_write_a_firewall_object():
+    for role in ROLES:
+        acts = set()
+        for st in cfn.role_statements(T, role):
+            if st["Effect"] == "Allow":
+                acts |= set(cfn.as_list(st["Action"]))
+        writes = {a for a in acts if a.startswith("wafv2:") and a.split(":")[1].startswith(("Update", "Create", "Delete", "Put", "Associate"))}
+        assert writes == (set() if role != "ApplyRole" else {"wafv2:UpdateRuleGroup", "wafv2:UpdateIPSet"}), role
+    # nobody else can even read the rule group; the validator reads only the never-block set
+    assert EXPECTED_ACTIONS["ValidateRole"] & {"wafv2:GetRuleGroup"} == set()
+
+
+def design_apply_role():
+    text = (ROOT / "docs" / "design.md").read_text()
+    i = text.index("### The apply role's permissions")
+    block = re.search(r"```json\n(.*?)\n```", text[i:], re.S).group(1)
+    return json.loads(block)["Statement"]
+
+
+def test_apply_role_matches_design_section_8():
+    def keep(res):
+        return [r for r in cfn.as_list(res) if "example-fw-enforce" not in r and "example-fw-block/" not in r]
+    ours = {s["Sid"]: s for s in cfn.role_statements(T, "ApplyRole") if "Sid" in s}
+    seen = set()
+    for d in design_apply_role():
+        if d["Sid"] == "OwnNetworkFirewallGroupsOnly":
+            assert d["Sid"] not in ours       # present only when the optional module is installed
+            continue
+        o = ours[d["Sid"]]
+        seen.add(d["Sid"])
+        assert o["Effect"] == d["Effect"]
+        assert cfn.as_list(o["Action"]) == cfn.as_list(d["Action"]), d["Sid"]
+        assert cfn.as_list(o["Resource"]) == keep(d["Resource"]), d["Sid"]
+    assert seen == {"OwnWafRuleGroupsOnly", "OwnIpSetsOnly", "ReadNeverBlock", "CapacityCheck", "NeverTheCustomersObjects"}
+    # beyond the design's JSON, "write access to the snapshot bucket and the ledger table": exactly these
+    extras = {s["Sid"] for s in ours.values()} - seen
+    assert extras == {"WriteSnapshots", "LedgerReadWrite", "OwnLogs"}
+
+
+# ---- the write role cannot touch anything but the product's own objects ----------------------
+W = "arn:aws:wafv2:us-east-1:111122223333:regional/"
+
+
+@pytest.mark.parametrize("action,resource,expected", [
+    ("wafv2:UpdateRuleGroup", W + "rulegroup/example-fw-shadow/abc", True),
+    ("wafv2:GetRuleGroup", W + "rulegroup/example-fw-shadow/abc", True),
+    ("wafv2:UpdateIPSet", W + "ipset/example-fw-watch/abc", True),
+    ("wafv2:GetIPSet", W + "ipset/example-fw-never-block/abc", True),
+    ("wafv2:CheckCapacity", "*", True),
+    ("wafv2:UpdateIPSet", W + "ipset/example-fw-never-block/abc", False),      # cannot edit the customer's list
+    ("wafv2:UpdateIPSet", W + "ipset/customer-office/abc", False),
+    ("wafv2:UpdateRuleGroup", W + "rulegroup/customer-rules/abc", False),
+    ("wafv2:UpdateRuleGroup", W + "rulegroup/example-fw-shadow-evil/abc", False),
+    ("wafv2:UpdateRuleGroup", "arn:aws:wafv2:us-east-1:" + "9" * 12 + ":regional/rulegroup/example-fw-shadow/abc", False),
+    ("wafv2:UpdateRuleGroup", W + "rulegroup/example-fw-enforce/abc", False),  # no enforce group in this slice
+    ("wafv2:UpdateWebACL", W + "webacl/customer-acl/abc", False),
+    ("wafv2:UpdateWebACL", W + "webacl/example-fw-test/abc", False),
+    ("wafv2:AssociateWebACL", W + "webacl/customer-acl/abc", False),
+    ("wafv2:DeleteWebACL", W + "webacl/customer-acl/abc", False),
+    ("wafv2:CreateRuleGroup", W + "rulegroup/example-fw-shadow/abc", False),
+    ("wafv2:DeleteRuleGroup", W + "rulegroup/example-fw-shadow/abc", False),
+    ("wafv2:CreateIPSet", W + "ipset/example-fw-watch/abc", False),
+    ("wafv2:DeleteIPSet", W + "ipset/example-fw-watch/abc", False),
+    ("wafv2:PutLoggingConfiguration", W + "webacl/customer-acl/abc", False),
+    ("wafv2:DeleteLoggingConfiguration", W + "webacl/customer-acl/abc", False),
+    ("wafv2:PutPermissionPolicy", "*", False),
+    ("ssm:PutParameter", "arn:aws:ssm:us-east-1:111122223333:parameter/example-fw/policy", False),
+    ("ssm:GetParameter", "arn:aws:ssm:us-east-1:111122223333:parameter/example-fw/policy", False),
+    ("bedrock:InvokeModel", "*", False),
+    ("iam:PassRole", "*", False),
+    ("iam:PutRolePolicy", "*", False),
+    ("network-firewall:UpdateRuleGroup", "*", False),
+    ("ec2:CreateNetworkAclEntry", "*", False),
+])
+def test_apply_role_cannot_touch_anything_but_its_own_rule_group_and_ip_set(action, resource, expected):
+    assert allows("ApplyRole", action, resource) is expected
+
+
+def test_deny_beats_a_widened_allow():
+    """A later careless edit that widens an Allow still cannot reach the customer's web ACL."""
+    import copy
+    t2 = copy.deepcopy(T)
+    t2["Resources"]["ApplyRole"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"].append(
+        {"Sid": "Careless", "Effect": "Allow", "Action": "wafv2:*", "Resource": "*"})
+    st = cfn.role_statements(t2, "ApplyRole")
+
+    def ok(action, res):
+        allowed = False
+        for s in st:
+            if any(fnmatchcase(action, a) for a in cfn.as_list(s["Action"])) and any(fnmatchcase(res, r) for r in cfn.as_list(s["Resource"])):
+                if s["Effect"] == "Deny":
+                    return False
+                allowed = True
+        return allowed
+    assert ok("wafv2:UpdateWebACL", W + "webacl/customer-acl/abc") is False
+    assert ok("wafv2:UpdateRuleGroup", W + "rulegroup/anything/abc") is True      # the Allow itself did widen
+
+
+def test_no_role_can_read_another_roles_secret_or_the_model():
+    for role in ROLES:
+        if role != "DeliverRole":
+            assert not allows(role, "secretsmanager:GetSecretValue", "*")
+        assert not allows(role, "bedrock:InvokeModel", "*")
+
+
+def test_functions_have_their_own_role_and_no_inbound_door():
+    fns = {k: v for k, v in R.items() if v["Type"] == "AWS::Serverless::Function"}
+    roles = [v["Properties"]["Role"]["Fn::GetAtt"][0] for v in fns.values()]
+    assert len(roles) == len(set(roles)) == len(ROLES)
+    for k, v in fns.items():
+        assert v["Properties"]["Handler"].startswith("reflex.handlers.")
+        assert callable(getattr(handlers, v["Properties"]["Handler"].split(".")[-1])), k
+        assert "FunctionUrlConfig" not in v["Properties"]
+        for ev in v["Properties"]["Events"].values():
+            assert ev["Type"] in ("Schedule", "SQS")        # nothing listens for outside connections
+    assert T["Globals"]["Function"]["ReservedConcurrentExecutions"] == 1
+    assert not [n for n in walk(T) if "AWS::ApiGateway" in json.dumps(n)]
+
+
+def test_buckets_are_locked_down():
+    for k, v in R.items():
+        if v["Type"] != "AWS::S3::Bucket":
+            continue
+        p = v["Properties"]
+        assert all(p["PublicAccessBlockConfiguration"].values()) and len(p["PublicAccessBlockConfiguration"]) == 4, k
+        assert p["BucketEncryption"], k
+        pol = R[k + "Policy"]["Properties"]["PolicyDocument"]["Statement"][0]
+        assert pol["Effect"] == "Deny" and pol["Condition"] == {"Bool": {"aws:SecureTransport": "false"}}, k
+    assert R["LogBucket"]["Properties"]["BucketName"]["Fn::Sub"].startswith("aws-waf-logs-")
+    assert R["SnapshotBucket"]["Properties"]["VersioningConfiguration"] == {"Status": "Enabled"}
+
+
+def test_flow_log_format_is_the_one_the_code_reads():
+    assert R["TestVpcFlowLog"]["Properties"]["LogFormat"] == FLOW_FORMAT
+    assert R["TestVpcFlowLog"]["Condition"] == "HasVpc"
+
+
+def test_no_secret_value_in_the_template():
+    text = (ROOT / "template.yaml").read_text().lower()
+    for bad in ("akia", "password", "api_key", "hooks.slack", "begin private key"):
+        assert bad not in text
+    assert "WebhookSecretArn" in T["Parameters"] and "WEBHOOK_SECRET_ARN" not in json.dumps(T["Globals"])
+    assert re.fullmatch(r"\d{12}", "111122223333")
+
+
+def test_the_rule_group_is_not_wired_to_a_customer_acl_by_the_agent():
+    # the template creates only a test ACL (optional); the Outputs tell the customer to attach by hand
+    assert {k for k, v in R.items() if v["Type"] == "AWS::WAFv2::WebACL"} == {"TestWebAcl"}
+    assert "by hand" in T["Outputs"]["ShadowRuleGroupArn"]["Description"]
