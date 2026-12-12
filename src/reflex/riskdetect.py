@@ -91,7 +91,7 @@ class Client:
 
 
 class WafCollector:
-    def __init__(self, policy, pack=None, established=frozenset()):
+    def __init__(self, policy, pack=None, established=frozenset(), decoys=()):
         self.pack = pack or risksignals.shipped()
         rp = policy["risk"]
         self.tokens = {k: t for k, t in risksignals.effective_tokens(self.pack, policy["inline"].get("tool_tokens")).items() if t["action"] != "off"}
@@ -105,6 +105,8 @@ class WafCollector:
         self.benign = {(e["type"], e["value"].lower() if e["type"] == "ua_token" else e["value"]) for e in self.cust if e.get("class") == "benign"}
         self.suspect = [e for e in self.cust if e.get("class") == "suspect"]
         self.est = set(established)
+        self.decoys = set(decoys)
+        self._plain = {}                        # client keys that have shown nothing yet, oldest first: what a full table gives up first
         self.clients = {}                       # (ip, ja4 or "") -> Client
         self.routes = {}                        # (ip, ja4, route) -> [(ts, action, shape)]
         self.ja4_addrs = {}                     # ja4 -> {ip: (first, last)}; bounded
@@ -114,13 +116,14 @@ class WafCollector:
         self.ipinfo = {}                        # ip -> what the cluster links read (design 3.2); bounded like the clients
         self.token_hits, self.token_est = {}, {}            # per token: requests that matched, established addresses that matched (the brake reads them)
         self.ip_n, self.ip_tok_n = {}, {}                   # per address: requests, and those that matched any token (the brake needs the ordinary rest)
-        self.stats = {"waf_lines": 0, "waf_unreadable": 0, "clients_dropped": 0, "listed_skipped": 0, "routes_dropped": 0}
+        self.stats = {"waf_lines": 0, "waf_unreadable": 0, "clients_dropped": 0, "clients_evicted": 0, "interesting_dropped": 0, "listed_skipped": 0, "routes_dropped": 0}
         self._listed_cache, self._proxy_cache = {}, {}
+        self.max_clients = MAX_CLIENTS
 
     def _info(self, r, ip, ts, ja4):
         inf = self.ipinfo.get(ip)
         if inf is None:
-            if len(self.ipinfo) >= MAX_CLIENTS:
+            if len(self.ipinfo) >= self.max_clients:
                 return
             inf = self.ipinfo[ip] = {"first": None, "last": None, "paths": set(), "uas": set(), "hdr": set(), "ja4": set()}
         req = clean_text(r["uri"] + ("?" + r["args"] if r["args"] else ""), 200)
@@ -161,6 +164,52 @@ class WafCollector:
     def _ai_agent(self, ua):
         return any(risksignals.ua_matches(ua, a["value"], a["match"], a["case"]) for a in self.ai_agents)
 
+    def _marker_hits(self, r):
+        """[(strength, value)] of the framework probe markers this request carries."""
+        raw_uri = r["uri"] + ("?" + r["args"] if r["args"] else "")
+        low_uri = raw_uri.lower()
+        out = []
+        for m in self.markers:
+            if m["where"] == "header_name":
+                hit = m["value"].lower() in r["headers"]
+            else:
+                hay = low_uri if m["case"] == "insensitive" else raw_uri
+                if m["where"] == "uri_or_authorization":
+                    hay = hay + " " + (r["auth"].lower() if m["case"] == "insensitive" else r["auth"])
+                needle = m["value"].lower() if m["case"] == "insensitive" else m["value"]
+                hit = hay.startswith(needle) if m["match"] == "starts_with" else needle in hay
+            if hit:
+                out.append((m["strength"], m["value"]))
+        return out
+
+    def _interesting(self, r):
+        """Does this one line carry something that must never be lost to a full table: an attack-tool token, a probe marker, a managed-rule label, a decoy path, a value on the
+        customer's suspect list, or a request that reaches one of the customer's instances? (Only asked when the table is full.)"""
+        ua = r["ua"]
+        if any(risksignals.ua_matches(ua, t["token"], t["match"], t["case"]) for t in self.tokens.values()):
+            return True
+        if self._marker_hits(r) or any(exploit_class(lb) for lb in r["labels"]):
+            return True
+        if r["uri"].split("?", 1)[0] in self.decoys:
+            return True
+        for e in self.suspect:
+            v = e["value"]
+            if (e["type"] == "ja4" and r["ja4"] == v) or (e["type"] == "ja3" and r["ja3"] == v) or (e["type"] == "address" and r["ip"] == v) \
+                    or (e["type"] == "ua_token" and v.lower() in (ua or "").lower()):
+                return True
+        return bool(self.assets) and bool(self._instances(r["host"], clean_text(r["uri"].split("?", 1)[0], 100)))
+
+    def _evict_plain(self):
+        """Make room by dropping the oldest client that has shown nothing (no token, marker, label, suspect value or reach). False if every client has shown something."""
+        if not self._plain:
+            return False
+        key = next(iter(self._plain))
+        del self._plain[key]
+        self.clients.pop(key, None)
+        self.ipinfo.pop(key[0], None)                      # the address's own summary goes with its client (its next line rebuilds it)
+        self.stats["clients_evicted"] += 1
+        return True
+
     # ---- one line -------------------------------------------------------------------------------------------------------
     def feed(self, line):
         r = riskwaf.parse(line)
@@ -172,9 +221,15 @@ class WafCollector:
         key = (ip, ja4 if ja4 else "")
         c = self.clients.get(key)
         if c is None:
-            if len(self.clients) >= MAX_CLIENTS:
-                self.stats["clients_dropped"] += 1
-                return
+            if len(self.clients) >= self.max_clients:
+                # a full table: a line that shows a token, marker, label, decoy, suspect value or instance reach always gets a place (the quietest client gives it up)
+                if not self._interesting(r):
+                    self.stats["clients_dropped"] += 1
+                    return
+                if not self._evict_plain():
+                    self.stats["clients_dropped"] += 1
+                    self.stats["interesting_dropped"] += 1
+                    return
             if ja4 and self.ip_ja4.get(ip, 0) >= MAX_JA4:        # a hostile client cannot make the table grow with fingerprints: the rest share one slot
                 key, ja4 = (ip, ""), ""
                 c = self.clients.get(key)
@@ -205,22 +260,10 @@ class WafCollector:
                 if ip in self.est:
                     self.token_est.setdefault(tk, set()).add(ip)
         # framework probe markers
-        low_uri = (r["uri"] + ("?" + r["args"] if r["args"] else "")).lower()
-        raw_uri = r["uri"] + ("?" + r["args"] if r["args"] else "")
         strong_hit = False
-        for m in self.markers:
-            hit = False
-            if m["where"] == "header_name":
-                hit = m["value"].lower() in r["headers"]
-            else:
-                hay = low_uri if m["case"] == "insensitive" else raw_uri
-                if m["where"] == "uri_or_authorization":
-                    hay = hay + " " + (r["auth"].lower() if m["case"] == "insensitive" else r["auth"])
-                needle = m["value"].lower() if m["case"] == "insensitive" else m["value"]
-                hit = hay.startswith(needle) if m["match"] == "starts_with" else needle in hay
-            if hit:
-                _span(c.probes, (m["strength"], m["value"]), ts)
-                strong_hit = strong_hit or m["strength"] == "strong"
+        for strength, value in self._marker_hits(r):
+            _span(c.probes, (strength, value), ts)
+            strong_hit = strong_hit or strength == "strong"
         # managed-rule labels: the simplest exploit_attempt
         exp_hit = False
         for lb in r["labels"]:
@@ -269,6 +312,10 @@ class WafCollector:
             c.plain.append((ts, r["host"], clean_text(r["uri"].split("?", 1)[0], 100)))
             if len(c.plain) > 40:
                 del c.plain[:20]
+        if c.tokens or c.probes or c.exploit or c.suspects or c.reach:
+            self._plain.pop(key, None)
+        else:
+            self._plain.setdefault(key, None)
 
     def honest_matchers(self, tk):
         """{entity: why} of the clients that matched token `tk` and look like honest traffic: an established client, or an address with at least BRAKE_ORDINARY requests

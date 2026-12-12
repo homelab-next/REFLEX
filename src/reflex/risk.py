@@ -156,7 +156,7 @@ def observations_from_logs(aws, cfg, policy, keys, budget, now, stats=None, stor
     if waf_keys:
         decoys = sorted(set(policy["decoy_paths"]["suggested"]) | set(policy["decoy_paths"]["confirmed"]))
         est = _established(aws, cfg)
-        col = riskdetect.WafCollector(policy, established=est)
+        col = riskdetect.WafCollector(policy, established=est, decoys=decoys)
 
         def tee(lines):
             for ln in lines:
@@ -182,6 +182,13 @@ def observations_from_logs(aws, cfg, policy, keys, budget, now, stats=None, stor
         stats["cluster_comparisons"], stats["cluster_budget_hit"] = cres["stats"].get("cluster_comparisons", 0), cres["stats"].get("cluster_budget_hit", "")
         cand = list(cand) + more
         stats.update({"waf_" + k: v for k, v in col.stats.items() if k != "waf_lines"})
+        if col.stats["clients_dropped"] or col.stats["clients_evicted"]:
+            alerts.emit(aws, cfg, [alerts.alert(
+                f"risk-collector-full|{now[:13]}", "medium", "The risk scorer's client table was full",
+                f"In one run more than {riskdetect.MAX_CLIENTS} different clients sent requests. {col.stats['clients_evicted']} quiet clients were given up to make room for clients that carried an attack-tool name, "
+                f"a probe marker, a managed-rule label, a decoy path, a suspect value or a request to one of your instances, and {col.stats['clients_dropped']} requests from other new clients were not scored "
+                f"({col.stats['interesting_dropped']} of the kind that matter, when every place already held one). The slow lane still reads every log.", now, "risk_collector_full",
+                {"clients_evicted": str(col.stats["clients_evicted"]), "clients_dropped": str(col.stats["clients_dropped"]), "interesting_dropped": str(col.stats["interesting_dropped"])})], now)
         if store is not None:
             cand += _joins(store, joins, now, stats)
             _list_hits(store, policy, hits, now)
@@ -327,6 +334,8 @@ def risk_run(aws: Aws, cfg: Config, event, now, store=None):
             out["objects_missing"] = stats.get("objects_missing", 0)
             out["phases_skipped"] = stats.get("phases_skipped", 0)
             out["cluster_comparisons"] = stats.get("cluster_comparisons", 0)
+            out["collector_clients_dropped"] = stats.get("waf_clients_dropped", 0)
+            out["collector_clients_evicted"] = stats.get("waf_clients_evicted", 0)
         except Exception:                       # noqa: BLE001 - an unexpected failure (not a bad line): every message of the batch is retried
             failures = [{"itemIdentifier": r["messageId"]} for r in recs if "messageId" in r]
             cand, skipped = [], 0

@@ -165,3 +165,59 @@ def test_a_spent_time_budget_skips_the_clusters_and_the_flows_and_says_so(rig, m
     from synth import waf_line
     out = risk.risk_run(aws, cfg, sqs(cfg, [put_log(cfg, "t", waf_line(60, "203.0.113.50", "/.env") + "\n")]), NOW)
     assert seen == [] and out["phases_skipped"] >= 1 and out["batchItemFailures"] == []
+
+
+# ---- the collector's table is full: what matters still gets a place ----------------------------------------------------------------
+def _full_collector(extra_policy=None):
+    from reflex import riskdetect
+    from reflex.contracts import default_policy
+    from synth import BROWSER_HEADERS, BROWSER_UA, waf_line
+    p = default_policy()
+    p["risk"]["assets"] = [{"hosts": ["shop.example.com"], "path_prefixes": [], "instances": ["i-0abc"]}]
+    p["risk"]["list"] = [{"type": "ua_token", "value": "suspectcorp", "class": "suspect", "source": "mine", "observed": "2026-12-12"}]
+    col = riskdetect.WafCollector(p, decoys={"/.env"})
+    for i in range(riskdetect.MAX_CLIENTS):
+        col.feed(waf_line(10 + i % 30, f"100.{i // 250}.{i % 250}.9", "/", ua=BROWSER_UA, headers=BROWSER_HEADERS))
+    return col, waf_line, BROWSER_UA
+
+
+def test_a_full_collector_still_admits_a_token_a_marker_a_label_a_decoy_and_an_instance_reach_and_counts_what_it_gives_up():
+    col, waf_line, UA = _full_collector()
+    assert len(col.clients) == 5000
+    col.feed(waf_line(50, "203.0.113.10", "/", ua="Mozilla/5.0 ArtEx/1.0"))
+    col.feed(waf_line(50, "203.0.113.11", "/.env", ua=UA))
+    col.feed(waf_line(50, "203.0.113.12", "/", ua=UA, labels=("awswaf:managed:aws:core-rule-set:SizeRestrictions_Body",)))
+    col.feed(waf_line(50, "203.0.113.13", "/x", ua=UA, host="shop.example.com"))
+    col.feed(waf_line(50, "203.0.113.14", "/", ua="SuspectCorp-Scanner/1"))
+    col.feed(waf_line(50, "203.0.113.15", "/", ua=UA))                         # nothing to see: no room
+    got = {k[0] for k in col.clients}
+    assert {f"203.0.113.{i}" for i in (10, 11, 12, 13, 14)} <= got and "203.0.113.15" not in got
+    assert len(col.clients) == 5000 and col.stats["clients_evicted"] == 5 and col.stats["clients_dropped"] == 1 and col.stats["interesting_dropped"] == 0
+    o, joins, hits, meta = col.observations("2026-12-12T10:10:00Z")
+    assert any(x["rule"] == "tool_token" and x["entity"] == "addr:203.0.113.10" for x in o) and any(x["rule"] == "exploit_attempt" for x in o)
+
+
+def test_when_every_client_has_shown_something_the_next_interesting_one_is_counted_as_lost():
+    from reflex import riskdetect
+    from reflex.contracts import default_policy
+    from synth import waf_line
+    col = riskdetect.WafCollector(default_policy())
+    col.max_clients = 20
+    for i in range(20):
+        col.feed(waf_line(10, f"100.0.0.{i + 1}", "/", ua="ArtEx/1.0"))
+    col.feed(waf_line(11, "100.0.1.1", "/", ua="ArtEx/1.0"))
+    assert len(col.clients) == 20 and col.stats["interesting_dropped"] == 1 and col.stats["clients_dropped"] == 1
+
+
+def test_the_function_says_when_the_collector_gave_something_up(rig, monkeypatch):
+    aws, cfg, called = rig
+    from reflex import riskdetect
+    from synth import BROWSER_HEADERS, BROWSER_UA, waf_line
+    set_policy(cfg, policy())
+    monkeypatch.setattr(riskdetect, "MAX_CLIENTS", 10)
+    lines = [waf_line(10 + i, f"100.0.0.{i + 1}", "/", ua=BROWSER_UA, headers=BROWSER_HEADERS) for i in range(30)] + [waf_line(60, "203.0.113.10", "/", ua="ArtEx/1.0")]
+    out = risk.risk_run(aws, cfg, sqs(cfg, [put_log(cfg, "c", "\n".join(lines) + "\n")]), NOW)
+    assert out["collector_clients_dropped"] >= 19 and out["collector_clients_evicted"] == 1
+    flood = [json.loads(aws.get_text(cfg.work_bucket, k)) for k, _ in aws.list_keys(cfg.work_bucket, "findings/")]
+    assert [f for f in flood if f["type"] == "risk_collector_full"]
+    assert any(e["entity"] == "addr:203.0.113.10" for e in opened(aws).values())
