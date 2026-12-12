@@ -31,6 +31,9 @@ class MemoryStore:
     def __init__(self):
         self.items = {}
 
+    def exists(self, pk, sk):
+        return (pk, sk) in self.items
+
     def put_if_absent(self, pk, sk, rec):
         if (pk, sk) in self.items:
             return False
@@ -55,6 +58,9 @@ class MemoryStore:
 class DynamoStore:
     def __init__(self, aws: Aws, table):
         self.aws, self.table = aws, table
+
+    def exists(self, pk, sk):
+        return self.aws.get_item(self.table, pk, sk) is not None
 
     def put_if_absent(self, pk, sk, rec):
         return self.aws.put_item(self.table, dict(rec, pk=pk, sk=sk), if_absent=True)
@@ -166,17 +172,27 @@ def process(rows, store, policy, now_iso, countries=None):
     ttl = int((now + timedelta(days=fs["forget_days"])).timestamp())
     rec = lambda: {"first_seen": now_iso, "last_seen": now_iso, "count": 1, "ttl": ttl}   # noqa: E731
 
+    pending, row_new = {}, []                   # new sightings are held back until the run is known not to be a flood
+
     def seen(pk, sk):
-        """True if this (pk, sk) is new. A sighting of a known one only refreshes it."""
+        """True if this (pk, sk) is new. A sighting of a known one only refreshes it; a new one is held in `pending`."""
+        if (pk, sk) in pending:
+            return False
+        if store.exists(pk, sk):
+            store.touch(pk, sk, now_iso, ttl)
+            return False
         r = rec()
         assert check_first_seen_record(dict(r, pk=pk, sk=sk)) == [], (pk, sk)
-        if store.put_if_absent(pk, sk, r):
-            return True
-        store.touch(pk, sk, now_iso, ttl)
-        return False
+        pending[(pk, sk)] = r
+        row_new.append((pk, sk))
+        return True
 
-    found = []                                  # (finding, is_ssh)
+    def dest_sources(dpk):
+        return store.count(dpk, fs["rare_max_sources"]) + sum(1 for (p, _) in pending if p == dpk)
+
+    found = []                                  # (finding, is_ssh, the sightings of its row)
     for r in rows:
+        row_new.clear()
         src = source_key(r, fs)
         dst, port = r["destination"], r["port"]
         dkey = destination_key(dst, port, fs)
@@ -185,25 +201,40 @@ def process(rows, store, policy, now_iso, countries=None):
         cc = country_of(dst, countries)
         country_new = seen(src, f"country#{cc}") if cc else False
         dest_new = seen("dest#" + dkey, src) if pair_new else False
+        mine = tuple(row_new)
         if is_known(dst, port, fs) or not pair_new:
             continue
         if port == 22:
-            found.append((_ssh(src, dst, now_iso, learning), True))
+            found.append((_ssh(src, dst, now_iso, learning), True, mine))
             continue
         if port_new and fs["new_port"]:
             found.append((_finding("new_port", src, dkey, port, now_iso, learning, "medium", f"{src} used a new destination port: {port}",
-                                   f"{src} opened a connection to port {port} (destination {dkey}), a port it had never used before."), False))
+                                   f"{src} opened a connection to port {port} (destination {dkey}), a port it had never used before."), False, mine))
         if country_new and fs["new_country"]:
             found.append((_finding("new_country", src, dkey, port, now_iso, learning, "medium", f"{src} reached a new country: {cc}",
-                                   f"{src} opened a connection to {dkey} in country {cc}, a country it had never reached before.", {"country": cc}), False))
-        if dest_new and fs["rare_destination"] and store.count("dest#" + dkey, fs["rare_max_sources"]) < fs["rare_max_sources"]:
+                                   f"{src} opened a connection to {dkey} in country {cc}, a country it had never reached before.", {"country": cc}), False, mine))
+        if dest_new and fs["rare_destination"] and dest_sources("dest#" + dkey) < fs["rare_max_sources"]:
             found.append((_finding("rare_destination", src, dkey, port, now_iso, learning, "low", f"{src} reached a destination few machines use",
-                                   f"{src} opened a connection to {dkey}, which fewer than {fs['rare_max_sources']} machines in the account have ever contacted."), False))
-    alertable = [f for f, ssh in found if (not learning) or (ssh and fs["port22_alerts_during_learning"])]
+                                   f"{src} opened a connection to {dkey}, which fewer than {fs['rare_max_sources']} machines in the account have ever contacted."), False, mine))
+    alertable = [(f, held) for f, ssh, held in found if (not learning) or (ssh and fs["port22_alerts_during_learning"])]
+
+    def commit(skip=frozenset()):
+        for (pk, sk), r in pending.items():
+            if (pk, sk) not in skip:
+                store.put_if_absent(pk, sk, r)
     if len(alertable) > fs["max_alerts_per_run"]:
-        store.set_meta(now_iso)                # the table forgot (or this is a first flood): learn again
-        return [{"key": f"relearning|{now_iso}", "time": now_iso, "severity": "medium",
-                 "title": "First-seen table is relearning",
-                 "desc": f"{len(alertable)} new first-time connections in one run; individual alerts were suppressed and learning restarted.",
-                 "type": "first_seen_relearning", "category": "self", "data": {"new_pairs": str(len(alertable))}}]
-    return alertable
+        # A flood. The sightings that would have alerted are NOT recorded (recording them would make the flood the
+        # baseline and hide it from the next run), and learning does NOT start again. Everything else is recorded.
+        commit(skip={k for _, held in alertable for k in held})
+        by_type = {}
+        for f, _ in alertable:
+            by_type[f["type"]] = by_type.get(f["type"], 0) + 1
+        counts = ", ".join(f"{n} {t}" for t, n in sorted(by_type.items()))
+        return [{"key": f"first-seen-flood|{now_iso[:13]}", "time": now_iso, "severity": "medium",
+                 "title": "First-seen flood: individual alerts suppressed",
+                 "desc": f"{len(alertable)} first-time connections in one run ({counts}); more than max_alerts_per_run, so they were not alerted one by one "
+                         "and were not recorded as known. If the table was emptied, raise max_alerts_per_run for one run or list them under known.",
+                 "type": "first_seen_flood", "category": "self",
+                 "data": {**{t: str(n) for t, n in sorted(by_type.items())}, "total": str(len(alertable))}}]
+    commit()
+    return [f for f, _ in alertable]

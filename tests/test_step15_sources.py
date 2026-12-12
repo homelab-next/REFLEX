@@ -241,12 +241,18 @@ def test_group_keys_stop_replaced_machines_looking_new():
         assert check_policy({"first_seen": bad})
 
 
-def test_a_flood_of_new_connections_is_one_relearning_alert():
+def test_a_flood_of_new_connections_is_one_flood_event_with_counts_and_changes_no_baseline():
     st = MemoryStore()
     after_learning(st)
+    meta = st.get_meta()
     lines = [fl(f"203.0.113.{i}", 7000 + i, t=i) for i in range(1, 30)]
+    before = dict(st.items)
     f = process(rows_of(*lines), st, default_policy(), AFTER)
-    assert len(f) == 1 and f[0]["type"] == "first_seen_relearning"
+    assert len(f) == 1 and f[0]["type"] == "first_seen_flood" and "new_port" in f[0]["data"] and f[0]["data"]["total"].isdigit()
+    assert st.get_meta() == meta and st.items == before                  # nothing recorded, learning not restarted
+    # a quiet connection after the flood is alerted normally (learning was not restarted, so it is not silenced)
+    g = process(rows_of(fl("198.51.100.200", 22)), st, default_policy(), AFTER)
+    assert [x["type"] for x in g] == ["first_time_outbound"]
 
 
 def test_dynamo_backs_the_same_behaviour(env):

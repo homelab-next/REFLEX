@@ -82,12 +82,17 @@ def test_learning_setting_can_silence_port22_during_learning(store):
     assert process(rows("flow_run1.log"), store, pol, "2027-01-30T00:00:00Z") == []
 
 
-def test_emptied_table_gives_one_relearning_alert_not_a_flood(store):
+def test_a_flood_is_one_event_is_not_recorded_and_does_not_restart_learning(store):
     pol = default_policy()
+    start = store.get_meta()
     f = process(rows("flow_flood.log"), store, pol, T1)
-    assert len(f) == 1 and f[0]["type"] == "first_seen_relearning" and f[0]["category"] == "self"
-    # the pairs were recorded: the next run is quiet
-    assert process(rows("flow_flood.log"), store, pol, T2) == []
+    assert len(f) == 1 and f[0]["type"] == "first_seen_flood" and f[0]["category"] == "self"
+    assert int(f[0]["data"]["total"]) > pol["first_seen"]["max_alerts_per_run"]
+    assert store.get_meta() == T1 and start is None            # learning began with the first run and was not restarted by the flood
+    # the flood was NOT made the baseline: the next run still sees it as new (an attacker cannot hide behind a flood)
+    again = process(rows("flow_flood.log"), store, pol, T2)
+    assert len(again) == 1 and again[0]["type"] == "first_seen_flood"
+    assert store.get_meta() == T1
 
 
 def test_findings_become_valid_events():
