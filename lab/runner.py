@@ -47,7 +47,9 @@ def lab_policy(mode):
             "decoy_paths": {"suggested": [actors.DECOY_PATH, "/backup.zip"], "confirmed": [actors.DECOY_PATH]},
             "fast_lane": {"mode": mode, "honeytokens": [HONEYTOKEN]},
             # test-only: the 7-day learning period is skipped (the lab's baseline is the instance's own routine traffic) and the access-log join is on
-            "first_seen": {"learning_days": 0}, "access": {"enabled": True}}
+            "first_seen": {"learning_days": 0}, "access": {"enabled": True},
+            # the burst scorer in observe mode; the asset map says which instance serves which host (design 3.4: the join of an inbound actor to the instance it reached)
+            "risk": {"mode": "observe", "assets": [{"name": "shop", "hosts": ["example.test"], "path_prefixes": [], "instances": [addrs.INSTANCE_ID]}]}}
 
 
 class FastClock:
@@ -78,8 +80,9 @@ def cfg_env(cfg):
 
 
 class Lab:
-    def __init__(self, mode, delays=None, end_s=7200, harmless=True, attacker=True):
+    def __init__(self, mode, delays=None, end_s=7200, harmless=True, attacker=True, assume_version=None):
         self.mode, self.d, self.end = mode, delays or Delays(), end_s
+        self.assume_version = assume_version           # read the expectations as if this version were installed (the tree has the 0.4.0 code; VERSION is bumped at release)
         self.harmless, self.attacker = harmless, attacker
         self.wall = {}                 # stage -> [seconds]
         self.heap, self.seq = [], 0
@@ -113,7 +116,10 @@ class Lab:
         with lab_account(self.mtimes) as (aws, cfg):
             sns = boto3.client("sns")
             cfg = dataclasses.replace(cfg, topic_arn=sns.create_topic(Name="example-fw-events")["TopicArn"])
+            import awsenv
+            cfg = dataclasses.replace(cfg, risk_enabled=True, risk_table=awsenv.make_risk_table("example-risk"), normalise_function="")
             self.aws, self.cfg = aws, cfg
+            self.risk_runs, self.risk_out = [], []
             policy = lab_policy(self.mode)
             put_policy(cfg, policy)
             sync_never_block(aws, cfg, policy)
@@ -128,6 +134,10 @@ class Lab:
                 driver = actors.Driver(target, listener, clock, t0, before_step=self.before_step, after_step=self.after_step)
                 self.driver = driver
                 self.deliv = Deliverer(cfg, target, driver.journal, self.mtimes, self.d, t0)
+                tick = 60
+                while tick <= self.end + 400:                   # the S3 event of each log file reaches the risk function when the file lands (one-minute resolution)
+                    self.sched(t0 + tick, self.risk_tick)
+                    tick += 60
                 t = SLOW_TICK
                 while t <= self.end:
                     for name, off in CHAIN:
@@ -159,9 +169,26 @@ class Lab:
         if rec and any(":reflex:decoy" in l["name"] or ":reflex:honeytoken" in l["name"] for l in rec.get("labels", [])):
             self.sched(res["t"] + self.d.cwl_s, lambda tt, r=rec: self.fast(tt, r))
 
+    def risk_tick(self, t):
+        self.deliv.deliver(t)
+        self.risk_drain(t)
+
+    def risk_drain(self, t):
+        """Hand the risk function the S3 events of the files that landed since the last call, as SQS would (one message per file)."""
+        from reflex import risk
+        new, self.deliv.new = self.deliv.new, []
+        if not new:
+            return
+        recs = [{"messageId": f"m{i}", "eventSource": "aws:sqs", "body": json.dumps({"Records": [{"eventSource": "aws:s3", "eventTime": iso(when)[:-1] + ".000Z",
+                 "s3": {"bucket": {"name": self.cfg.log_bucket}, "object": {"key": key}}}]})} for i, (key, when) in enumerate(new)]
+        out = self.timed("risk", risk.risk_run, self.aws, self.cfg, {"Records": recs}, iso(t))
+        self.risk_runs.append(t)
+        self.risk_out.append({k: v for k, v in out.items() if isinstance(v, int) and v})
+
     def slow_stage(self, name, t):
         from reflex import stages
         self.deliv.deliver(t)
+        self.risk_drain(t)
         fn = getattr(stages, name)
         now = iso(t)
         out = self.timed("slow:" + name, fn, self.aws, self.cfg, now)
@@ -206,7 +233,32 @@ class Lab:
             data = f.get("data") or {}
             ents = [str(v) for v in data.values() if isinstance(v, str)]
             det.append({"detector": "finding:" + str(f.get("type")), "entities": ents, "state": "finding", "time": parse(f["time"]), "detail": f.get("title", "")[:200]})
-        self.detections = det
+        self.detections = det + self.risk_detections()
+
+    def risk_detections(self):
+        """What the burst scorer wrote: every observation as `risk:<rule>` (weak: one observation is never an episode) and every episode event as `risk:episode` (the
+        thing a person is told). Entities are the entity without its prefix and every address named in the evidence."""
+        import re
+        out = []
+        for r in self.aws.scan_table(self.cfg.risk_table):
+            if not r["sk"].startswith("o#"):
+                continue
+            o = r
+            ents = [o["entity"].split(":", 1)[-1].split("#")[0]] + re.findall(r"\d+\.\d+\.\d+\.\d+", o.get("evidence", ""))
+            out.append({"detector": "risk:" + o["rule"], "entities": ents, "state": "observation", "time": parse(o["seen"]), "detail": o.get("evidence", "")[:200], "weak": True})
+        for k, _ in self.aws.list_keys(self.cfg.work_bucket, "risk/events/", None, 500):
+            e = self.aws.get_json(self.cfg.work_bucket, k)
+            out.append({"detector": "risk:episode", "entities": [e["entity"].split(":", 1)[-1].split("#")[0]], "state": e["activity"], "time": parse(e["time"]),
+                        "detail": f"{e['activity']} score {e['score']} incident {e.get('incident')} linked {len(e.get('linked') or [])}", "episode": e["episode"], "incident": e.get("incident")})
+        return out
+
+    def risk_report(self):
+        """The episodes the burst scorer told a person about, with the time of each event after the attack began (simulated seconds after the attacker's first request)."""
+        start = self.t0 + ATTACK_AT
+        ev = sorted((d for d in self.detections if d["detector"] == "risk:episode"), key=lambda d: d["time"])
+        return {"runs": len(self.risk_runs), "events": [{"entity": d["entities"][0], "activity": d["state"], "after_attack_start_s": round(d["time"] - start, 1), "incident": d.get("incident"),
+                                                         "detail": d["detail"]} for d in ev],
+                "incidents": sorted({d["incident"] for d in ev if d.get("incident")})}
 
     def final_state(self):
         c, a = self.cfg, self.aws
@@ -270,7 +322,7 @@ class Lab:
     def report(self):
         import reflex
         exp = json.loads((HERE / "expectations.json").read_text())
-        ver = version_tuple(reflex.VERSION)
+        ver = version_tuple(self.assume_version or reflex.VERSION)
         ent_ip = exp["entities"]
         res_by_phase = {}
         for r in self.driver.results:
@@ -311,9 +363,11 @@ class Lab:
         for a in actors.HARMLESS_ACTORS:
             ip = addrs.logged(actors.SRC[a])
             reqs = [r for r in self.driver.results if r["actor"] == a]
-            flagged = [{"detector": d["detector"], "state": d["state"], "detail": d["detail"]} for d in self.detections if any(_hits(ip, s) for s in d["entities"] if s)]
+            hits = [d for d in self.detections if any(_hits(ip, s) for s in d["entities"] if s)]
+            flagged = [{"detector": d["detector"], "state": d["state"], "detail": d["detail"]} for d in hits if not d.get("weak")]
+            scored = sorted({d["detector"] for d in hits if d.get("weak")})
             blocked = [r for r in reqs if r["action"] == "BLOCK"]
-            fps[a] = {"address": ip, "requests": len(reqs), "flagged_by_reflex": flagged, "blocked_requests": len(blocked),
+            fps[a] = {"address": ip, "requests": len(reqs), "flagged_by_reflex": flagged, "scored_below_an_episode": scored, "blocked_requests": len(blocked),
                       "false_positive": bool(flagged or blocked), "blocked_false_positive": bool(blocked)}
         def pct(v, q):
             v = sorted(v)
@@ -322,7 +376,7 @@ class Lab:
         fastlat = [d["seconds_request_to_write"] for d in self.detections if d["detector"].startswith("fast_lane") and d.get("seconds_request_to_write")]
         return {"mode": self.mode, "reflex_version": reflex.VERSION, "simulated": {"start": iso(self.t0), "end_s": self.end}, "assumed_delays": dataclasses.asdict(self.d),
                 "phases": phases, "false_positives": fps, "detections": [dict(d, time=iso(d["time"])) for d in self.detections],
-                "fast_lane_request_to_write_s": fastlat, "reflex_wall_clock": wall, "final_state": self.final, "rollback_and_kill_switch": self.prove,
+                "fast_lane_request_to_write_s": fastlat, "reflex_wall_clock": wall, "final_state": self.final, "risk": self.risk_report(), "rollback_and_kill_switch": self.prove,
                 "requests": {"total": len(self.target.requests), "blocked": sum(1 for r in self.target.requests if r["action"] == "BLOCK")},
                 "logs_written": self.deliv.written, "fast_runs": self.fast_runs[:50], "stages": getattr(self, "stage_out", [])[-12:],
                 "listener": {"connections": self.listener.connections, "bytes": self.listener.received}}
@@ -333,13 +387,15 @@ def main():
     ap = argparse.ArgumentParser(description="Run the lab scenario in observe and then enforce.")
     ap.add_argument("--out", required=True, help="a folder for report.json and report.html")
     ap.add_argument("--end", type=int, default=7200)
+    ap.add_argument("--assume-version", default=None, help="read expectations as if this REFLEX version were installed (the tree holds 0.4.0 code; VERSION changes at release)")
+    ap.add_argument("--modes", default="observe,enforce")
     a = ap.parse_args()
     fake_credentials()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     reports = {}
-    for mode in ("observe", "enforce"):
-        reports[mode] = Lab(mode, end_s=a.end).run()
+    for mode in a.modes.split(","):
+        reports[mode] = Lab(mode, end_s=a.end, assume_version=a.assume_version).run()
     (out / "report.json").write_text(json.dumps(reports, indent=2))
     from .report import render
     (out / "report.html").write_text(render(reports))

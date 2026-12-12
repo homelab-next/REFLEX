@@ -142,7 +142,17 @@ def observations_from_logs(aws, cfg, policy, keys, budget, now, stats=None, stor
     waf_keys = [k for k in keys if WAF_MARKER in k]
     cand, skipped, joins = [], 0, []
     flow_keys, alb_keys = [k for k in keys if FLOW_MARKER in k], [k for k in keys if ALB_MARKER in k]
-    alb_lines = list(_read_each(aws, cfg, alb_keys, budget, stats)) if alb_keys else []
+    resp, acc = riskflow.ResponseCollector(), None
+    if alb_keys:                                  # one streaming pass over the access logs: the large-response rule and the answer-code summary; no list of lines is kept
+        def alb_tee():
+            for ln in _read_each(aws, cfg, alb_keys, budget, stats):
+                resp.feed(ln)
+                yield ln
+        if policy["access"]["enabled"]:
+            acc = access.summarise_access(access.records("alb", alb_tee()), policy, policy["login_paths"])
+        else:
+            for _ in alb_tee():
+                pass
     if waf_keys:
         decoys = sorted(set(policy["decoy_paths"]["suggested"]) | set(policy["decoy_paths"]["confirmed"]))
         est = _established(aws, cfg)
@@ -153,8 +163,8 @@ def observations_from_logs(aws, cfg, policy, keys, budget, now, stats=None, stor
                 col.feed(ln)
                 yield ln
         s = summarise_waf(tee(_read_each(aws, cfg, waf_keys, budget, stats)), decoys, login_paths=policy["login_paths"])
-        if alb_lines and policy["access"]["enabled"]:         # the answer codes of the same requests: what lets answer-driven probing be seen in the burst path
-            s["access"] = access.summarise_access(access.records("alb", alb_lines), policy, policy["login_paths"])
+        if acc is not None:                                    # the answer codes of the same requests: what lets answer-driven probing be seen in the burst path
+            s["access"] = acc
         cand, skipped = _from_summary(s, policy, now)
         more, joins, hits, meta = col.observations(now)
         behaving = {o["entity"] for o in cand if o["rule"] in BEHAVIOUR_RULES}          # a client WAF let through whose BEHAVIOUR is flagged is joined like an exploit signal (3.4)
@@ -170,15 +180,15 @@ def observations_from_logs(aws, cfg, policy, keys, budget, now, stats=None, stor
             cand += _joins(store, joins, now, stats)
             _list_hits(store, policy, hits, now)
             _brake(aws, cfg, policy, col, now, stats)
-    if alb_lines and not waf_keys and policy["access"]["enabled"]:
+    if acc is not None and not waf_keys:
         # an access-log file that arrives on its own (it usually does, later than the WAF object): the answer codes alone are enough for the answer-driven rules
         s = summarise_waf([], sorted(set(policy["decoy_paths"]["suggested"]) | set(policy["decoy_paths"]["confirmed"])), login_paths=policy["login_paths"])
-        s["access"] = access.summarise_access(access.records("alb", alb_lines), policy, policy["login_paths"])
+        s["access"] = acc
         cand, skipped = _from_summary(s, policy, now)
     if (flow_keys or joins) and store is not None:
         cand = list(cand) + riskflow.observe(aws, store, policy, cfg.first_seen_table, _read_each(aws, cfg, flow_keys, budget, stats), joins, now, stats)
-    if alb_lines:
-        cand = list(cand) + riskflow.large_responses(alb_lines, now)
+    if alb_keys:
+        cand = list(cand) + resp.observations(now)
     return cand, skipped
 
 

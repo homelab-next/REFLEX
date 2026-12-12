@@ -228,37 +228,54 @@ def _part(*items):
     return hashlib.sha256(repr(items).encode()).hexdigest()[:20]
 
 
-def large_responses(lines, now):
-    """`large_response`: from ALB access-log lines, one client sent 200 MB or more in the run, or asked for 500 or more distinct paths under one prefix. Observations on the
-    client's address. Fixed floors (no baseline): the finding's evidence says so. Bounded to 5000 clients."""
-    per, out = {}, []
-    for ln in lines:
+class ResponseCollector:
+    """`large_response` from ALB access-log lines, one line at a time (no list of lines is kept): one client sent 200 MB or more in the run, or asked for 500 or more
+    distinct paths under one prefix. Observations on the client's address. Fixed floors (no baseline): the evidence says so. Bounded to 5000 clients."""
+
+    def __init__(self):
+        self.per = {}
+
+    def feed(self, ln):
         r = parse_alb_bytes(ln)
         if r is None:
-            continue
+            return
         ts, ip, sent, path = r
-        c = per.get(ip)
+        c = self.per.get(ip)
         if c is None:
-            if len(per) >= 5000:
-                continue
-            c = per[ip] = {"bytes": 0, "first": ts, "last": ts, "paths": defaultdict(set)}
+            if len(self.per) >= 5000:
+                return
+            c = self.per[ip] = {"bytes": 0, "first": ts, "last": ts, "paths": {}}
         c["bytes"] += sent
         c["first"], c["last"] = min(c["first"], ts), max(c["last"], ts)
-        pre = c["paths"][prefix_of(path)]
+        pre = c["paths"].get(prefix_of(path))
+        if pre is None:
+            if len(c["paths"]) >= 20:
+                return
+            pre = c["paths"][prefix_of(path)] = set()
         if len(pre) < RESPONSE_OBJECTS + 1:
             pre.add(path)
-    for ip, c in sorted(per.items()):
-        many = max(((len(v), k) for k, v in c["paths"].items()), default=(0, ""))
-        if c["bytes"] >= FLOORS["response"]:
-            ev = f"{c['bytes'] // 1048576} MB sent to one client in a run (fixed floor of 200 MB, no baseline)"
-        elif many[0] >= RESPONSE_OBJECTS:
-            ev = f"{RESPONSE_OBJECTS} or more distinct paths under {many[1]} (fixed floor of {RESPONSE_OBJECTS}, no baseline)"
-        else:
-            continue
-        o = riskadapter.make_observation(riskadapter._addr(ip) or "addr:" + ip, "large_response", ev, _iso(c["first"]), _iso(c["last"]), now)
-        if o:
-            out.append(o)
-    return out
+
+    def observations(self, now):
+        out = []
+        for ip, c in sorted(self.per.items()):
+            many = max(((len(v), k) for k, v in c["paths"].items()), default=(0, ""))
+            if c["bytes"] >= FLOORS["response"]:
+                ev = f"{c['bytes'] // 1048576} MB sent to one client in a run (fixed floor of 200 MB, no baseline)"
+            elif many[0] >= RESPONSE_OBJECTS:
+                ev = f"{RESPONSE_OBJECTS} or more distinct paths under {many[1]} (fixed floor of {RESPONSE_OBJECTS}, no baseline)"
+            else:
+                continue
+            o = riskadapter.make_observation(riskadapter._addr(ip) or "addr:" + ip, "large_response", ev, _iso(c["first"]), _iso(c["last"]), now)
+            if o:
+                out.append(o)
+        return out
+
+
+def large_responses(lines, now):
+    col = ResponseCollector()
+    for ln in lines:
+        col.feed(ln)
+    return col.observations(now)
 
 
 def observe(aws, store, policy, first_seen_table, lines, joins, now, stats):

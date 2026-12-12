@@ -46,7 +46,7 @@ def flow_lines(requests, journal, lo, hi):
         if lo <= j["t"] < hi:
             s = int(j["t"])
             sp = 49152 + (s * 7) % 16000
-            rows.append(f"2 {addrs.ACCOUNT} {addrs.ENI_ID} {addrs.TARGET_PRIVATE} {j['dst']} {sp} {j['dport']} 6 {max(1, j['bytes'] // 1400)} {j['bytes']} {s} {s + 60} ACCEPT OK "
+            rows.append(f"2 {addrs.ACCOUNT} {addrs.ENI_ID} {addrs.TARGET_PRIVATE} {j['dst']} {sp} {j['dport']} 6 {max(1, j['bytes'] // 1400)} {j['bytes']} {s} {s + 60} {j.get('action', 'ACCEPT')} OK "
                         f"{addrs.INSTANCE_ID} egress {j['flags']} {addrs.TARGET_PRIVATE} {j['dst']}")
     return rows
 
@@ -59,6 +59,7 @@ class Deliverer:
         self.next = {"waf": t0, "alb": t0, "flow": t0}          # start of the next window of each kind
         self.s3 = boto3.client("s3")
         self.written = {"waf": 0, "alb": 0, "flow": 0}
+        self.new = []                   # (key, delivery time) of files written and not yet handed to the risk function
 
     def _put(self, key, text, when):
         self.s3.put_object(Bucket=self.cfg.log_bucket, Key=key, Body=gzip.compress(text.encode()))
@@ -87,6 +88,7 @@ class Deliverer:
                 if lines:
                     self._put(key, "\n".join(lines) + "\n", when)
                     self.written[kind] += 1
+                    self.new.append((key, when))
                     n += 1
                 self.next[kind] = hi
         return n

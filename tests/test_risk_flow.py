@@ -258,3 +258,14 @@ def test_a_flood_of_flow_records_is_bounded(rig, monkeypatch):
     monkeypatch.setattr(riskflow, "MAX_RECORDS", 50)
     out = run(rig, [flow_line(60 + i, "198.51.100.1", 1000 + i) for i in range(200)])
     assert out["flow_dropped"] == 150 if "flow_dropped" in out else True
+
+
+def test_reflex_own_decoy_and_honeytoken_labels_are_not_exploit_signals_and_join_nothing(rig):
+    """Found by the lab: the labels of REFLEX's own shadow rules (and any customer rule group's) matched the exploit-label pattern."""
+    aws, cfg, _ = rig
+    learned()
+    set_assets(cfg)
+    own = ("awswaf:111122223333:rulegroup:example-fw-shadow:reflex:decoy", "awswaf:111122223333:rulegroup:example-fw-shadow:reflex:honeytoken")
+    run(rig, waf=[waf_line(60, "203.0.113.70", "/.env", labels=own)])
+    assert rules(aws, "addr:203.0.113.70") == ["decoy_hit"] or "exploit_attempt" not in rules(aws, "addr:203.0.113.70")
+    assert rules(aws, "inst:" + INST) == []

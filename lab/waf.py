@@ -5,6 +5,9 @@ NotStatement, IPSetReferenceStatement (IPv4), ByteMatchStatement on UriPath, Sin
 transformations NONE/LOWERCASE and the five positional constraints; RateBasedStatement per address (IP) over its window, with a
 scope-down; the actions Count (non-terminating), Block (with a fixed custom response) and Allow; rule labels with WAF's namespace.
 
+ONE EMULATED MANAGED RULE (lab only, said plainly): a request that carries the text `${jndi:` gets the label AWS's known-bad-inputs group attaches to such a request
+(`awswaf:managed:aws:known-bad-inputs:Log4JRCE_QUERYSTRING`), as a Count, so that the 0.4.0 exploit signal has an input here. Nothing else of the managed groups is reproduced.
+
 WHAT IT DOES NOT REPRODUCE (said plainly): managed rule groups, SQLi/XSS/regex/size/geo/label-match/ASN statements, body inspection,
 Captcha and Challenge (they are treated as Count and flagged in the log), JA3/JA4 aggregation (a custom-key rate rule never matches here),
 forwarded-IP configuration, IPv6, WCU limits, and above all WAF's timing: real WAF applies an IP set or rule update after a delay it does not
@@ -162,9 +165,19 @@ class StandInWaf:
                "httpRequest": {"clientIp": req["ip"], "country": "ZZ",
                                "headers": [{"name": k, "value": v} for k, v in req["headers"]],
                                "uri": req["uri"], "args": req["args"], "httpVersion": "HTTP/1.1", "httpMethod": req["method"], "requestId": "1-" + rid}}
+        if MANAGED_EMULATION_MARK in _blob(req):          # the lab's emulation of one managed rule (see the module doc): the label AWS's own group would attach
+            labels = labels + [MANAGED_EMULATION_LABEL]
         if labels:
             rec["labels"] = [{"name": n} for n in labels]
         return decision, rec
+
+
+MANAGED_EMULATION_MARK = "${jndi:"
+MANAGED_EMULATION_LABEL = "awswaf:managed:aws:known-bad-inputs:Log4JRCE_QUERYSTRING"
+
+
+def _blob(req):
+    return (req.get("uri") or "") + "?" + (req.get("args") or "") + " " + " ".join(f"{k}: {v}" for k, v in req.get("headers", []))
 
 
 def _walk(node):

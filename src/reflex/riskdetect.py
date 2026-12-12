@@ -29,7 +29,7 @@ COMBO_POINTS = {2: 20, 3: 35, 4: 45}
 TRAITS = ("ua_tls_mismatch", "script_ua", "platform_shift", "fp_fanout", "indicator")
 ATTACK_RULES = ("tool_token", "probe_marker", "probe_marker_weak", "exploit_attempt", "block_adapt")
 SCRIPT_FAMILIES = ("python", "go", "nodejs", "curl")
-LABEL_RE = re.compile(r"^awswaf:(managed:)?[A-Za-z0-9:_.-]{3,110}$")
+LABEL_RE = re.compile(r"^awswaf:managed:[A-Za-z0-9:_.-]{3,110}$")      # only a managed group's own label: REFLEX's own decoy and honeytoken labels, and the customer's, are never an exploit class
 BENIGN_LABEL_PARTS = ("allow", "http-status", "ipreputation", "anonymousiplist:hostinghp")        # a label that is not an exploit class
 
 

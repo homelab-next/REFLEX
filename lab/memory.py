@@ -20,7 +20,7 @@ from pathlib import Path
 from .load import waf_line, PUBLIC_FIRST_OCTET
 from .simclock import START, iso
 
-FUNCS = ("summarise_waf_flow", "summarise_all", "access", "sensor", "breaker", "score")
+FUNCS = ("summarise_waf_flow", "summarise_all", "access", "sensor", "breaker", "score", "risk")
 LAMBDA_MB = 512                 # template.yaml Globals.Function.MemorySize unless a function says otherwise (the lab reads it from the template)
 CHUNK = 25_000
 
@@ -145,7 +145,11 @@ def _stub(root):
 
         def get_parameter(self, name):
             return json.dumps({"version": 1, "mode": "observe", "model": "off", "decoy_paths": {"confirmed": ["/.env"]},
-                               "access": {"enabled": True}, "sensors": {"enabled": True}})
+                               "access": {"enabled": True}, "sensors": {"enabled": True},
+                               "risk": {"mode": "observe", "assets": [{"name": "shop", "hosts": ["example.test"], "path_prefixes": [], "instances": ["i-0123456789abcdef0"]}]}})
+
+        def get_item(self, table, pk, sk):
+            return None                                   # the first-seen table: no row, no learning start
 
         def put_object(self, bucket, key, body, **k):
             self.puts += 1
@@ -182,6 +186,18 @@ def child(func, root):
         out = stages.summarise_sensors(aws, cfg, None, logread.Budget(), policy)["totals"]
     elif func == "breaker":
         out = breaker.check(aws, cfg, now)
+    elif func == "risk":
+        # one invocation of the risk function at its template settings (512 MB, 120 s, batch of 10): eight WAF objects, the flow object and the access-log object, in memory
+        # tables (the lab has no DynamoDB; the stored state is small next to the log lines, which is what this measures)
+        import dataclasses
+        from reflex import risk, riskstore
+        rcfg = dataclasses.replace(cfg, risk_enabled=True, risk_table="t", first_seen_table="fs", normalise_function="")
+        keys = [str(p.relative_to(root)) for p in sorted(Path(root).rglob("*.log.gz"))]
+        waf = [k for k in keys if "/WAFLogs/" in k][:8]
+        rest = [k for k in keys if "/vpcflowlogs/" in k or "/elasticloadbalancing/" in k]
+        recs = [{"messageId": f"m{i}", "eventSource": "aws:sqs", "body": json.dumps({"Records": [{"eventSource": "aws:s3", "eventTime": now[:-1] + ".000Z",
+                "s3": {"bucket": {"name": "b"}, "object": {"key": k}}}]})} for i, k in enumerate(waf + rest)]
+        out = risk.risk_run(aws, rcfg, {"Records": recs}, now, store=riskstore.MemoryStore())
     elif func == "score":
         from reflex import heuristics
         from reflex.scoring import replay

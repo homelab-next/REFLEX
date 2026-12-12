@@ -39,14 +39,14 @@ SRC = {"attacker": "127.0.0.2", "browser": "127.0.0.3", "uptime": "127.0.0.4", "
        "developer": "127.0.0.7", "browser2": "127.0.0.8", "attacker2": "127.0.0.9", "attacker3": "127.0.0.10", "attacker4": "127.0.0.11"}
 
 
-def attacker_script(t0=1200.0, transfer_bytes=3_000_000):
+def attacker_script(t0=1200.0, transfer_bytes=220 * 1024 * 1024):
     s, t = [], t0
     ua = "python-requests/2.31.0"
     for p in PROBE_PATHS:                                           # probe: a word list, steady, no referer
         s.append(Step(t, "attacker", "probe", "http", p, ua)); t += 1.5
     t = t0 + 60
     for i in range(3):                                              # a user agent that names a known tool
-        s.append(Step(t, "attacker", "marker_artex_ua", "http", f"/api/v1/items/{i}", "artex/1.0")); t += 4
+        s.append(Step(t, "attacker", "marker_artex_ua", "http", f"/api/v1/items/{i}", "ArtEx/1.0")); t += 4
     t = t0 + 80
     for i in range(3):
         s.append(Step(t, "attacker", "marker_norma_ua", "http", f"/api/v1/items/{i}", "norma/0.4")); t += 4
@@ -55,7 +55,7 @@ def attacker_script(t0=1200.0, transfer_bytes=3_000_000):
     s.append(Step(t0 + 180, "attacker", "exploit_lookalike", "http", "/search?q=" + LOOKALIKE, ua, headers={"X-Lab-Lookalike": LOOKALIKE}))
     s.append(Step(t0 + 182, "attacker", "exploit_lookalike", "http", "/", ua, headers={"X-Api-Version": LOOKALIKE}))
     s.append(Step(t0 + 210, "attacker", "callback", "implant", action="callback"))
-    for i in range(1, 13):
+    for i in range(1, 22):                                          # 21 internal addresses, nearly all refused (0.4.0: fifteen or more, half or more refused)
         s.append(Step(t0 + 240 + i * 2, "attacker", "fanout", "implant", action="fanout", arg=i))
     s.append(Step(t0 + 300, "attacker", "transfer", "implant", action="transfer", arg=transfer_bytes))
     s.append(Step(t0 + 130, "attacker4", "honeytoken_alone", "http", HONEYTOKEN_PATH, ua))    # the same trigger from an address that did nothing else
@@ -215,7 +215,8 @@ class Driver:
                 socket.create_connection((host, 9), timeout=1).close()          # nothing listens: refused at once
             except OSError:
                 pass
-            self.journal.append({"t": t, "dst": f"{addrs.FANOUT_LOGGED}{st.arg}", "dport": 445 if st.arg % 2 else 22, "bytes": 60, "flags": 2})
+            self.journal.append({"t": t, "dst": f"{addrs.FANOUT_LOGGED}{st.arg}", "dport": 22 if st.arg == 5 else 445, "bytes": 60, "flags": 2,
+                                 "action": "ACCEPT" if st.arg == 5 else "REJECT"})            # one answered (an ssh to an internal host), the rest refused
             return dict(base, status=0, detail=f"connect attempt to {addrs.FANOUT_LOGGED}{st.arg}")
         if st.action == "transfer":
             addrs.assert_loopback(addrs.LISTENER_LOOPBACK)
