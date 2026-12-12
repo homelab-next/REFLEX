@@ -207,3 +207,68 @@ def test_a_flood_of_throwaway_addresses_cannot_fill_the_watch_cap(env, monkeypat
     got = _addresses(aws, cfg, "validated")
     assert len(got) == 4 and "203.0.113.99/32" in got                       # the decoy hit first, then three of the six throwaway addresses
     assert sum("headroom" in r["detail"] for r in pipe.ledger(aws, cfg, "rejected").values()) == 3
+
+
+# ---- plausible: logs are streamed under a budget, and hitting it is never silent -----------------------------------------
+def test_stream_lines_matches_whole_object_reading_and_cuts_a_huge_line(env):
+    aws, cfg = env
+    s3 = _boto3.client("s3")
+    text = "alpha\nbeta\r\n" + "x" * 5000 + "\n\nlast-without-newline"
+    s3.put_object(Bucket=cfg.work_bucket, Key="t/plain", Body=text.encode())
+    s3.put_object(Bucket=cfg.work_bucket, Key="t/gz", Body=_gzip.compress(text.encode()))
+    for k in ("t/plain", "t/gz"):
+        got = list(aws.stream_lines(cfg.work_bucket, k, max_line=100, chunk=7))
+        assert got == ["alpha", "beta", "x" * 100, "", "last-without-newline"], k
+    assert list(aws.stream_lines(cfg.work_bucket, "t/gz")) == text.replace("\r", "").split("\n")
+
+
+def _put_logs(cfg, n_objects, lines_each):
+    for i in range(n_objects):
+        body = "\n".join(_line(f"203.0.113.{i + 1}", f"/p{j}", ts=1797069600000 + j) for j in range(lines_each))
+        _boto3.client("s3").put_object(Bucket=cfg.log_bucket, Key=f"{pipe.BASE}o{i:02d}.log.gz", Body=_gzip.compress(body.encode()))
+
+
+def _findings(aws, cfg):
+    return [json.loads(aws.get_text(cfg.work_bucket, k)) for k, _ in aws.list_keys(cfg.work_bucket, "findings/")]
+
+
+def test_summarise_says_so_when_it_runs_out_of_bytes(env, monkeypatch):
+    aws, cfg = pipe.setup(env, monkeypatch, POL, [])
+    _put_logs(cfg, 6, 40)
+    from reflex import logread
+    monkeypatch.setattr(logread, "DEFAULT_BYTES", 5000)
+    out = stages.summarise(aws, cfg, T1)
+    assert out["waf_budget_hit"] == 1 and 0 < out["waf_requests"] < 240                       # read some, said so
+    f = [a for a in _findings(aws, cfg) if a["type"] == "log_budget"]
+    assert f and f[0]["data"]["reason"] == "bytes" and int(f[0]["data"]["objects_skipped"]) >= 1
+
+
+def test_summarise_says_so_when_it_runs_out_of_time(env, monkeypatch):
+    aws, cfg = pipe.setup(env, monkeypatch, POL, [])
+    _put_logs(cfg, 4, 10)
+    from reflex import logread
+    ticks = iter(range(0, 10000, 40))                       # each look at the clock is 40 s later
+    monkeypatch.setattr(logread, "_clock", lambda: next(ticks))
+    out = stages.summarise(aws, cfg, T1)
+    assert out["waf_budget_hit"] == 1
+    assert any(a["type"] == "log_budget" and a["data"]["reason"] == "time" for a in _findings(aws, cfg))
+
+
+def test_a_run_that_reads_everything_raises_no_budget_event(env, monkeypatch):
+    aws, cfg = pipe.setup(env, monkeypatch, POL, [])
+    _put_logs(cfg, 3, 20)
+    out = stages.summarise(aws, cfg, T1)
+    assert out["waf_budget_hit"] == 0 and out["waf_requests"] == 60
+    assert not [a for a in _findings(aws, cfg) if a["type"] == "log_budget"]
+
+
+def test_the_breaker_says_so_when_it_cannot_read_the_whole_window(env, monkeypatch):
+    import dataclasses
+    from reflex import breaker, logread
+    aws, cfg = pipe.setup(env, monkeypatch, POL, [])
+    cfg = dataclasses.replace(cfg, kill_function="example-fw-kill")
+    _put_logs(cfg, 6, 40)
+    monkeypatch.setattr(logread, "DEFAULT_BYTES", 5000)
+    out = breaker.check(aws, cfg, "2026-12-12T10:30:00Z")
+    assert out["tripped"] == 0
+    assert any(a["type"] == "log_budget" and "circuit breaker" in a["title"] for a in _findings(aws, cfg))

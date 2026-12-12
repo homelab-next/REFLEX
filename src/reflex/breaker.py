@@ -5,6 +5,7 @@ record counts as 'blocked by the product' only by comparing its rule ids to the 
 from datetime import datetime, timedelta, timezone
 
 from . import alerts
+from . import logread
 from . import rulebuilder as rb
 from .aws_io import Aws
 from .config import Config
@@ -12,7 +13,6 @@ from .contracts import load_policy
 from .waf_summary import parse_waf_line
 
 FMT = "%Y-%m-%dT%H:%M:%SZ"
-MAX_OBJECT_BYTES = 50 * 1024 * 1024
 
 
 def blocked_by_product(rec, cfg: Config):
@@ -64,11 +64,13 @@ def check(aws: Aws, cfg: Config, now):
         return {"tripped": 0, "total": 0, "blocked": 0, "excluded": 0}
     since = datetime.strptime(now, FMT).replace(tzinfo=timezone.utc) - timedelta(minutes=br["window_minutes"])
 
-    def lines():
-        for k, size in aws.list_keys(cfg.log_bucket, "AWSLogs/", since, cfg.max_log_objects):
-            if "/WAFLogs/" in k and size <= MAX_OBJECT_BYTES:
-                yield from aws.get_text(cfg.log_bucket, k).splitlines()
-    total, blocked, excluded = measure(lines(), cfg, policy["decoy_paths"]["confirmed"])
+    keys = [k for k, size in aws.list_keys(cfg.log_bucket, "AWSLogs/", since, cfg.max_log_objects) if "/WAFLogs/" in k]
+    budget = logread.Budget()
+    lines = logread.read_lines(aws, cfg.log_bucket, keys, budget)
+    total, blocked, excluded = measure(lines, cfg, policy["decoy_paths"]["confirmed"])
+    ev_ = logread.budget_event(budget, "circuit breaker", now)
+    if ev_:                                      # it could not read the whole window: say so, then judge what it read
+        alerts.emit(aws, cfg, [ev_], now)
     if total < br["min_requests"] or blocked <= br["threshold_share"] * total:
         return {"tripped": 0, "total": total, "blocked": blocked, "excluded": excluded}
     alerts.emit(aws, cfg, [alerts.alert(

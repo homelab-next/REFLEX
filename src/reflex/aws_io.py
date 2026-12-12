@@ -128,6 +128,46 @@ class Aws:
             data = gzip.decompress(data)
         return data.decode("utf-8", errors="replace")
 
+    def stream_lines(self, bucket, key, max_line=1_000_000, chunk=65536):
+        """The lines of one object (gzip is detected), read in chunks: memory is one chunk plus one line, never the object. A line
+        longer than `max_line` bytes is cut there (the rest of it is read and dropped)."""
+        body = self.c("s3").get_object(Bucket=bucket, Key=key)["Body"]
+        head = body.read(2)
+
+        class _Joined:
+            def __init__(self):
+                self.pre = head
+
+            def read(self, n=-1):
+                if self.pre:
+                    out, self.pre = self.pre, b""
+                    return out + (body.read(n - len(out)) if n and n > 0 else body.read())
+                return body.read(n) if n and n > 0 else body.read()
+        f = gzip.GzipFile(fileobj=_Joined(), mode="rb") if head == b"\x1f\x8b" else _Joined()
+        buf, over = bytearray(), False
+        try:
+            while True:
+                data = f.read(chunk)
+                if not data:
+                    break
+                start = 0
+                while True:
+                    i = data.find(b"\n", start)
+                    part = data[start:] if i < 0 else data[start:i]
+                    if not over:
+                        buf += part
+                        if len(buf) > max_line:
+                            del buf[max_line:]
+                            over = True
+                    if i < 0:
+                        break
+                    yield bytes(buf).rstrip(b"\r").decode("utf-8", errors="replace")
+                    buf, over, start = bytearray(), False, i + 1
+            if buf:
+                yield bytes(buf).rstrip(b"\r").decode("utf-8", errors="replace")
+        finally:
+            body.close()
+
     def get_json(self, bucket, key):
         return json.loads(self.get_text(bucket, key))
 

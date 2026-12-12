@@ -9,7 +9,7 @@ from . import apply as apply_mod
 from . import enforce
 from . import events as ev
 from . import first_seen as fs
-from . import agent, alerts, guardduty, heuristics, validate as val
+from . import agent, alerts, guardduty, heuristics, logread, validate as val
 from . import connectors as conn
 from . import rulebuilder as rb
 from .aws_io import Aws
@@ -18,8 +18,6 @@ from .contracts import check_proposal, load_policy
 from .flow import summarise_flow
 from .scoring import replay, score
 from .waf_summary import parse_waf_line, summarise_waf
-
-MAX_OBJECT_BYTES = 50 * 1024 * 1024
 
 
 def _dt(iso):
@@ -30,11 +28,11 @@ def get_policy(aws: Aws, cfg: Config):
     return load_policy(aws.get_parameter(cfg.policy_param))
 
 
-def _read_lines(aws, cfg, since, marker, limit=None):
-    keys = [k for k, size in aws.list_keys(cfg.log_bucket, "AWSLogs/", since, limit or cfg.max_log_objects)
-            if marker in k and size <= MAX_OBJECT_BYTES]
-    for k in keys:
-        yield from aws.get_text(cfg.log_bucket, k).splitlines()
+def _read_lines(aws, cfg, since, marker, limit=None, budget=None):
+    """Log lines of the window, streamed under a budget (see logread). No object is skipped for its size any more: a
+    big or padded object is read until the budget is used, and the caller says so if it was."""
+    keys = [k for k, size in aws.list_keys(cfg.log_bucket, "AWSLogs/", since, limit or cfg.max_log_objects) if marker in k]
+    yield from logread.read_lines(aws, cfg.log_bucket, keys, budget or logread.Budget())
 
 
 def _recent_summaries(aws, cfg, kind, since_dt):
@@ -50,8 +48,10 @@ def summarise(aws, cfg, now):
     policy = get_policy(aws, cfg)
     since = _dt(now) - timedelta(minutes=cfg.window_minutes)
     decoys = sorted(set(policy["decoy_paths"]["suggested"]) | set(policy["decoy_paths"]["confirmed"]))
-    waf = summarise_waf(_read_lines(aws, cfg, since, "/WAFLogs/"), decoys, login_paths=policy["login_paths"])
-    flow = summarise_flow(_read_lines(aws, cfg, since, "/vpcflowlogs/"), policy, now)
+    wb, fb = logread.Budget(), logread.Budget()
+    waf = summarise_waf(_read_lines(aws, cfg, since, "/WAFLogs/", budget=wb), decoys, login_paths=policy["login_paths"])
+    flow = summarise_flow(_read_lines(aws, cfg, since, "/vpcflowlogs/", budget=fb), policy, now)
+    alerts.emit(aws, cfg, [e for e in (logread.budget_event(wb, "WAF summary", now), logread.budget_event(fb, "flow summary", now)) if e], now)
     aws.put_object(cfg.work_bucket, f"summaries/waf/{now}.json", json.dumps(waf))
     aws.put_object(cfg.work_bucket, f"summaries/flow/{now}.json", json.dumps(flow))
     t = waf["totals"]
@@ -66,7 +66,8 @@ def summarise(aws, cfg, now):
             f"(kept, with their long fields cut). Padding requests to hide them is a known evasion; look at the source.", now, "log_quality",
             {"unusable": str(round(share * 100)), "invalid": str(t["invalid_lines"]), "oversized": str(t["oversized_lines"])})], now)
     return {"waf_requests": t["requests"], "flow_rows": len(flow["outbound"]), "waf_invalid_lines": t["invalid_lines"],
-            "waf_oversized_lines": t["oversized_lines"], "waf_unusable_share_pct": round(share * 100)}
+            "waf_oversized_lines": t["oversized_lines"], "waf_unusable_share_pct": round(share * 100),
+            "waf_budget_hit": int(bool(wb.reason)), "flow_budget_hit": int(bool(fb.reason))}
 
 
 # ---- 2. first seen ----------------------------------------------------------------
@@ -218,9 +219,17 @@ def validate(aws, cfg, now):
 
 
 # ---- 5. score: replay new proposals, then score shadow rules ----------------------------------
+MAX_RECORDS = 150000          # about 150 MB of parsed records at most
+
+
 def _records(aws, cfg, now):
     since = _dt(now) - timedelta(hours=cfg.lookback_hours)
-    return [parse_waf_line(x) for x in _read_lines(aws, cfg, since, "/WAFLogs/", cfg.max_log_objects)]
+    b = logread.Budget(max_lines=MAX_RECORDS)             # parsed records are kept in memory, so the line budget is the tight one
+    recs = [parse_waf_line(x) for x in _read_lines(aws, cfg, since, "/WAFLogs/", cfg.max_log_objects, b)]
+    ev_ = logread.budget_event(b, "scoring stage", now)
+    if ev_:
+        alerts.emit(aws, cfg, [ev_], now)
+    return recs
 
 
 def score_stage(aws, cfg, now):
