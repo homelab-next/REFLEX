@@ -365,25 +365,27 @@ class WafCollector:
         for (ip, ja4), c in self.clients.items():
             by_ip.setdefault(ip, {})[ja4] = c
         shared = {ip for ip, d in by_ip.items() if self._is_proxy(ip) or len({k for k in d if k}) >= SHARED_FINGERPRINTS}
-        grouped = {}
-        for ip, d in by_ip.items():
-            if ip in shared:
-                for ja4, c in d.items():
+        grouped, listed_ents = {}, set()
+        for ip, d in sorted(by_ip.items()):
+            for ja4, c in sorted(d.items()):
+                if ip in shared:
                     e = self._entity(ip, ja4, True)
-                    if e:
-                        grouped.setdefault(e, (ip, c))
-            else:
-                m = Client()
-                for c in d.values():
-                    m.merge(c)
-                e = self._entity(ip, "", False)
-                if e:
-                    grouped[e] = (ip, m)
+                else:
+                    e = self._entity(ip, "", False)
+                if not e:
+                    continue
+                if c.listed:                      # a listed ADDRESS is left out by itself: the other addresses of its /64 are not exempt (a list entry exempts what it covers)
+                    listed_ents.add((e, bool(c.tokens or c.probes or c.exploit)))
+                    continue
+                cur = grouped.get(e)
+                if cur is None:
+                    grouped[e] = (ip, Client())
+                    cur = grouped[e]
+                cur[1].merge(c)                   # two addresses of one /64 (one entity) are merged, never overwritten
+        for e, flagged in sorted(listed_ents):
+            if flagged:
+                self.stats["listed_skipped"] += 1          # a listed tester: recorded as a count, never scored
         for ent, (ip, c) in sorted(grouped.items()):
-            if c.listed:
-                if c.tokens or c.probes or c.exploit:
-                    self.stats["listed_skipped"] += 1          # a listed tester: recorded as a count, never scored
-                continue
             out += self._client_obs(ent, c, now)
             for k in c.suspects:
                 hits.add(k)

@@ -79,3 +79,48 @@ def _is_json(s):
         return True
     except ValueError:
         return False
+
+
+# ---- IPv6: an entity is a /64 (0.4.0: its addresses are merged, and a list entry exempts only what it covers) --------------------------------
+V6A, V6B = "2001:db8:1:2::5", "2001:db8:1:2::9"
+ENT = "addr:2001:db8:1:2::/64"
+
+
+def test_two_addresses_of_one_slash_64_are_merged_not_overwritten():
+    _, o = obs([waf_line(60, V6A, "/", ua="ArtEx/1.0"), waf_line(61, V6B, "/x", args="q=zzz-nonexistent", ua=BROWSER_UA)])
+    assert {("tool_token", ENT), ("probe_marker", ENT)} <= set(rules(o)), rules(o)
+
+
+def test_the_same_in_either_order_of_the_lines():
+    a = [waf_line(60, V6A, "/", ua="ArtEx/1.0"), waf_line(61, V6B, "/x", args="q=zzz-nonexistent", ua=BROWSER_UA)]
+    assert rules(obs(a)[1]) == rules(obs(a[::-1])[1])
+
+
+def test_one_listed_address_does_not_exempt_the_rest_of_its_slash_64():
+    p = default_policy()
+    p["never_block"] = [V6A + "/128"]
+    col = riskdetect.WafCollector(p)
+    for ln in (waf_line(60, V6A, "/", ua="ArtEx/1.0"), waf_line(61, V6B, "/", ua="ArtEx/1.0", args="a=1")):
+        col.feed(ln)
+    o = col.observations(NOW)[0]
+    assert ("tool_token", ENT) in rules(o) and col.stats["listed_skipped"] == 1
+    only_listed = riskdetect.WafCollector(p)
+    only_listed.feed(waf_line(60, V6A, "/", ua="ArtEx/1.0"))
+    assert only_listed.observations(NOW)[0] == [] and only_listed.stats["listed_skipped"] == 1
+
+
+def test_a_list_entry_that_covers_the_whole_slash_64_exempts_it():
+    p = default_policy()
+    p["never_block"] = ["2001:db8:1:2::/64"]
+    col = riskdetect.WafCollector(p)
+    for ln in (waf_line(60, V6A, "/", ua="ArtEx/1.0"), waf_line(61, V6B, "/", ua="ArtEx/1.0")):
+        col.feed(ln)
+    assert col.observations(NOW)[0] == []
+
+
+def test_a_shared_pair_of_one_slash_64_is_merged_too():
+    pair = lambda ip, s: waf_line(s, ip, "/", ua="ArtEx/1.0", ja4="t13d1712h1_ab0a1bf427ad_8e6e362c5eac")      # noqa: E731
+    lines = [waf_line(10 + i, V6A, "/", ua=BROWSER_UA, ja4=f"t13d1516h2_{i:012x}_02713d6af862", headers=BROWSER_HEADERS) for i in range(9)] + [pair(V6A, 70)]
+    lines += [waf_line(20 + i, V6B, "/", ua=BROWSER_UA, ja4=f"t13d1516h2_{i:012x}_02713d6af862", headers=BROWSER_HEADERS) for i in range(9)] + [waf_line(71, V6B, "/q", args="q=zzz-nonexistent", ua="x", ja4="t13d1712h1_ab0a1bf427ad_8e6e362c5eac")]
+    _, o = obs(lines)
+    assert {("tool_token", ENT + "#ab0a1bf427ad"), ("probe_marker", ENT + "#ab0a1bf427ad")} <= set(rules(o)), rules(o)
