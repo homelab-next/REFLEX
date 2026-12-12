@@ -689,7 +689,7 @@ Resources:
               - {Sid: ReadFlowSummariesFindingsGuardDutyAndTheCountryTable, Effect: Allow, Action: "s3:GetObject", Resource: [!Sub "${WorkBucket.Arn}/summaries/flow/*", !Sub "${WorkBucket.Arn}/findings/*", !Sub "${WorkBucket.Arn}/guardduty/*", !Sub "${WorkBucket.Arn}/config/*"]}
               - {Sid: ListWork, Effect: Allow, Action: "s3:ListBucket", Resource: !GetAtt WorkBucket.Arn}
               - {Sid: WriteFindings, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/findings/*"}
-              - {Sid: FirstSeenTable, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem"], Resource: !GetAtt FirstSeenTable.Arn}
+              - {Sid: FirstSeenTable, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query"], Resource: !GetAtt FirstSeenTable.Arn}
               - {Sid: ReadPolicy, Effect: Allow, Action: "ssm:GetParameter", Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy"}
               - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
               - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${FirstSeenLogs.Arn}:*"}
@@ -724,7 +724,7 @@ Resources:
             Version: "2012-10-17"
             Statement:
               - {Sid: ReadWafSummaries, Effect: Allow, Action: "s3:GetObject", Resource: !Sub "${WorkBucket.Arn}/summaries/waf/*"}
-              - {Sid: LedgerReadWrite, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query"], Resource: [!GetAtt LedgerTable.Arn, !Sub "${LedgerTable.Arn}/index/state-index"]}
+              - {Sid: LedgerReadWrite, Effect: Allow, Action: ["dynamodb:PutItem", "dynamodb:Query"], Resource: [!GetAtt LedgerTable.Arn, !Sub "${LedgerTable.Arn}/index/state-index"]}
               - {Sid: ReadNeverBlock, Effect: Allow, Action: "wafv2:GetIPSet", Resource: !GetAtt NeverBlockIpSet.Arn}
               - {Sid: ReadPolicy, Effect: Allow, Action: "ssm:GetParameter", Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy"}
               - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
@@ -742,7 +742,8 @@ Resources:
             Statement:
               - {Sid: ReadLogs, Effect: Allow, Action: "s3:GetObject", Resource: !Sub "${LogBucket.Arn}/AWSLogs/*"}
               - {Sid: ListLogs, Effect: Allow, Action: "s3:ListBucket", Resource: !GetAtt LogBucket.Arn}
-              - {Sid: LedgerReadWrite, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query"], Resource: [!GetAtt LedgerTable.Arn, !Sub "${LedgerTable.Arn}/index/state-index"]}
+              - {Sid: LedgerReadWrite, Effect: Allow, Action: ["dynamodb:PutItem", "dynamodb:Query"], Resource: [!GetAtt LedgerTable.Arn, !Sub "${LedgerTable.Arn}/index/state-index"]}
+              - {Sid: WriteFindings, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/findings/*"}
               - {Sid: ReadPolicy, Effect: Allow, Action: "ssm:GetParameter", Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy"}
               - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
               - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${ScoreLogs.Arn}:*"}

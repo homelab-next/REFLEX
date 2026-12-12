@@ -29,10 +29,10 @@ PEOPLE_ROLES = {"ApproverRole"}         # for people, not for a function
 # pipeline needs on its own buckets, tables and queue; the design's table leaves those out.)
 EXPECTED_ACTIONS = {
     "SummariseRole": {"s3:GetObject", "s3:ListBucket", "s3:PutObject", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
-    "FirstSeenRole": {"s3:GetObject", "s3:ListBucket", "s3:PutObject", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "FirstSeenRole": {"s3:GetObject", "s3:ListBucket", "s3:PutObject", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
     "ProposeRole": {"s3:GetObject", "s3:ListBucket", "s3:PutObject", "dynamodb:GetItem", "dynamodb:PutItem", "bedrock:InvokeModel", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
-    "ValidateRole": {"s3:GetObject", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "wafv2:GetIPSet", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
-    "ScoreRole": {"s3:GetObject", "s3:ListBucket", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "ValidateRole": {"s3:GetObject", "dynamodb:PutItem", "dynamodb:Query", "wafv2:GetIPSet", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "ScoreRole": {"s3:GetObject", "s3:ListBucket", "s3:PutObject", "dynamodb:PutItem", "dynamodb:Query", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
     "ApplyRole": {"wafv2:GetRuleGroup", "wafv2:UpdateRuleGroup", "wafv2:GetIPSet", "wafv2:UpdateIPSet", "wafv2:CheckCapacity", "s3:PutObject", "s3:GetObject", "ssm:GetParameter", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "logs:CreateLogStream", "logs:PutLogEvents"},
     "KillRole": {"wafv2:GetRuleGroup", "wafv2:UpdateRuleGroup", "wafv2:GetIPSet", "wafv2:UpdateIPSet", "ssm:PutParameter", "s3:PutObject", "logs:CreateLogStream", "logs:PutLogEvents"},
     "BreakerRole": {"s3:GetObject", "s3:ListBucket", "s3:PutObject", "ssm:GetParameter", "lambda:InvokeFunction", "logs:CreateLogStream", "logs:PutLogEvents"},

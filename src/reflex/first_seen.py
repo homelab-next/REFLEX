@@ -44,7 +44,7 @@ class MemoryStore:
         r = self.items[(pk, sk)]
         r["last_seen"], r["count"], r["ttl"] = now_iso, r["count"] + 1, ttl
 
-    def count(self, pk, limit=10):
+    def count_sources(self, pk, limit=10):
         return min(limit, sum(1 for (p, _) in self.items if p == pk))
 
     def get_meta(self):
@@ -68,7 +68,7 @@ class DynamoStore:
     def touch(self, pk, sk, now_iso, ttl):
         self.aws.touch_first_seen(self.table, pk, sk, now_iso, ttl)
 
-    def count(self, pk, limit=10):
+    def count_sources(self, pk, limit=10):
         return self.aws.count_pk(self.table, pk, limit)
 
     def get_meta(self):
@@ -188,7 +188,7 @@ def process(rows, store, policy, now_iso, countries=None):
         return True
 
     def dest_sources(dpk):
-        return store.count(dpk, fs["rare_max_sources"]) + sum(1 for (p, _) in pending if p == dpk)
+        return store.count_sources(dpk, fs["rare_max_sources"]) + sum(1 for (p, _) in pending if p == dpk)
 
     found = []                                  # (finding, is_ssh, the sightings of its row)
     for r in rows:
