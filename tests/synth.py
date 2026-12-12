@@ -19,7 +19,7 @@ def at(sec):
     return (BASE_T + timedelta(seconds=sec)).strftime(FMT)
 
 
-BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.6723.58 Safari/537.36"
 BROWSER_HEADERS = (("Accept-Language", "en-GB"), ("Sec-Fetch-Mode", "navigate"))
 
 
