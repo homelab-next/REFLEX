@@ -19,10 +19,14 @@ Parameters:
     Description: CLOUDFRONT only in us-east-1. One install per scope.
   ShadowCapacity:
     Type: Number
-    Default: 100
+    Default: 600
     MinValue: 10
     MaxValue: 1500
-    Description: WCU of the shadow rule group; fixed when it is created.
+    Description: >-
+      WCU of the shadow rule group; FIXED when it is created (WAF cannot change it). 600 holds what the product ships: the watch rule, 20 decoys, 20 honeytokens, the site-wide rate rule and
+      10 rate-rule proposals, by the capacity table in the AWS documentation (an estimate: WAF's CheckCapacity is the authority). Each attack-tool token you write in the policy
+      is EXTRA, about 15 to 23 WCU (a contains or contains-word match costs about 10, each text transformation 10 more; an exact match with no transformation 5): 20 tokens need about 480 more.
+      The group counts against your web ACL's 1500 WCU. If it is made too small, the product writes the decoys and honeytokens first and the rest as they fit, and sends an alert for what did not.
   EnforceCapacity:
     Type: Number
     Default: 100

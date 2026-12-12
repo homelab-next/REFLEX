@@ -6,6 +6,11 @@ from dataclasses import dataclass, field
 
 from . import contracts, egress, untrusted
 from .rulebuilder import MIN_RATE_LIMIT, RULE_WCU_ESTIMATE, rate_rule_name, touches_protected
+
+
+def _rate_wcu(f):
+    """A rate rule keyed by a TLS fingerprint costs far more than one keyed by address (an estimate; see rulebuilder.WCU_TABLE)."""
+    return RULE_WCU_ESTIMATE["rate" if f.get("count_by") == "address" else "rate_fingerprint"]
 from .scoring import established_clients
 
 PATH_RE = re.compile(r"^/[\x21-\x7e]{1,199}$")
@@ -150,7 +155,7 @@ def validate_one(p, ctx):
             v.append("already in the shadow group")
         elif len(ctx.existing_rates) >= pol["caps"]["shadow_rate_rules_total"]:
             v.append("cap: shadow rate rules are at the limit")
-        if ctx.wcu_used + RULE_WCU_ESTIMATE["rate"] > ctx.wcu_capacity:
+        if ctx.wcu_used + _rate_wcu(f) > ctx.wcu_capacity:
             v.append("capacity: the rule group has no room (estimate)")
     elif p["kind"] == "decoy_path":
         path = f["path"]
@@ -196,7 +201,7 @@ def validate_batch(proposals, ctx):
                 ctx.wcu_used += RULE_WCU_ESTIMATE["decoy"]
             elif p["kind"] == "rate_limit":
                 ctx.existing_rates.add(rate_rule_name(p["fields"]))
-                ctx.wcu_used += RULE_WCU_ESTIMATE["rate"]
+                ctx.wcu_used += _rate_wcu(p["fields"])
             elif p["kind"] in contracts.MODULE_KINDS:
                 ctx.nfw_used += 2 if p["kind"] == "nfw_domain" else 1
             else:

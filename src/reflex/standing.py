@@ -9,6 +9,8 @@ evaluates them in the request path, so they need no lane and no timer; this file
 Every rule is 'the condition AND NOT the never-block set'. Every write is a snapshot, the lock token and the drift rule of
 `enforce.update_group`. Nothing here is a proposal: the customer's policy is the instruction, and a rate rule `block` is the
 customer's own explicit decision in place of the person the design asks for when the agent proposes one."""
+from botocore.exceptions import ClientError
+
 from . import alerts
 from . import enforce, riskbrake, risksignals
 from . import rulebuilder as rb
@@ -17,6 +19,53 @@ from .config import Config
 
 OWNED_SHADOW = (rb.HONEY_PREFIX, rb.INLINE_RATE, rb.TOOL_PREFIX)         # names this file may also REMOVE from the shadow group when the policy no longer asks for them
 OWNED_ENFORCE = (rb.INLINE_RATE, rb.TOOL_PREFIX)
+
+
+# The order standing rules are added in when the group may not hold them all: what the product's own detection stands on first (the decoys and the honeytokens, which also feed the
+# fast lane), then the site-wide rate rule, then the customer's attack-tool tokens, each of which costs the most. A rule that does not fit never stops one after it that does.
+ADD_ORDER = (rb.BLOCK_RULE, rb.ANSWER_PREFIX, rb.DECOY_PREFIX, rb.HONEY_PREFIX, rb.INLINE_RATE, rb.TOOL_PREFIX)
+
+
+def _rank(rule):
+    for i, p in enumerate(ADD_ORDER):
+        if rule["Name"].startswith(p):
+            return i
+    return len(ADD_ORDER)
+
+
+def wcu_needed(policy_caps, max_tokens=risksignals.MAX_CUSTOMER_TOKENS, honeytokens=20):
+    """The capacity the SHIPPED rules and the ALLOWED customer rules can need together, by `rulebuilder.estimate_wcu` (CHECK: an estimate): the watch rule, the decoys up to the
+    cap, the honeytokens, the site-wide rate rule, the rate-rule proposals up to the cap at the dearest kind (a fingerprint key), and the customer's attack-tool tokens at their dearest
+    form. Returns (shipped, with the customer's tokens). The template's ShadowCapacity is sized from the first; a group made smaller keeps what fits, in the order above."""
+    never = "arn:never"
+    decoy = rb.estimate_wcu(rb.build_decoy_rule("/x", never))
+    honey = rb.estimate_wcu(rb.build_honeytoken_rule({"path": "/xxxx"}, never))
+    rate = rb.estimate_wcu(rb.build_inline_rate_rule("/x", 100, 60, never))
+    fp = rb.rate_wcu({"path_prefix": "/x", "count_by": "ja4_path", "limit": 100, "window_s": 60})
+    tok = max(rb.estimate_wcu(rb.build_tool_token_rule({"token": "toolname", "match": m, "case": c}, never)) for m in ("exact", "starts_with", "contains", "word") for c in ("sensitive", "insensitive"))
+    shipped = rb.RULE_WCU_ESTIMATE["watch"] + decoy * policy_caps["shadow_decoys_total"] + honey * honeytokens + rate + fp * policy_caps["shadow_rate_rules_total"]
+    return shipped, shipped + tok * max_tokens
+
+
+def fit_in_order(aws, cfg, group, kept, add):
+    """(fit, nofit): of the rules to add, in priority order, those the group's capacity can hold on top of `kept`. One check answers the common case (all fit); if not, they
+    are tried one at a time, so a rule that does not fit never blocks the ones after it."""
+    cap = group.get("Capacity", 0)
+    add = sorted(add, key=lambda r: (_rank(r), r["Name"]))
+    base = max([r["Priority"] for r in kept], default=-1) + 1
+
+    def numbered(rs):
+        return [dict(r, Priority=i) for i, r in enumerate(rs)]
+    if not add or aws.check_capacity(cfg.names.scope, numbered(list(kept) + add)) <= cap:
+        return add, []
+    fit, nofit, cur = [], [], list(kept)
+    for r in add:
+        if aws.check_capacity(cfg.names.scope, numbered(cur + [r])) <= cap:
+            cur.append(r)
+            fit.append(r)
+        else:
+            nofit.append(r)
+    return fit, nofit
 
 
 def tool_entries(cfg: Config, policy):
@@ -75,13 +124,26 @@ def standing_stage(aws: Aws, cfg: Config, policy, now):
     events = []
     for arn, name, want, owned, op in ((cfg.shadow_group_arn, cfg.names.shadow_group, want_shadow, OWNED_SHADOW, "standing"),
                                        (cfg.enforce_group_arn, cfg.names.enforce_group, want_enf, OWNED_ENFORCE, "standing")):
-        have = aws.get_rule_group(arn)[0].get("Rules", [])
+        group = aws.get_rule_group(arn)[0]
+        have = group.get("Rules", [])
         names = {r["Name"] for r in have}
         add = [r for r in want if r["Name"] not in names]
         keep = {r["Name"] for r in want}
         drop = {r["Name"] for r in have if r["Name"].startswith(owned) and r["Name"] not in keep}
         if name == cfg.names.enforce_group and mode != "enforce":
             drop = set()                              # not in enforce mode: leave the enforce group to the kill switch and the promotion code
+        if add:
+            try:
+                add, nofit = fit_in_order(aws, cfg, group, [r for r in have if r["Name"] not in drop], add)
+            except (ValueError, ClientError):          # the capacity check itself failed: add nothing this run, say so
+                add, nofit = [], list(add)
+            if nofit:
+                out["standing_nofit"] = out.get("standing_nofit", 0) + len(nofit)
+                events.append(alerts.alert(
+                    f"standing-capacity|{name}|{now[:13]}", "high", "Some standing rules do not fit in the rule group",
+                    f"{name} has capacity {group.get('Capacity')} and {len(nofit)} standing rules were left out ({', '.join(r['Name'] for r in nofit[:5])}), after the decoys and honeytokens "
+                    f"(written first). Capacity is fixed when a group is created: make a new stack with a larger ShadowCapacity (design: {wcu_needed_text()}). The rest of the rules were written.", now, "standing_capacity",
+                    {"group": name, "left_out": str(len(nofit))}))
         if not add and not drop:
             continue
 
@@ -102,3 +164,9 @@ def standing_stage(aws: Aws, cfg: Config, policy, now):
                                        f"{name}: {str(e)[:200]}. The slow lane's other work goes on.", now, "standing"))
     alerts.emit(aws, cfg, events, now)
     return out
+
+
+def wcu_needed_text():
+    from .contracts import default_policy
+    a, b = wcu_needed(default_policy()["caps"])
+    return f"about {a} for the shipped rules and {b} with 20 attack-tool tokens"

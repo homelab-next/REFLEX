@@ -281,7 +281,12 @@ def validate(aws, cfg, now):
     existing_watch = {r["proposal"]["fields"]["address"] for r in shadow if r.get("kind") == "watch_address"}
     existing_rates = {rb.rate_rule_name(r["proposal"]["fields"]) for r in shadow if r.get("kind") == "rate_limit"}
     wcu = (rb.RULE_WCU_ESTIMATE["watch"] + rb.RULE_WCU_ESTIMATE["decoy"] * len(existing_decoys)
-           + rb.RULE_WCU_ESTIMATE["rate"] * len(existing_rates))
+           + sum(val._rate_wcu(r["proposal"]["fields"]) for r in shadow if r.get("kind") == "rate_limit" and rb.rate_rule_name(r["proposal"]["fields"]) in existing_rates))
+    try:                                            # what the group holds NOW also counts: the standing rules (honeytokens, tool tokens, the site-wide rate rule) are not in the ledger
+        held = sum(rb.estimate_wcu(r) for r in aws.get_rule_group(cfg.shadow_group_arn)[0].get("Rules", []))
+        wcu = max(wcu, held)
+    except Exception:                               # noqa: BLE001 - the estimate from the ledger stands
+        pass
     summaries, ok = {}, 0
     shared = dict(existing_decoys=existing_decoys, existing_watch=existing_watch, existing_rates=existing_rates, wcu_used=wcu, accepted=0, seen=set(), nfw_used=nfw.nfw_count_used(aws, cfg) if cfg.nfw_enabled else 0)
     for row in rows:

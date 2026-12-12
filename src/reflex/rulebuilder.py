@@ -30,7 +30,41 @@ LABEL_HONEY = "reflex:honeytoken"
 HONEY_PREFIX = "reflex-honey-"
 TOOL_PREFIX = "reflex-tool-"               # one standing rule per attack-tool token the customer wrote (design 4.0): drops the matching REQUEST, never the address
 INLINE_RATE = "reflex-inline-rate"           # the standing, site-wide rate-based rule (WAF counts per address itself)
-RULE_WCU_ESTIMATE = {"watch": 4, "decoy": 5, "rate": 10}      # approximate; WAF's CheckCapacity is the authority (check)
+RULE_WCU_ESTIMATE = {"watch": 4, "decoy": 5, "rate": 10, "rate_fingerprint": 40}      # approximate; WAF's CheckCapacity is the authority (check)
+
+# What a statement costs, from AWS's published capacity table as written in the task that fixed this (0.4.0). botocore's wafv2 data (1.44) says only that CheckCapacity is
+# the authority and carries no per-statement figure, so every number here is marked CHECK until a real CheckCapacity has been compared with it:
+#   an IP set match 1; AND, OR and NOT 1 plus what they hold; a string match: exactly, starts-with, ends-with 2, contains and contains-word 10; each text transformation
+#   other than NONE adds 10; a rate-based statement 2 plus its scope-down, and a custom aggregation key (a fingerprint) 30 more; anything else 100 (it is not one of ours).
+WCU_TABLE = {"EXACTLY": 2, "STARTS_WITH": 2, "ENDS_WITH": 2, "CONTAINS": 10, "CONTAINS_WORD": 10}
+WCU_TRANSFORM, WCU_RATE, WCU_CUSTOM_KEY, WCU_UNKNOWN = 10, 2, 30, 100
+
+
+def _wcu(node):
+    if not isinstance(node, dict) or len(node) != 1:
+        return WCU_UNKNOWN
+    (k, v), = node.items()
+    if k in ("AndStatement", "OrStatement"):
+        return 1 + sum(_wcu(x) for x in v.get("Statements", []))
+    if k == "NotStatement":
+        return 1 + _wcu(v.get("Statement"))
+    if k == "IPSetReferenceStatement":
+        return 1
+    if k == "ByteMatchStatement":
+        return WCU_TABLE.get(v.get("PositionalConstraint"), WCU_UNKNOWN) + WCU_TRANSFORM * sum(1 for t in v.get("TextTransformations", []) if t.get("Type") != "NONE")
+    if k == "RateBasedStatement":
+        return WCU_RATE + (_wcu(v["ScopeDownStatement"]) if v.get("ScopeDownStatement") else 0) + WCU_CUSTOM_KEY * len(v.get("CustomKeys") or [])
+    return WCU_UNKNOWN
+
+
+def estimate_wcu(rule):
+    """The capacity one rule needs, by the table above (CHECK): what the test stand-in for CheckCapacity answers, and what sizes the group."""
+    return _wcu(rule.get("Statement"))
+
+
+def rate_wcu(fields):
+    """The capacity a rate rule proposal would need (an address-keyed one and a fingerprint-keyed one differ a great deal)."""
+    return estimate_wcu(build_rate_rule(fields, "arn:never"))
 
 
 class RuleBuildError(ValueError):

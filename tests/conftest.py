@@ -20,14 +20,16 @@ def _fake_aws(monkeypatch):
 @pytest.fixture
 def env(monkeypatch):
     """moto-backed AWS with the product's objects created. moto has no CheckCapacity, so a
-    small hand-written fake stands in (design section 12): 5 units per rule, 4 for the watch rule."""
+    hand-written stand-in answers (design section 12, 0.4.0): the estimate of `rulebuilder.estimate_wcu`, written from the capacity table in the docs, NOT from the service,
+    so what WAF really charges stays unproven (README, known limits)."""
     from moto import mock_aws
 
     import awsenv
     from reflex.aws_io import Aws
 
     def fake_capacity(self, scope, rules):
-        return sum(4 if r["Name"] == "reflex-watch-set" else 5 for r in rules)
+        from reflex import rulebuilder as rb
+        return sum(rb.estimate_wcu(r) for r in rules)
 
     monkeypatch.setattr(Aws, "check_capacity", fake_capacity)
     # moto treats "no rules" and "no response bodies" in an update as "leave as they are"; the real service
