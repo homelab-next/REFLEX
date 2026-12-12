@@ -24,14 +24,18 @@ def episode_id(entity, opened):
     return "ep-" + hashlib.sha256(f"{entity}|{opened}".encode()).hexdigest()[:16]
 
 
-def _fired(results, th):
-    """(window that fired, why): the first window, in order, at or above `open`, else the first with an alone signal."""
+ALONE_FRESH_SECONDS = 3600          # an `alone` signal opens an episode only if it was seen this recently (the long windows keep it for days; that is for scores, not for opening)
+
+
+def _fired(results, th, observations=(), now=None):
+    """(window that fired, why): the first window, in order, at or above `open`, else the first with a FRESH alone signal (last seen within ALONE_FRESH_SECONDS)."""
     for w in riskdata.WINDOWS:
         r = results[w]
         if r["score"] >= th["open"] and r["count"] >= 2:
             return w, "threshold"
+    fresh = {(o["rule"], o["evidence"]) for o in observations if now is None or epoch(now) - epoch(o["last"]) <= ALONE_FRESH_SECONDS}
     for w in riskdata.WINDOWS:
-        if results[w]["alone"]:
+        if any(a in fresh for a in results[w]["alone"]):
             return w, "alone"
     return None, None
 
@@ -59,7 +63,7 @@ def evaluate_entity(entity, observations, now, settings, episode=None, habits=fr
     results = riskscore.score_all(observations, now, settings, habits)
     scores = {w: results[w]["score"] for w in results}
     th = settings["thresholds"]
-    w, why = _fired(results, th)
+    w, why = _fired(results, th, observations, now)
     events = []
     t_now = epoch(now)
 

@@ -242,3 +242,25 @@ def test_a_late_episode_says_so():
     r = riskepisode.evaluate_entity("addr:203.0.113.5", [o], at(1500), SET)
     assert r["events"][0]["late_minutes"] == 25
     assert "Seen late by 25 minutes" in ev.finding_risk(r["events"][0], "111122223333", "us-east-1")["message"]
+
+
+def test_an_alone_signal_opens_an_episode_only_while_it_is_fresh():
+    """An `alone` signal skips the threshold, not the clock: seen days ago and still inside the 7-day window it must not open (or reopen) an episode."""
+    d = O("decoy_hit", at(0), "/.env")
+    assert riskepisode.evaluate_entity("addr:203.0.113.5", [d], at(1800), SET)["episode"] is not None                      # half an hour old: fresh
+    for later in (4 * 3600, 26 * 3600, 4 * 86400):
+        r = riskepisode.evaluate_entity("addr:203.0.113.5", [d], at(later), SET)
+        assert r["episode"] is None and r["events"] == [], later
+    again = dict(d, last=at(4 * 86400 - 60), first=at(4 * 86400 - 60), days=[at(4 * 86400)[:10]])                        # the same signal seen again a minute ago: fresh again
+    assert riskepisode.evaluate_entity("addr:203.0.113.5", [again], at(4 * 86400), SET)["episode"] is not None
+
+
+def test_a_closed_episode_is_not_reopened_by_the_same_old_alone_signal_on_a_later_touch():
+    d = O("decoy_hit", at(0), "/.env")
+    ep = riskepisode.evaluate_entity("addr:203.0.113.5", [d], at(60), SET)["episode"]
+    quiet = riskepisode.evaluate_entity("addr:203.0.113.5", [d], at(5 * 86400), SET, episode=ep)
+    closed = riskepisode.evaluate_entity("addr:203.0.113.5", [d], at(6 * 86400 + 600), SET, episode=quiet["episode"])
+    assert closed["episode"]["state"] == "closed"
+    other = O("loud_address", at(6 * 86400 + 900), "volume")                                                               # an unrelated new fact touches the entity
+    r = riskepisode.evaluate_entity("addr:203.0.113.5", [d, other], at(6 * 86400 + 1000), SET)
+    assert r["episode"] is None
