@@ -7,7 +7,7 @@ metrics. It becomes one self-category event through the normal path, so every co
 import json
 from datetime import datetime, timedelta, timezone
 
-from . import alerts
+from . import alerts, fastlane
 from .contracts import load_policy
 from .heuristics import tune_limit
 
@@ -40,12 +40,25 @@ def weekly(aws, cfg, now):
     sugg = suggestions(aws.get_json(cfg.work_bucket, latest[-1][0]) if latest else None, policy)
     year, week, _ = t.isocalendar()
     data = {s: str(n) for s, n in counts.items()}
+    fs = fastlane.fast_stats(aws, cfg, since) if policy["fast_lane"]["mode"] != "off" else None
+    fast_text = ""
+    if fs:                                   # the fast lane's own numbers, from the timestamps on each action (design section 19)
+        data["fast_lane_mode"] = policy["fast_lane"]["mode"]
+        parts = []
+        for label, n, mw in (("blocks", fs["blocks"], fs["blocks_median_worst"]), ("would-have-blocked", fs["observed"], fs["observed_median_worst"])):
+            data[f"fast_lane_{label.replace('-', '_')}"] = str(n)
+            if mw:
+                data[f"fast_lane_{label.replace('-', '_')}_median_s"], data[f"fast_lane_{label.replace('-', '_')}_worst_s"] = str(mw[0]), str(mw[1])
+                parts.append(f"{n} {label}, request to write: median {mw[0]} s, worst {mw[1]} s")
+            else:
+                parts.append(f"{n} {label}")
+        fast_text = " Fast lane (" + policy["fast_lane"]["mode"] + "): " + "; ".join(parts) + "."
     data["model_tokens_this_month"] = str(tokens)
     data["mode"] = policy["mode"]
     for i, text in enumerate(sugg[:5]):
         data[f"suggestion_{i + 1}"] = text
     desc = (f"Last 7 days, by current state: {counts['proposed']} proposed, {counts['shadow']} in shadow, {counts['promoted']} promoted, "
             f"{counts['discarded']} discarded, {counts['refused']} refused, {counts['waiting']} waiting for a person, {counts['expired']} expired. "
-            f"Mode {policy['mode']}. Model tokens this month: {tokens}.")
+            f"Mode {policy['mode']}. Model tokens this month: {tokens}." + fast_text)
     alerts.emit(aws, cfg, [alerts.alert(f"weekly|{year}-W{week:02d}", "info", "REFLEX weekly report", desc, now, "weekly_report", data)], now)
     return {"report": 1, **{k: v for k, v in counts.items()}}

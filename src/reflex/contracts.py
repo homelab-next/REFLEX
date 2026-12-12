@@ -16,7 +16,7 @@ NACL_ID_RE = re.compile(r"^acl-[0-9a-f]{8,17}$")
 DOMAIN_RE = re.compile(r"^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$")
 HEADER_NAMES = ("user-agent", "referer", "x-forwarded-for", "host", "origin")
 SOURCE_TYPES = ("heuristic", "model")
-EVIDENCE_TABLES = ("addresses", "paths", "decoy_hits", "actors", "login", "access", "findings")
+EVIDENCE_TABLES = ("addresses", "paths", "decoy_hits", "actors", "login", "access", "findings", "fast_lane")
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{6,63}$")
 TS_RE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$")
 MAX_REASON = 240
@@ -118,7 +118,7 @@ def check_proposal(p):
 
 # ---- ledger record --------------------------------------------------------
 STATES = ("proposed", "validated", "cleared", "rejected", "shadow", "scored", "discarded",
-          "drift_stopped", "apply_failed", "waiting", "approved", "refused", "promoted", "expired", "rolled_back")
+          "drift_stopped", "apply_failed", "waiting", "approved", "refused", "promoted", "expired", "rolled_back", "fast_observed")
 ACTOR_TYPES = ("heuristic", "model", "person", "system")
 
 
@@ -128,7 +128,7 @@ def check_ledger_record(r):
     e = []
     allowed = {"pk", "sk", "state", "kind", "actor", "proposal_hash", "hash_before",
                "hash_after", "snapshot_key", "updated", "detail", "score", "proposal", "summary_key", "gsi_state",
-               "promoted_at", "expires_at", "nacl_entry", "nfw_sid"}
+               "promoted_at", "expires_at", "nacl_entry", "nfw_sid", "fast", "review", "ttl"}
     if set(r) - allowed:
         e.append(f"unknown keys {sorted(set(r) - allowed)}")
     if not (isinstance(r.get("pk"), str) and ID_RE.match(r["pk"])):
@@ -219,6 +219,12 @@ def default_policy():
         "access": {"enabled": False, "failed_statuses": [401, 403], "error_statuses": [403, 404, 500, 502, 503]},   # the join with ALB or CloudFront access logs (answer codes): off until the customer says so
         "sensors": {"enabled": False, "max_findings_per_run": 20},       # the optional sensor module (Suricata eve.json, Zeek logs under sensors/): off until the customer says so
         "decoy_response": "not_found",
+        # the fast lane (design section 19, added 2026-12-12): a reflex with three fixed triggers; OFF until the customer says so.
+        # mode: off, observe (records "would have blocked, N seconds after the request") or enforce (still needs the policy mode `enforce`)
+        "fast_lane": {"mode": "off", "max_age_seconds": 300, "decoy": True, "guardduty": True, "honeytoken": True,
+                      "guardduty_min_severity": 7.0, "honeytokens": []},       # honeytokens: [{"path": "/x"}, {"header": "x-name", "value": "<12 to 200 chars>"}]
+        # WAF's own inline reactions, kept as standing rules by the apply stage: off, count (shadow group, Count) or block (also the enforce group, in enforce mode)
+        "inline": {"decoys": "off", "rate": "off", "rate_limit": 1000, "rate_window_s": 300, "rate_path_prefix": "/"},
         "egress_enforcement": "off",          # "off", "nacl" or "nfw": which optional module may be PROPOSED egress blocks from first-time-outbound findings (a person approves each one)
         "approval_link": {"enabled": False, "expiry_minutes": 15, "max_requests_per_minute": 30, "max_unsigned_per_ip_per_minute": 20, "wide_needs_mode_a": True},   # approval mode B: off until the customer says so (and installs it)
         "log_quality": {"unusable_share_max": 0.05, "min_lines": 20},   # alert when more of a window's log lines than this are unparseable or oversized
@@ -245,7 +251,7 @@ _POLICY_SHAPE = {
     "proxy_list": list, "protected_paths": list, "decoy_paths": dict, "thresholds": dict,
     "caps": dict, "widest_range_v4_prefix": int, "shadow": dict, "scoring": dict,
     "expiry": dict, "first_seen": dict, "model_limits": dict, "autonomy": dict,
-    "decoy_response": str, "egress_enforcement": str, "approval_link": dict, "graph": dict, "sensors": dict, "access": dict, "breaker": dict, "alerts": dict, "login_paths": list, "login": dict, "guardduty": dict, "heartbeat": dict,
+    "decoy_response": str, "fast_lane": dict, "inline": dict, "egress_enforcement": str, "approval_link": dict, "graph": dict, "sensors": dict, "access": dict, "breaker": dict, "alerts": dict, "login_paths": list, "login": dict, "guardduty": dict, "heartbeat": dict,
     "log_quality": dict,
 }
 
@@ -331,7 +337,7 @@ def check_policy(doc):
                 e.append(f"unknown key guardduty.{k}")
             elif not (isinstance(v, list) and all(isinstance(t, str) and GD_TYPE_RE.match(t) for t in v) and len(v) <= 50):
                 e.append(f"guardduty.{k} must be a list of finding type names")
-    for sect in ("thresholds", "caps", "shadow", "scoring", "expiry", "first_seen", "model_limits", "autonomy", "breaker", "alerts", "login", "heartbeat", "log_quality", "graph", "sensors", "access", "approval_link"):
+    for sect in ("thresholds", "caps", "shadow", "scoring", "expiry", "first_seen", "model_limits", "autonomy", "breaker", "alerts", "login", "heartbeat", "log_quality", "graph", "sensors", "access", "approval_link", "fast_lane", "inline"):
         if isinstance(doc.get(sect), dict):
             for k, v in doc[sect].items():
                 if k not in base[sect]:
@@ -356,10 +362,55 @@ def check_policy(doc):
             e.append("approval_link.max_requests_per_minute must be 1..600")
         if isinstance(al.get("max_unsigned_per_ip_per_minute"), (int, float)) and not isinstance(al.get("max_unsigned_per_ip_per_minute"), bool) and not 1 <= al["max_unsigned_per_ip_per_minute"] <= 600:
             e.append("approval_link.max_unsigned_per_ip_per_minute must be 1..600")
+    e += _check_fast_lane(doc)
     if doc.get("decoy_response", "not_found") not in ("not_found", "inert_page"):
         e.append("decoy_response must be not_found or inert_page")
     if isinstance(doc.get("widest_range_v4_prefix"), int) and not 24 <= doc["widest_range_v4_prefix"] <= 32:
         e.append("widest_range_v4_prefix must be 24..32")
+    return e
+
+
+HONEY_HEADER_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+HONEY_VALUE_RE = re.compile(r"^[\x21-\x7e]{12,200}$")          # a header value that nothing legitimate sends: long, printable, no spaces
+
+
+def _check_fast_lane(doc):
+    e = []
+    fl, inl = doc.get("fast_lane"), doc.get("inline")
+    if isinstance(fl, dict):
+        if fl.get("mode", "off") not in ("off", "observe", "enforce"):
+            e.append("fast_lane.mode must be off, observe or enforce")
+        ma = fl.get("max_age_seconds", 300)
+        if isinstance(ma, (int, float)) and not isinstance(ma, bool) and not 10 <= ma <= 3600:
+            e.append("fast_lane.max_age_seconds must be 10..3600")
+        sv = fl.get("guardduty_min_severity", 7.0)
+        if isinstance(sv, (int, float)) and not isinstance(sv, bool) and not 7.0 <= sv <= 10.0:
+            e.append("fast_lane.guardduty_min_severity must be 7.0..10 (GuardDuty's High and above; the floor cannot be lowered)")
+        hs = fl.get("honeytokens", [])
+        if not (isinstance(hs, list) and len(hs) <= 20):
+            e.append("fast_lane.honeytokens must be a list of at most 20 entries")
+        else:
+            for h in hs:
+                if isinstance(h, dict) and set(h) == {"path"}:
+                    if not (isinstance(h["path"], str) and h["path"].startswith("/") and 4 <= len(h["path"]) <= 200 and all(33 <= ord(c) <= 126 for c in h["path"])):
+                        e.append("a path honeytoken must be a printable path of 4..200 characters starting with /")
+                elif isinstance(h, dict) and set(h) == {"header", "value"}:
+                    if not (isinstance(h["header"], str) and HONEY_HEADER_RE.match(h["header"]) and isinstance(h["value"], str) and HONEY_VALUE_RE.match(h["value"])):
+                        e.append("a header honeytoken needs a lower-case header name and a printable value of 12..200 characters without spaces")
+                else:
+                    e.append('each honeytoken must be {"path": ...} or {"header": ..., "value": ...}')
+    if isinstance(inl, dict):
+        for k in ("decoys", "rate"):
+            if inl.get(k, "off") not in ("off", "count", "block"):
+                e.append(f"inline.{k} must be off, count or block")
+        if inl.get("rate_window_s", 300) not in (60, 120, 300, 600):
+            e.append("inline.rate_window_s must be 60, 120, 300 or 600")
+        rl = inl.get("rate_limit", 1000)
+        if isinstance(rl, (int, float)) and not isinstance(rl, bool) and not 10 <= rl <= 100000:
+            e.append("inline.rate_limit must be 10..100000")
+        pp = inl.get("rate_path_prefix", "/")
+        if not (isinstance(pp, str) and pp.startswith("/") and len(pp) <= 200 and all(33 <= ord(c) <= 126 for c in pp)):
+            e.append("inline.rate_path_prefix must be a printable path prefix starting with /")
     return e
 
 

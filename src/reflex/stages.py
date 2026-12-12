@@ -9,7 +9,7 @@ from . import apply as apply_mod
 from . import enforce
 from . import events as ev
 from . import first_seen as fs
-from . import access, agent, alerts, egress, graph, guardduty, heuristics, links, logread, nfw, sensor, validate as val
+from . import access, agent, alerts, egress, fastlane, graph, guardduty, heuristics, links, logread, nfw, sensor, standing, validate as val
 from . import connectors as conn
 from . import rulebuilder as rb
 from .aws_io import Aws
@@ -319,9 +319,15 @@ def score_stage(aws, cfg, now):
     policy = get_policy(aws, cfg)
     validated = aws.query_state(cfg.ledger_table, "validated")
     shadow = aws.query_state(cfg.ledger_table, "shadow")
-    if not (validated or shadow):
+    fast_on = policy["fast_lane"]["mode"] != "off"
+    fast_rows = fastlane.fast_unreviewed(aws, cfg) if fast_on else []       # the slow lane looks at every fast-lane block (design section 19)
+    est_due = fast_on and fastlane.fast_established_stale(aws, cfg, now)    # the list the fast lane reads, because it has no log access
+    if not (validated or shadow or fast_rows or est_due):
         return {"cleared": 0, "scored": 0}
     recs = _records(aws, cfg, now)
+    reviewed = fastlane.fast_review(aws, cfg, policy, fast_rows, recs, now) if fast_rows else (0, 0)
+    if est_due:
+        fastlane.fast_refresh_established(aws, cfg, recs, policy, now)
     cleared = scored = 0
     for row in validated:
         p = row["proposal"]
@@ -349,7 +355,7 @@ def score_stage(aws, cfg, now):
                          f"shadow score: {r['verdict']} ({r['matches']} matches); a pass waits for promotion by policy",
                          score=r)
             scored += 1
-    return {"cleared": cleared, "scored": scored}
+    return {"cleared": cleared, "scored": scored, "fast_kept": reviewed[0], "fast_released_marked": reviewed[1]}
 
 
 # ---- 6. apply -------------------------------------------------------------------------------
@@ -360,13 +366,16 @@ def apply_stage(aws, cfg, now):
     expired = enforce.expire(aws, cfg, policy, now)["expired"]
     discarded = enforce.discard(aws, cfg, now)["discarded"]
     enforce.lapse_approvals(aws, cfg, policy, now)
+    released = fastlane.fast_release(aws, cfg, now)["released"]            # a fast-lane block the review marked `release` leaves the block set
+    stand = standing.standing_stage(aws, cfg, policy, now)                  # WAF's own inline reactions, kept in place from the policy
     rows = aws.query_state(cfg.ledger_table, "cleared")
     props = [r["proposal"] for r in rows if not check_proposal(r["proposal"]) and r["proposal"]["id"] == r["pk"] and r["proposal"]["kind"] not in MODULE_KINDS]
     results = apply_mod.apply_validated(aws, cfg, props, now) if props else []
     promo = enforce.promote(aws, cfg, policy, now)
     net = nfw.nfw_stage(aws, cfg, now) if cfg.nfw_enabled else {}
     return {"applied": sum(1 for r in results if r["state"] == "shadow"), "results": len(results),
-            "expired": expired, "discarded": discarded, "promoted": promo["promoted"], "waiting": promo.get("waiting", 0), "nfw": net}
+            "expired": expired, "discarded": discarded, "promoted": promo["promoted"], "waiting": promo.get("waiting", 0), "nfw": net,
+            "fast_released": released, **stand}
 
 
 # ---- 7. normalise: ledger and findings to OCSF events, archive, fan-out -----------------------------

@@ -70,7 +70,7 @@ def evaluate(proposal, records, policy, require_matches=True, since_ms=None):
     requests from then on are counted; earlier ones still say who is an established client."""
     all_recs = [r for r in records if r is not None]
     est = established_clients(all_recs, policy["scoring"]["established_days"])
-    if (proposal["kind"] == "watch_address" and str(proposal.get("source", {}).get("name", "")).startswith("decoy_hit")
+    if (proposal["kind"] == "watch_address" and str(proposal.get("source", {}).get("name", "")).startswith(("decoy_hit", "fast_decoy", "fast_honeytoken"))
             and not policy["scoring"]["immunity_applies_to_decoy_hits"]):
         est = set()        # three days of quiet traffic must not buy an attacker a free walk through a decoy
     recs = [r for r in all_recs if since_ms is None or r["ts"] >= since_ms]

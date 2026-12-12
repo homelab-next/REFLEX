@@ -3,7 +3,7 @@ run one stage, return counts only (never bodies or secrets)."""
 import json
 import logging
 
-from . import approval, breaker, checks, config, connectors, enforce, heartbeat, kill, links, nacl, nfw, report, siem, stages, webhook
+from . import approval, breaker, checks, config, connectors, enforce, fastlane, heartbeat, kill, links, nacl, nfw, report, siem, stages, webhook
 from .untrusted import clean_text
 from .aws_io import Aws, now_iso
 
@@ -193,6 +193,14 @@ def guardduty_handler(event, context=None):
     bodies = [rec["body"] for rec in (event or {}).get("Records", [])]
     out = stages.guardduty_stage(Aws(), cfg, bodies, now_iso())
     log.info(json.dumps({"stage": "guardduty", **out}))
+    return out
+
+
+def fast_handler(event=None, context=None):
+    """The fast lane (design section 19): a reflex. Run by a CloudWatch Logs subscription (records that carry a trigger label) or by the
+    GuardDuty EventBridge rule. Off unless the policy says `fast_lane.mode` observe or enforce. Returns and logs counts only."""
+    out = fastlane.fast_handle(Aws(), config.from_env(), event)
+    log.info(json.dumps({"stage": "fast", **{k: v for k, v in out.items() if isinstance(v, int)}}))
     return out
 
 

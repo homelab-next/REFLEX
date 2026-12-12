@@ -25,6 +25,10 @@ DECOY_RESPONSES = {
                             "Content": "<!doctype html><html><head><title>Index</title></head><body><h1>Index</h1><p>Nothing to see here.</p></body></html>"}},
 }
 DECOY_PREFIX = "reflex-decoy-"
+LABEL_DECOY = "reflex:decoy"                  # the fast lane's subscription filter matches records that carry one of these labels (design section 19)
+LABEL_HONEY = "reflex:honeytoken"
+HONEY_PREFIX = "reflex-honey-"
+INLINE_RATE = "reflex-inline-rate"           # the standing, site-wide rate-based rule (WAF counts per address itself)
 RULE_WCU_ESTIMATE = {"watch": 4, "decoy": 5, "rate": 10}      # approximate; WAF's CheckCapacity is the authority (check)
 
 
@@ -75,7 +79,7 @@ def build_answer_decoy_rule(path, never_arn, response="not_found", priority=0):
         "TextTransformations": [{"Priority": 0, "Type": "NONE"}], "PositionalConstraint": "EXACTLY"}}
     return {"Name": name, "Priority": priority, "Statement": _wrap(cond, never_arn),
             "Action": {"Block": {"CustomResponse": {"ResponseCode": r["code"], "CustomResponseBodyKey": r["key"]}}},
-            "VisibilityConfig": _vis(name)}
+            "RuleLabels": [{"Name": LABEL_DECOY}], "VisibilityConfig": _vis(name)}
 
 
 def response_bodies(rules):
@@ -103,7 +107,27 @@ def build_decoy_rule(path, never_arn, priority=0):
         "TextTransformations": [{"Priority": 0, "Type": "NONE"}],
         "PositionalConstraint": "EXACTLY"}}
     return {"Name": name, "Priority": priority, "Statement": _wrap(cond, never_arn),
-            "Action": {"Count": {}}, "VisibilityConfig": _vis(name)}
+            "Action": {"Count": {}}, "RuleLabels": [{"Name": LABEL_DECOY}], "VisibilityConfig": _vis(name)}
+
+
+def honeytoken_rule_name(token):
+    return HONEY_PREFIX + hashlib.sha256(json.dumps(token, sort_keys=True).encode()).hexdigest()[:12]
+
+
+def build_honeytoken_rule(token, never_arn, priority=0):
+    """A standing Count rule that only LABELS a request that carries a customer-listed honeytoken (an exact path, or an exact header value).
+    The fast lane's filter matches the label; the function matches the token again from the policy, so the label alone blocks nothing."""
+    if set(token) == {"path"}:
+        field, needle = {"UriPath": {}}, token["path"]
+    elif set(token) == {"header", "value"}:
+        field, needle = {"SingleHeader": {"Name": token["header"]}}, token["value"]
+    else:
+        raise RuleBuildError("not a honeytoken")
+    cond = {"ByteMatchStatement": {"SearchString": needle.encode("utf-8"), "FieldToMatch": field,
+                                   "TextTransformations": [{"Priority": 0, "Type": "NONE"}], "PositionalConstraint": "EXACTLY"}}
+    name = honeytoken_rule_name(token)
+    return {"Name": name, "Priority": priority, "Statement": _wrap(cond, never_arn),
+            "Action": {"Count": {}}, "RuleLabels": [{"Name": LABEL_HONEY}], "VisibilityConfig": _vis(name)}
 
 
 RATE_PREFIX = "reflex-rate-"
@@ -140,6 +164,16 @@ def build_rate_block_rule(f, never_arn, priority=0):
     calls this, and only for a rate limit a person approved."""
     r = build_rate_rule(f, never_arn, priority)
     r["Action"] = {"Block": {}}
+    return r
+
+
+def build_inline_rate_rule(prefix, limit, window_s, never_arn, block=False, priority=0):
+    """The standing rate-based rule WAF evaluates itself: per address, over a path prefix, exempting the never-block set.
+    Count in the shadow group; Block in the enforce group only when the customer wrote `inline.rate: block`."""
+    r = build_rate_rule({"path_prefix": prefix, "limit": limit, "window_s": window_s, "count_by": "address"}, never_arn, priority)
+    r["Name"], r["VisibilityConfig"] = INLINE_RATE, _vis(INLINE_RATE)
+    if block:
+        r["Action"] = {"Block": {}}
     return r
 
 
