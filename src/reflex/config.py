@@ -26,6 +26,8 @@ class Config:
     alert_topic_arn: str = ""       # email through SNS: plain-text alerts that passed the severity floor
     slack_secret_arn: str = ""
     teams_secret_arn: str = ""
+    splunk_secret_arn: str = ""
+    elastic_secret_arn: str = ""
     shadow_capacity: int = 100
     window_minutes: int = 15
     lookback_hours: int = 96
@@ -49,6 +51,7 @@ def from_env(env=None):
         halt_param=g("HALT_PARAM", ""), kill_function=g("KILL_FUNCTION", ""),
         topic_arn=g("TOPIC_ARN", ""), webhook_secret_arn=g("WEBHOOK_SECRET_ARN", ""),
         alert_topic_arn=g("ALERT_TOPIC_ARN", ""), slack_secret_arn=g("SLACK_SECRET_ARN", ""), teams_secret_arn=g("TEAMS_SECRET_ARN", ""),
+        splunk_secret_arn=g("SPLUNK_SECRET_ARN", ""), elastic_secret_arn=g("ELASTIC_SECRET_ARN", ""),
         shadow_capacity=int(g("SHADOW_CAPACITY", "100")), window_minutes=int(g("WINDOW_MINUTES", "15")),
         lookback_hours=int(g("LOOKBACK_HOURS", "96")), max_log_objects=int(g("MAX_LOG_OBJECTS", "200")), model_id=g("MODEL_ID", "none"),
         escalation_model_id=g("ESCALATION_MODEL_ID", "none"))

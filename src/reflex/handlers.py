@@ -3,7 +3,7 @@ run one stage, return counts only (never bodies or secrets)."""
 import json
 import logging
 
-from . import approval, breaker, checks, config, connectors, enforce, heartbeat, kill, report, stages, webhook
+from . import approval, breaker, checks, config, connectors, enforce, heartbeat, kill, report, siem, stages, webhook
 from .untrusted import clean_text
 from .aws_io import Aws, now_iso
 
@@ -115,6 +115,49 @@ def _chat(kind, secret_arn_of):
 
 deliver_slack = _chat("slack", lambda c: c.slack_secret_arn)
 deliver_teams = _chat("teams", lambda c: c.teams_secret_arn)
+
+
+def deliver_splunk(event, aws=None, sender=webhook.default_sender):
+    """SQS-triggered. Splunk HEC, one event per request; only the failed messages are retried."""
+    cfg = config.from_env()
+    aws = aws or Aws()
+    secret = aws.get_secret(cfg.splunk_secret_arn)
+    failures = []
+    for rec in event.get("Records", []):
+        try:
+            siem.deliver_hec(unwrap(rec["body"]), secret, sender)
+        except webhook.ConfigError:
+            raise
+        except Exception as e:                  # noqa: BLE001
+            log.warning(json.dumps({"deliver": "splunk failed", "error": type(e).__name__}))
+            failures.append({"itemIdentifier": rec["messageId"]})
+    return {"batchItemFailures": failures}
+
+
+def deliver_elastic(event, aws=None, sender=webhook.body_sender):
+    """SQS-triggered. Elastic or OpenSearch: one bulk call for the whole batch; the items the answer says failed are retried, the rest are done."""
+    cfg = config.from_env()
+    aws = aws or Aws()
+    secret = aws.get_secret(cfg.elastic_secret_arn)
+    recs = event.get("Records", [])
+    if not recs:
+        return {"batchItemFailures": []}
+    try:
+        bad = siem.deliver_bulk([unwrap(r["body"]) for r in recs], secret, sender)
+    except webhook.ConfigError:
+        raise
+    except Exception as e:                      # noqa: BLE001 - the call itself failed: every message is retried
+        log.warning(json.dumps({"deliver": "elastic failed", "error": type(e).__name__}))
+        bad = list(range(len(recs)))
+    return {"batchItemFailures": [{"itemIdentifier": recs[i]["messageId"]} for i in bad]}
+
+
+def splunk_handler(event, context=None):
+    return deliver_splunk(event)
+
+
+def elastic_handler(event, context=None):
+    return deliver_elastic(event)
 
 
 def slack_handler(event, context=None):

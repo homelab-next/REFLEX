@@ -66,6 +66,21 @@ def default_sender(url, body, headers, timeout=10, ssl_context=None):
         raise DeliveryError(f"network error: {type(e).__name__}") from e
 
 
+def body_sender(url, body, headers, timeout=10, ssl_context=None, max_body=65536):
+    """Like default_sender, but returns (status, the first bytes of the answer): a bulk call can answer 200 and still refuse items."""
+    check_url(url)
+    ctx = ssl_context or ssl.create_default_context()
+    opener = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=ctx))
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            return r.status, r.read(max_body)
+    except urllib.error.HTTPError as e:
+        return e.code, b""
+    except (urllib.error.URLError, OSError) as e:
+        raise DeliveryError(f"network error: {type(e).__name__}") from e
+
+
 def deliver(event_json, secret_text, sender=default_sender, now=time.time):
     """Send one event. Raises DeliveryError on anything but a 2xx, so the queue retries."""
     url, secret = parse_secret(secret_text)

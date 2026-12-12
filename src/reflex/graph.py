@@ -268,7 +268,7 @@ def propose(summary, policy, now, heuristic_proposals, invoke, model_id, usage, 
     specs = [(n, k, specialist_system(k, f, max_n)) for n, k, f in SPECIALISTS]
 
     def specialist(name, kinds, system):
-        def run():
+        def ask():
             try:
                 res = call(budget, invoke, system, user, out_max)
                 if res is not None:
@@ -276,7 +276,7 @@ def propose(summary, policy, now, heuristic_proposals, invoke, model_id, usage, 
             except Exception as e:      # noqa: BLE001 - one specialist failing never stops the others or the run
                 with budget.lock:
                     budget.unavailable.append(type(e).__name__[:40])
-        return run
+        return ask
 
     refs, by_ref, held = [], {}, {"dropped": 0}
 

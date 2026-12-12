@@ -132,10 +132,10 @@ def finding_generic(f, account, region):
     product's own alerts (category 'self'). Every field is cleaned here."""
     uid = stable_id("finding", f["key"])
     e = _base("detection_finding", f["time"], f["severity"], f["desc"], uid, account, region)
-    e["finding_info"] = {"uid": uid, "title": clean_text(f["title"], 100), "desc": clean_reason(f["desc"]),
-                         "types": [clean_text(f["type"], 60)]}
+    e["finding_info"] = {"uid": uid, "title": clean_reason(f["title"], 100), "desc": clean_reason(f["desc"]),
+                         "types": [clean_reason(f["type"], 60)]}
     e["unmapped"] = {"reflex": {"category": clean_text(f.get("category", "detection"), 20),
-                                "data": {clean_text(k, 40): clean_text(v, 100) for k, v in f.get("data", {}).items()}}}
+                                "data": {clean_text(k, 40): clean_reason(v, 100) for k, v in f.get("data", {}).items()}}}
     return e
 
 

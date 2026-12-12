@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SHIPPED = ("README.md", "LICENSE", "template.yaml", "docs/contracts.md", "docs/deploy-first-test.md", "docs/sensor-example.md", "src", "tools", "layers")
+SHIPPED = ("README.md", "LICENSE", "template.yaml", "docs/contracts.md", "docs/deploy-first-test.md", "docs/sensor-example.md", "docs/forwarder.md", "src", "tools", "layers")
 STRANGER_DOCS = ("README.md", "docs/deploy-first-test.md")
 SKIP = {"__pycache__"}
 WORDS = re.compile(

@@ -20,7 +20,7 @@ ALLOWED_TYPES = {
     "AWS::DynamoDB::Table", "AWS::SSM::Parameter", "AWS::WAFv2::IPSet", "AWS::WAFv2::RuleGroup",
     "AWS::WAFv2::WebACL", "AWS::WAFv2::LoggingConfiguration", "AWS::EC2::FlowLog", "AWS::SNS::Topic",
     "AWS::SNS::Subscription", "AWS::SQS::Queue", "AWS::SQS::QueuePolicy", "AWS::Logs::LogGroup",
-    "AWS::SNS::TopicPolicy", "AWS::Lambda::Permission", "AWS::CloudWatch::Alarm", "AWS::Events::Rule", "AWS::Serverless::LayerVersion"}
+    "AWS::SNS::TopicPolicy", "AWS::Lambda::Permission", "AWS::CloudWatch::Alarm", "AWS::Events::Rule", "AWS::Serverless::LayerVersion", "AWS::IAM::ManagedPolicy"}
 
 ROLES = {k: v for k, v in R.items() if v["Type"] == "AWS::IAM::Role"}
 PEOPLE_ROLES = {"ApproverRole"}         # for people, not for a function
@@ -44,6 +44,8 @@ EXPECTED_ACTIONS = {
     "ApproveRole": {"dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "logs:CreateLogStream", "logs:PutLogEvents"},
     "ApproverRole": {"lambda:InvokeFunction", "dynamodb:GetItem", "dynamodb:Query"},
     "SlackRole": {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility", "secretsmanager:GetSecretValue", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "SplunkRole": {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility", "secretsmanager:GetSecretValue", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "ElasticRole": {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility", "secretsmanager:GetSecretValue", "logs:CreateLogStream", "logs:PutLogEvents"},
     "TeamsRole": {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility", "secretsmanager:GetSecretValue", "logs:CreateLogStream", "logs:PutLogEvents"},
     "DeliverRole": {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility", "secretsmanager:GetSecretValue", "logs:CreateLogStream", "logs:PutLogEvents"},
 }
@@ -303,7 +305,7 @@ def test_deny_beats_a_widened_allow():
 
 def test_no_role_can_read_another_roles_secret_or_the_model():
     for role in ROLES:
-        if role not in ("DeliverRole", "SlackRole", "TeamsRole"):
+        if role not in ("DeliverRole", "SlackRole", "TeamsRole", "SplunkRole", "ElasticRole"):
             assert not allows(role, "secretsmanager:GetSecretValue", "*")
         assert not allows(role, "bedrock:InvokeModel", "*")        # even the propose role: only its one named model
 

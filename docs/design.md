@@ -544,6 +544,7 @@ The principle: **one role per function, and the function that talks to the model
 | **approve** | mark one proposal approved or refused | be invoked by any of the product's own roles |
 | **deliver** (one per connector) | take from its own queue; read its own secret | read any other secret; any firewall action |
 | **approver** (a role for people) | invoke approve and kill; read the ledger | nothing in the product needs more |
+| **forwarder reader** (a managed policy for the IAM user of the optional forwarder, v1.1; the stack attaches it to nothing) | list the archive bucket's `events/` prefix and read `events/*` | anything else |
 
 ### The apply role's permissions
 

@@ -73,6 +73,14 @@ Parameters:
     Type: String
     Default: ""
     Description: 'Optional. ARN of a Secrets Manager secret holding {"url": "https://..."}, a Teams incoming-webhook URL. Empty means no Teams.'
+  SplunkSecretArn:
+    Type: String
+    Default: ""
+    Description: 'Optional. ARN of a Secrets Manager secret holding {"url": "https://...:8088/services/collector/event", "token": "...", "index": "optional", "sourcetype": "optional"}: Splunk HEC. Gets every event. Empty means no Splunk.'
+  ElasticSecretArn:
+    Type: String
+    Default: ""
+    Description: 'Optional. ARN of a Secrets Manager secret holding the cluster URL, the index name and an API key (or a user name with its credential); the README gives the JSON. Elastic or OpenSearch, by the bulk call. Gets every event. Empty means no Elastic or OpenSearch.'
   AlarmWebAclName:
     Type: String
     Default: ""
@@ -123,6 +131,8 @@ Conditions:
   HasEmail: !Not [!Equals [!Ref AlertEmail, ""]]
   HasSlack: !Not [!Equals [!Ref SlackSecretArn, ""]]
   HasTeams: !Not [!Equals [!Ref TeamsSecretArn, ""]]
+  HasSplunk: !Not [!Equals [!Ref SplunkSecretArn, ""]]
+  HasElastic: !Not [!Equals [!Ref ElasticSecretArn, ""]]
   HasAlarmName: !Not [!Equals [!Ref AlarmWebAclName, ""]]
   HasAlarmAcl: !Or [!Condition CreateTestAcl, !Condition HasAlarmName]
 
@@ -550,6 +560,80 @@ Resources:
       Protocol: sqs
       Endpoint: !GetAtt TeamsQueue.Arn
       FilterPolicy: {alert: ["yes"]}
+  SplunkDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Condition: HasSplunk
+    Properties:
+      QueueName: !Sub "${Prefix}-splunk-dlq"
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+  SplunkQueue:
+    Type: AWS::SQS::Queue
+    Condition: HasSplunk
+    Properties:
+      QueueName: !Sub "${Prefix}-splunk"
+      VisibilityTimeout: 180
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt SplunkDeadLetterQueue.Arn
+        maxReceiveCount: 5
+  SplunkQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Condition: HasSplunk
+    Properties:
+      Queues: [!Ref SplunkQueue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: sns.amazonaws.com}
+            Action: "sqs:SendMessage"
+            Resource: !GetAtt SplunkQueue.Arn
+            Condition: {ArnEquals: {"aws:SourceArn": !Ref EventsTopic}}
+  SplunkSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasSplunk
+    Properties:
+      TopicArn: !Ref EventsTopic
+      Protocol: sqs
+      Endpoint: !GetAtt SplunkQueue.Arn
+  ElasticDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Condition: HasElastic
+    Properties:
+      QueueName: !Sub "${Prefix}-elastic-dlq"
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+  ElasticQueue:
+    Type: AWS::SQS::Queue
+    Condition: HasElastic
+    Properties:
+      QueueName: !Sub "${Prefix}-elastic"
+      VisibilityTimeout: 180
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ElasticDeadLetterQueue.Arn
+        maxReceiveCount: 5
+  ElasticQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Condition: HasElastic
+    Properties:
+      Queues: [!Ref ElasticQueue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: sns.amazonaws.com}
+            Action: "sqs:SendMessage"
+            Resource: !GetAtt ElasticQueue.Arn
+            Condition: {ArnEquals: {"aws:SourceArn": !Ref EventsTopic}}
+  ElasticSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasElastic
+    Properties:
+      TopicArn: !Ref EventsTopic
+      Protocol: sqs
+      Endpoint: !GetAtt ElasticQueue.Arn
 
   # ---------------------------------------------------- the alarm path to the kill switch
   KillAlarmTopic:
@@ -665,6 +749,8 @@ Resources:
   ApproveLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-approve", RetentionInDays: 30}}
   SlackLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-slack", RetentionInDays: 30}}
   TeamsLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-teams", RetentionInDays: 30}}
+  SplunkLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-splunk", RetentionInDays: 30}}
+  ElasticLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-elastic", RetentionInDays: 30}}
 
   # ------------------------------------------------------------------------ roles
   SummariseRole:
@@ -977,6 +1063,17 @@ Resources:
   # The role for PEOPLE (design section 8, "approver"): it may invoke the approve and kill functions and read the
   # ledger, and nothing else. Any IAM identity in this account that you allow to assume it can approve; AWS
   # checks who they are and CloudTrail records it. No product role may invoke the approve function.
+  ForwarderReadPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${Prefix}-forwarder-read"
+      Description: Read-only access to the archive bucket's events and nothing else. Attach it to the IAM user or role whose credentials the forwarder program uses; nothing in REFLEX uses it.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Sid: ListTheEventsPrefix, Effect: Allow, Action: "s3:ListBucket", Resource: !GetAtt ArchiveBucket.Arn, Condition: {StringLike: {"s3:prefix": "events/*"}}}
+          - {Sid: ReadTheEvents, Effect: Allow, Action: "s3:GetObject", Resource: !Sub "${ArchiveBucket.Arn}/events/*"}
+
   ApproverRole:
     Type: AWS::IAM::Role
     Properties:
@@ -1021,6 +1118,37 @@ Resources:
               - {Sid: OwnSecret, Effect: Allow, Action: "secretsmanager:GetSecretValue", Resource: !Ref TeamsSecretArn}
               - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
               - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${TeamsLogs.Arn}:*"}
+  SplunkRole:
+    Type: AWS::IAM::Role
+    Condition: HasSplunk
+    Properties:
+      RoleName: !Sub "${Prefix}-splunk"
+      AssumeRolePolicyDocument: {Version: "2012-10-17", Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}]}
+      Policies:
+        - PolicyName: splunk
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Sid: OwnQueue, Effect: Allow, Action: ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility"], Resource: !GetAtt SplunkQueue.Arn}
+              - {Sid: OwnSecret, Effect: Allow, Action: "secretsmanager:GetSecretValue", Resource: !Ref SplunkSecretArn}
+              - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
+              - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${SplunkLogs.Arn}:*"}
+
+  ElasticRole:
+    Type: AWS::IAM::Role
+    Condition: HasElastic
+    Properties:
+      RoleName: !Sub "${Prefix}-elastic"
+      AssumeRolePolicyDocument: {Version: "2012-10-17", Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}]}
+      Policies:
+        - PolicyName: elastic
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Sid: OwnQueue, Effect: Allow, Action: ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility"], Resource: !GetAtt ElasticQueue.Arn}
+              - {Sid: OwnSecret, Effect: Allow, Action: "secretsmanager:GetSecretValue", Resource: !Ref ElasticSecretArn}
+              - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
+              - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${ElasticLogs.Arn}:*"}
 
   GuardDutyRole:
     Type: AWS::IAM::Role
@@ -1288,6 +1416,43 @@ Resources:
           Type: SQS
           Properties:
             Queue: !GetAtt TeamsQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes: [ReportBatchItemFailures]
+  SplunkFunction:
+    Type: AWS::Serverless::Function
+    Condition: HasSplunk
+    Properties:
+      FunctionName: !Sub "${Prefix}-splunk"
+      Handler: reflex.handlers.splunk_handler
+      Role: !GetAtt SplunkRole.Arn
+      LoggingConfig: {LogGroup: !Ref SplunkLogs}
+      Environment:
+        Variables:
+          SPLUNK_SECRET_ARN: !Ref SplunkSecretArn
+      Events:
+        Queue:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt SplunkQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes: [ReportBatchItemFailures]
+
+  ElasticFunction:
+    Type: AWS::Serverless::Function
+    Condition: HasElastic
+    Properties:
+      FunctionName: !Sub "${Prefix}-elastic"
+      Handler: reflex.handlers.elastic_handler
+      Role: !GetAtt ElasticRole.Arn
+      LoggingConfig: {LogGroup: !Ref ElasticLogs}
+      Environment:
+        Variables:
+          ELASTIC_SECRET_ARN: !Ref ElasticSecretArn
+      Events:
+        Queue:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt ElasticQueue.Arn
             BatchSize: 10
             FunctionResponseTypes: [ReportBatchItemFailures]
 
@@ -1616,6 +1781,38 @@ Resources:
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref AlertsTopic]
+  SplunkErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasSplunk
+    Properties:
+      AlarmName: !Sub "${Prefix}-splunk-errors"
+      AlarmDescription: A REFLEX function run failed.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref SplunkFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  ElasticErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasElastic
+    Properties:
+      AlarmName: !Sub "${Prefix}-elastic-errors"
+      AlarmDescription: A REFLEX function run failed.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref ElasticFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
   WebhookDeadLetterAlarm:
     Type: AWS::CloudWatch::Alarm
     Condition: HasWebhook
@@ -1664,6 +1861,38 @@ Resources:
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref AlertsTopic]
+  SplunkDeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasSplunk
+    Properties:
+      AlarmName: !Sub "${Prefix}-splunk-dead-letters"
+      AlarmDescription: A message could not be handled after its retries and was set aside in the dead-letter queue. A person should look at it.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{Name: QueueName, Value: !GetAtt SplunkDeadLetterQueue.QueueName}]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  ElasticDeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasElastic
+    Properties:
+      AlarmName: !Sub "${Prefix}-elastic-dead-letters"
+      AlarmDescription: A message could not be handled after its retries and was set aside in the dead-letter queue. A person should look at it.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{Name: QueueName, Value: !GetAtt ElasticDeadLetterQueue.QueueName}]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
   GuardDutyDeadLetterAlarm:
     Type: AWS::CloudWatch::Alarm
     Condition: UseGD
@@ -1698,6 +1927,9 @@ Resources:
       AlarmActions: [!Ref AlertsTopic]
 
 Outputs:
+  ForwarderReadPolicyArn:
+    Value: !Ref ForwarderReadPolicy
+    Description: Attach to the IAM user or role the optional forwarder program runs as (read-only on the archive bucket's events). See docs/forwarder.md.
   ApproverRoleArn:
     Value: !GetAtt ApproverRole.Arn
     Description: People assume this role to approve or refuse a waiting proposal (aws lambda invoke on the approve function) or to pull the kill switch.
