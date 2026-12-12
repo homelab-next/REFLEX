@@ -31,6 +31,7 @@ class Config:
     lookback_hours: int = 96
     max_log_objects: int = 200
     model_id: str = "none"          # an install parameter; "none" means no model call is possible
+    escalation_model_id: str = "none"   # level 2 only: the one stronger model the propose role may call; "none" means no escalation
 
 
 def from_env(env=None):
@@ -49,4 +50,5 @@ def from_env(env=None):
         topic_arn=g("TOPIC_ARN", ""), webhook_secret_arn=g("WEBHOOK_SECRET_ARN", ""),
         alert_topic_arn=g("ALERT_TOPIC_ARN", ""), slack_secret_arn=g("SLACK_SECRET_ARN", ""), teams_secret_arn=g("TEAMS_SECRET_ARN", ""),
         shadow_capacity=int(g("SHADOW_CAPACITY", "100")), window_minutes=int(g("WINDOW_MINUTES", "15")),
-        lookback_hours=int(g("LOOKBACK_HOURS", "96")), max_log_objects=int(g("MAX_LOG_OBJECTS", "200")), model_id=g("MODEL_ID", "none"))
+        lookback_hours=int(g("LOOKBACK_HOURS", "96")), max_log_objects=int(g("MAX_LOG_OBJECTS", "200")), model_id=g("MODEL_ID", "none"),
+        escalation_model_id=g("ESCALATION_MODEL_ID", "none"))

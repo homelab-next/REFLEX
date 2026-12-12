@@ -17,7 +17,13 @@ class FakeModel:
 
 class MemUsage:
     def __init__(self, day=0, month=0):
-        self.day, self.month, self.added = day, month, []
+        self.day, self.month, self.added, self.counters = day, month, [], {}
+
+    def count(self, name):
+        return self.counters.get(name, 0)
+
+    def bump(self, name):
+        self.counters[name] = self.counters.get(name, 0) + 1
 
     def used(self, day, month):
         return self.day, self.month

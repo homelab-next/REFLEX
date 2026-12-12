@@ -1,0 +1,2 @@
+# The graph library for level 2 (design section 4), bundled into the propose function only, as a layer.
+strands-agents==1.69.0

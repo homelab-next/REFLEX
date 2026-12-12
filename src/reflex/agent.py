@@ -62,7 +62,7 @@ def unusual(summary, proposals, policy):
                for a in summary["actors"])
 
 
-def parse_answer(text, now, model_id, max_n):
+def parse_answer(text, now, model_id, max_n, kinds=ALLOWED_KINDS):
     """Text in, a list of proposals out. Anything that does not fit the schema is dropped whole. The
     model never chooses an id, a source or a time: fixed code sets them. Its reason is cleaned."""
     if not isinstance(text, str) or len(text) > 60000:
@@ -80,7 +80,7 @@ def parse_answer(text, now, model_id, max_n):
         return []
     out, seen = [], set()
     for it in items[:max_n]:
-        if not isinstance(it, dict) or set(it) - {"kind", "fields", "reason", "evidence"} or it.get("kind") not in ALLOWED_KINDS:
+        if not isinstance(it, dict) or set(it) - {"kind", "fields", "reason", "evidence"} or it.get("kind") not in kinds:
             continue
         fields = it.get("fields")
         if not isinstance(fields, dict):

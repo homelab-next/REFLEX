@@ -9,7 +9,7 @@ from . import apply as apply_mod
 from . import enforce
 from . import events as ev
 from . import first_seen as fs
-from . import agent, alerts, guardduty, heuristics, logread, validate as val
+from . import agent, alerts, graph, guardduty, heuristics, logread, validate as val
 from . import connectors as conn
 from . import rulebuilder as rb
 from .aws_io import Aws
@@ -123,25 +123,49 @@ class LedgerUsage:
         for pk in ("usage-day-" + day, "usage-month-" + month):
             self.aws.put_item(self.cfg.ledger_table, {"pk": pk, "sk": "TOKENS", "tokens": self._get(pk) + int(tokens)})
 
+    def count(self, name):
+        """A small counter (graph runs this hour, escalations today)."""
+        return self._get("usage-" + name)
+
+    def bump(self, name):
+        self.aws.put_item(self.cfg.ledger_table, {"pk": "usage-" + name, "sk": "TOKENS", "tokens": self._get("usage-" + name) + 1})
+
 
 def model_level(policy, cfg):
-    """1 only when the customer's policy says one_agent AND a model id was given at install."""
-    return 1 if policy["model"] == "one_agent" and cfg.model_id not in ("", "none") else 0
+    """1 (one agent) or 2 (the graph) only when the customer's policy says so AND a model id was given at install."""
+    if cfg.model_id in ("", "none"):
+        return 0
+    return {"one_agent": 1, "graph": 2}.get(policy["model"], 0)
 
 
-def propose(aws, cfg, now, invoke=None, usage=None):
+def escalation(policy, cfg, invoke=None):
+    """(invoke, model id) for the optional stronger model, or None. Off unless the policy says so AND the install named a model
+    (the propose role may call that one model and no other)."""
+    if not policy["graph"]["escalation"] or cfg.escalation_model_id in ("", "none"):
+        return None
+    if invoke is None:
+        from .model import bedrock_invoke
+        invoke = lambda system, user, max_tokens: bedrock_invoke(cfg.escalation_model_id, system, user, max_tokens, region=cfg.names.region)  # noqa: E731
+    return invoke, cfg.escalation_model_id
+
+
+def propose(aws, cfg, now, invoke=None, usage=None, escalate_invoke=None):
     policy = get_policy(aws, cfg)
     level = model_level(policy, cfg)
     if level and invoke is None:
         from .model import bedrock_invoke
         invoke = lambda system, user, max_tokens: bedrock_invoke(cfg.model_id, system, user, max_tokens, region=cfg.names.region)  # noqa: E731
     usage = usage or LedgerUsage(aws, cfg)
+    esc = escalation(policy, cfg, escalate_invoke) if level == 2 else None
     gd = guardduty.recent(aws, cfg, now)
     n = 0
     for key, summary in _recent_summaries(aws, cfg, "waf", _dt(now) - timedelta(minutes=cfg.window_minutes)):
         proposals = heuristics.propose(summary, policy, now, gd)
         if level:
-            extra, events = agent.propose(summary, policy, now, proposals, invoke, cfg.model_id, usage)
+            if level == 2:
+                extra, events = graph.propose(summary, policy, now, proposals, invoke, cfg.model_id, usage, esc)
+            else:
+                extra, events = agent.propose(summary, policy, now, proposals, invoke, cfg.model_id, usage)
             have = {p["id"] for p in proposals}
             proposals += [p for p in extra if p["id"] not in have]       # the model adds; it never removes
             alerts.emit(aws, cfg, events, now)

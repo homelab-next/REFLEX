@@ -40,6 +40,13 @@ Parameters:
     Description: >-
       The Bedrock model id for level 1 (for example the Haiku id; check it for your region), or none. The propose role
       may call exactly this one model. Even with an id, the model is used only if the policy says model one_agent.
+  EscalationModelId:
+    Type: String
+    Default: none
+    AllowedPattern: "^(none|[a-zA-Z0-9.:_-]{3,100})$"
+    Description: >-
+      Level 2 only: the one stronger Bedrock model id a novel case may be sent to (for example a Sonnet id; check it for your region), or none.
+      The propose role may call exactly this one model besides ModelId. Even with an id, escalation needs the policy to switch it on (graph.escalation).
   CreateTestWebAcl:
     Type: String
     Default: "false"
@@ -145,6 +152,7 @@ Globals:
         ALERT_TOPIC_ARN: !Ref AlertsTopic
         SHADOW_CAPACITY: !Ref ShadowCapacity
         MODEL_ID: !Ref ModelId
+        ESCALATION_MODEL_ID: !Ref EscalationModelId
         ENFORCE_GROUP_ARN: !GetAtt EnforceRuleGroup.Arn
         BLOCK_SET_ARN: !GetAtt BlockIpSet.Arn
         HALT_PARAM: !Sub "/${Prefix}/halt"
@@ -709,6 +717,7 @@ Resources:
               - {Sid: WriteProposalsAndTokenCounts, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem"], Resource: !GetAtt LedgerTable.Arn}
               - {Sid: WriteModelAlerts, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/findings/*"}
               - {Sid: CallTheOneNamedModel, Effect: Allow, Action: "bedrock:InvokeModel", Resource: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${ModelId}"}
+              - {Sid: CallTheOneNamedEscalationModel, Effect: Allow, Action: "bedrock:InvokeModel", Resource: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${EscalationModelId}"}
               - {Sid: ReadPolicy, Effect: Allow, Action: "ssm:GetParameter", Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy"}
               - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
               - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${ProposeLogs.Arn}:*"}
@@ -1092,12 +1101,25 @@ Resources:
             Schedule: "cron(1/15 * * * ? *)"
             Description: !Sub "${Prefix} first_seen_handler (a plain chain of scheduled functions; each stage starts a minute after the last)"
 
+  StrandsLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub "${Prefix}-strands"
+      Description: Strands Agents, pinned, for level 2 (the graph). Attached to the propose function only; if it is missing the same graph runs on a built-in fallback.
+      ContentUri: layers/strands/
+      CompatibleRuntimes: [python3.13]
+    Metadata:
+      BuildMethod: python3.13
+
   ProposeFunction:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub "${Prefix}-propose"
       Handler: reflex.handlers.propose_handler
       Role: !GetAtt ProposeRole.Arn
+      Timeout: 180            # level 2's wall-clock cap is 120 s (policy graph.max_seconds); the rest is start-up and the stages around it
+      MemorySize: 1024
+      Layers: [!Ref StrandsLayer]
       LoggingConfig: {LogGroup: !Ref ProposeLogs}
       Events:
         Timer:

@@ -119,7 +119,7 @@ def test_the_cost_caps_are_in_the_template_and_the_policy():
     for k, v in R.items():
         if v["Type"] == "AWS::Serverless::Function":
             p = v["Properties"]
-            assert p.get("Timeout", g["Timeout"]) <= 120 and p.get("MemorySize", g["MemorySize"]) <= 512, k
+            assert p.get("Timeout", g["Timeout"]) <= (180 if k == "ProposeFunction" else 120) and p.get("MemorySize", g["MemorySize"]) <= (1024 if k == "ProposeFunction" else 512), k
             assert p.get("ReservedConcurrentExecutions", 1) <= 1, k
         if v["Type"] == "AWS::Logs::LogGroup":
             assert v["Properties"]["RetentionInDays"] <= 30, k

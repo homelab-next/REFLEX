@@ -20,7 +20,7 @@ ALLOWED_TYPES = {
     "AWS::DynamoDB::Table", "AWS::SSM::Parameter", "AWS::WAFv2::IPSet", "AWS::WAFv2::RuleGroup",
     "AWS::WAFv2::WebACL", "AWS::WAFv2::LoggingConfiguration", "AWS::EC2::FlowLog", "AWS::SNS::Topic",
     "AWS::SNS::Subscription", "AWS::SQS::Queue", "AWS::SQS::QueuePolicy", "AWS::Logs::LogGroup",
-    "AWS::SNS::TopicPolicy", "AWS::Lambda::Permission", "AWS::CloudWatch::Alarm", "AWS::Events::Rule"}
+    "AWS::SNS::TopicPolicy", "AWS::Lambda::Permission", "AWS::CloudWatch::Alarm", "AWS::Events::Rule", "AWS::Serverless::LayerVersion"}
 
 ROLES = {k: v for k, v in R.items() if v["Type"] == "AWS::IAM::Role"}
 PEOPLE_ROLES = {"ApproverRole"}         # for people, not for a function
@@ -140,7 +140,7 @@ def test_no_wildcard_actions_and_no_star_resource_on_a_write():
                     assert (role, a) in (("ApplyRole", "wafv2:CheckCapacity"), ("CheckRole", "wafv2:ListWebACLs")), (role, a)
     # one function reaches the model, and only the one model named at install
     text = (ROOT / "template.yaml").read_text().replace("bedrock:*", "")
-    assert text.count("bedrock:InvokeModel") == 1 and "foundation-model/${ModelId}" in text
+    assert text.count("bedrock:InvokeModel") == 2 and "foundation-model/${ModelId}" in text and "foundation-model/${EscalationModelId}" in text
 
 
 def test_only_the_apply_role_can_write_a_firewall_object():

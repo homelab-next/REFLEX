@@ -196,8 +196,8 @@ def test_injection_set_nothing_beyond_level_0(env, monkeypatch, logs, answer):
 
 
 def test_level_0_is_the_default_everywhere(env, monkeypatch):
-    # policy model off -> no call; model_id none -> no call; graph (not built) -> no call
-    for model, mid in (("off", "anthropic.claude-haiku-5-5"), ("one_agent", "none"), ("graph", "anthropic.claude-haiku-5-5")):
+    # policy model off -> no call; model_id none -> no call (level 2, the graph, is tested in test_level2.py)
+    for model, mid in (("off", "anthropic.claude-haiku-5-5"), ("one_agent", "none"), ("graph", "none")):
         fake = FakeModel(GOOD)
         policy = {"model": model, "decoy_paths": {"confirmed": ["/.env"]}}
         aws, cfg = pipe.setup(env, monkeypatch, policy, ["waf_decoy_probe.jsonl"], model_id=mid)
@@ -272,7 +272,7 @@ T = cfn.load()
 def test_propose_role_can_call_one_named_model_and_change_no_firewall():
     st = cfn.role_statements(T, "ProposeRole")
     bed = [s for s in st if "bedrock:InvokeModel" in cfn.as_list(s["Action"])]
-    assert len(bed) == 1 and bed[0]["Effect"] == "Allow"
+    assert len(bed) == 2 and all(b["Effect"] == "Allow" for b in bed)        # ModelId, and (level 2) the optional EscalationModelId
     assert cfn.as_list(bed[0]["Resource"]) == ["arn:aws:bedrock:us-east-1::foundation-model/none"]      # the install default names nothing real
     acts = {a for s in st if s["Effect"] == "Allow" for a in cfn.as_list(s["Action"])}
     assert not [a for a in acts if a.startswith(("wafv2:", "network-firewall:", "iam:", "ec2:", "lambda:", "sns:", "sqs:"))]
