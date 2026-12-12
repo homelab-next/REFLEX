@@ -77,7 +77,7 @@ def test_the_redaction_script_does_what_its_prose_says(tmp_path):
         {"name": "User-Agent", "value": "Mozilla/5.0 (X11; Linux x86_64) very identifying tail"}]
     (tmp_path / "raw-WAFLogs.txt").write_text(json.dumps(line) + "\n")
     (tmp_path / "raw-vpcflowlogs.txt").write_text((ROOT / "tests/fixtures/flow_run1.log").read_text())
-    env = {**os.environ, "ACCOUNT": "999988887777"}
+    env = {**os.environ, "ACCOUNT": "111122223333"}
     r = subprocess.run([sys.executable, "-I", "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     out = (tmp_path / "redacted-WAFLogs.txt").read_text()

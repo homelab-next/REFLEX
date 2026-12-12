@@ -409,7 +409,7 @@ def test_the_nacl_role_matches_design_section_8():
         assert o["Effect"] == d["Effect"] and cfn.as_list(o["Action"]) == cfn.as_list(d["Action"]), d["Sid"]
         assert cfn.as_list(o["Resource"]) == cfn.as_list(d["Resource"]), d["Sid"]
     assert seen == {"ChangeEntriesOfTheOneNamedAcl", "ReadAclsDescribeCannotBeScoped", "ReadNeverBlock", "NeverAnythingButEntries"}
-    assert set(ours) - seen == {"WriteSnapshots", "ReadSnapshotsForRollback", "WriteAlerts", "ReadPolicyAndHaltFlag", "LedgerReadWrite", "NeverInvokeApprove", "OwnLogs"}
+    assert set(ours) - seen == {"WriteSnapshots", "ReadSnapshotsForRollback", "WriteAlerts", "ReadPolicyAndHaltFlag", "LedgerReadWrite", "ReadApprovalRecords", "NeverInvokeApprove", "OwnLogs"}
 
 
 # ---- 0.2.1: the kill switch removes REFLEX's own NACL entries itself, at once ------------------------------------------------------
