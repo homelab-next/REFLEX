@@ -133,3 +133,35 @@ def test_heavy_signals_that_anyone_can_make_are_capped_below_the_deception_ones(
     go(rig, monkeypatch, heavy)
     out = go(rig, monkeypatch, decoy(), at(320))
     assert out["episodes_opened"] == 1 and out["write_denied"] == 0 and "addr:203.0.113.99" in opened(aws)
+
+
+# ---- the cluster step is bounded (CPU stall: SequenceMatcher over 5000 addresses took 151 seconds) -----------------------------------
+def test_the_cluster_step_is_bounded_in_comparisons_and_in_time_over_thousands_of_similar_addresses():
+    import time
+    from reflex import riskcluster, riskdetect
+    from reflex.contracts import default_policy
+    from synth import waf_line
+    col = riskdetect.WafCollector(default_policy())
+    base = "/search/products/list?category=electronics&sort=price_asc&filter=in_stock&page=1&session=0123456789abcdef0123456789abcdef&token="
+    n = 3000
+    for i in range(n):
+        ip = f"100.{i // 250}.{i % 250}.7"
+        col.feed(waf_line(10 + i % 20, ip, base.split("?")[0], args=base.split("?")[1] + f"{i:05d}" + "x" * 60))
+    t0 = time.monotonic()
+    res = riskcluster.build(col, frozenset(), frozenset())
+    took = time.monotonic() - t0
+    assert took < 12, took
+    assert res["stats"]["cluster_comparisons"] <= riskcluster.MAX_COMPARISONS
+    assert res["stats"]["cluster_budget_hit"] in ("comparisons", "time", "")
+
+
+def test_a_spent_time_budget_skips_the_clusters_and_the_flows_and_says_so(rig, monkeypatch):
+    aws, cfg, called = rig
+    from reflex import logread
+    set_policy(cfg, policy())
+    monkeypatch.setattr(logread.Budget, "time_up", lambda self: bool(self.objects_read), raising=False)         # the clock runs out as soon as the first object has been read
+    seen = []
+    monkeypatch.setattr(risk.riskcluster, "build", lambda *a, **k: seen.append(1) or {"clusters": {}, "bridges": [], "stats": {"cluster_links": 0, "cluster_wide": 0}})
+    from synth import waf_line
+    out = risk.risk_run(aws, cfg, sqs(cfg, [put_log(cfg, "t", waf_line(60, "203.0.113.50", "/.env") + "\n")]), NOW)
+    assert seen == [] and out["phases_skipped"] >= 1 and out["batchItemFailures"] == []

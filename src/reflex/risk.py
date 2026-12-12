@@ -169,11 +169,17 @@ def observations_from_logs(aws, cfg, policy, keys, budget, now, stats=None, stor
         more, joins, hits, meta = col.observations(now)
         behaving = {o["entity"] for o in cand if o["rule"] in BEHAVIOUR_RULES}          # a client WAF let through whose BEHAVIOUR is flagged is joined like an exploit signal (3.4)
         joins = list(joins) + [(inst, ent, ts) for ent in sorted(behaving) for inst, ts in meta["plain"].get(ent, [])]
-        more += riskdetect.fp_fanout(col, now, est)
-        cres = riskcluster.build(col, est, meta["shared"])
-        more += riskcluster.observations(cres, now, lambda c: (riskdetect._iso(min(col.ipinfo[a]["first"][0] for a in c["members"])),
-                                                              riskdetect._iso(max(col.ipinfo[a]["last"][0] for a in c["members"]))))
+        if budget.time_up():                                    # the time budget covers every phase, not only the reading: what costs CPU after it is skipped, counted and said
+            stats["phases_skipped"] = stats.get("phases_skipped", 0) + 1
+            cres = {"clusters": {}, "bridges": [], "stats": {"cluster_links": 0, "cluster_wide": 0}}
+            budget.reason = budget.reason or "time"
+        else:
+            more += riskdetect.fp_fanout(col, now, est)
+            cres = riskcluster.build(col, est, meta["shared"], budget=budget)
+            more += riskcluster.observations(cres, now, lambda c: (riskdetect._iso(min(col.ipinfo[a]["first"][0] for a in c["members"])),
+                                                                  riskdetect._iso(max(col.ipinfo[a]["last"][0] for a in c["members"]))))
         stats["_clusters"], stats["cluster_links"], stats["cluster_wide"] = cres, cres["stats"]["cluster_links"], cres["stats"]["cluster_wide"]
+        stats["cluster_comparisons"], stats["cluster_budget_hit"] = cres["stats"].get("cluster_comparisons", 0), cres["stats"].get("cluster_budget_hit", "")
         cand = list(cand) + more
         stats.update({"waf_" + k: v for k, v in col.stats.items() if k != "waf_lines"})
         if store is not None:
@@ -185,7 +191,10 @@ def observations_from_logs(aws, cfg, policy, keys, budget, now, stats=None, stor
         s = summarise_waf([], sorted(set(policy["decoy_paths"]["suggested"]) | set(policy["decoy_paths"]["confirmed"])), login_paths=policy["login_paths"])
         s["access"] = acc
         cand, skipped = _from_summary(s, policy, now)
-    if (flow_keys or joins) and store is not None:
+    if (flow_keys or joins) and store is not None and budget.time_up():
+        stats["phases_skipped"] = stats.get("phases_skipped", 0) + 1
+        budget.reason = budget.reason or "time"
+    elif (flow_keys or joins) and store is not None:
         cand = list(cand) + riskflow.observe(aws, store, policy, cfg.first_seen_table, _read_each(aws, cfg, flow_keys, budget, stats), joins, now, stats)
     if alb_keys:
         cand = list(cand) + resp.observations(now)
@@ -292,7 +301,7 @@ def risk_run(aws: Aws, cfg: Config, event, now, store=None):
     store = store or DynamoStore(aws, cfg.risk_table)
     t0 = time.monotonic()
     out = {k: 0 for k in ("objects", "objects_stale", "objects_refused", "flow_objects", "candidates", "invalid", "future", "too_late", "folded_skipped", "written",
-                          "write_denied", "objects_missing", "new_entities_dropped", "entities_scored", "events", "episodes_opened", "episodes_dropped", "episodes_evicted", "episodes_flooded", "normalise_called")}
+                          "write_denied", "objects_missing", "new_entities_dropped", "entities_scored", "events", "episodes_opened", "episodes_dropped", "episodes_evicted", "episodes_flooded", "normalise_called", "phases_skipped")}
     failures = []
     recs = (event or {}).get("Records") if isinstance(event, dict) else None
     is_sqs = isinstance(recs, list) and bool(recs)
@@ -316,6 +325,8 @@ def risk_run(aws: Aws, cfg: Config, event, now, store=None):
             stats = wstats
             cand, skipped = observations_from_logs(aws, cfg, policy, keys, budget, now, stats, store=store)
             out["objects_missing"] = stats.get("objects_missing", 0)
+            out["phases_skipped"] = stats.get("phases_skipped", 0)
+            out["cluster_comparisons"] = stats.get("cluster_comparisons", 0)
         except Exception:                       # noqa: BLE001 - an unexpected failure (not a bad line): every message of the batch is retried
             failures = [{"itemIdentifier": r["messageId"]} for r in recs if "messageId" in r]
             cand, skipped = [], 0

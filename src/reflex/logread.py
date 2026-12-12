@@ -43,6 +43,10 @@ class Budget:
             self.reason = "time"
         return bool(self.reason)
 
+    def time_up(self):
+        """Time alone (a phase after the reading asks this: the bytes and lines are spent by then, and only the clock says whether more CPU work may start)."""
+        return self.started is not None and _clock() - self.started >= self.max_seconds
+
     def summary(self):
         return {"objects_read": self.objects_read, "objects_skipped": self.objects_skipped, "bytes": self.bytes_read,
                 "lines": self.lines, "reason": self.reason}
