@@ -2,6 +2,7 @@
 summary. Every string that came from a log is hostile: addresses are parsed, text is
 cut and stripped, and nothing is ever interpreted."""
 import json
+import re
 import statistics
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
@@ -20,10 +21,30 @@ def iso(ms):
     return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def parse_waf_line(line, max_bytes=16384):
-    """One log line to a flat record, or None if unusable. Never raises."""
-    if not isinstance(line, str) or not line.strip() or len(line) > max_bytes:
+HARD_LINE_BYTES = 1_000_000          # past this a line is not parsed as JSON; its address, time and action are read by pattern
+_RAW = {"ip": re.compile(r'"clientIp"\s*:\s*"([0-9a-fA-F:.]{2,45})"'), "ts": re.compile(r'"timestamp"\s*:\s*(\d{1,15})\b'),
+        "action": re.compile(r'"action"\s*:\s*"([A-Z]{3,9})"'), "uri": re.compile(r'"uri"\s*:\s*"((?:[^"\\]|\\.){0,2000})"')}
+
+
+def _raw_record(line):
+    """An enormous line (a request padded past a megabyte): what an attacker cannot hide is who sent it and when."""
+    m = {k: rx.search(line) for k, rx in _RAW.items()}
+    ip = parse_ip(m["ip"].group(1)) if m["ip"] else None
+    if ip is None or m["ts"] is None:
         return None
+    action = m["action"].group(1) if m["action"] and m["action"].group(1) in ("ALLOW", "BLOCK", "COUNT", "CAPTCHA", "CHALLENGE") else "OTHER"
+    return {"ts": int(m["ts"].group(1)), "ip": ip, "uri": (m["uri"].group(1) if m["uri"] else "/")[:2000], "args": "", "ua": "",
+            "country": "??", "action": action, "rule": "", "rule_ids": [""], "counted_rules": [], "ja4": None, "ja3": None,
+            "browserish": False, "oversized": True}
+
+
+def parse_waf_line(line, max_bytes=16384):
+    """One log line to a flat record, or None if unusable. Never raises. A line over `max_bytes` is NOT dropped (a request
+    padded past the limit must stay visible): it is parsed, every field is cut as usual, and the record says `oversized`."""
+    if not isinstance(line, str) or not line.strip():
+        return None
+    if len(line) > HARD_LINE_BYTES:
+        return _raw_record(line)
     try:
         d = json.loads(line)
         req = d["httpRequest"]
@@ -37,7 +58,7 @@ def parse_waf_line(line, max_bytes=16384):
         ua = ""
         for h in req.get("headers") or []:
             if isinstance(h, dict) and str(h.get("name", "")).lower() == "user-agent":
-                ua = str(h.get("value", ""))
+                ua = str(h.get("value", ""))[:500]
                 break
         args = req.get("args") if isinstance(req.get("args"), str) else ""
         action = d.get("action") if d.get("action") in ("ALLOW", "BLOCK", "COUNT", "CAPTCHA", "CHALLENGE") else "OTHER"
@@ -55,7 +76,8 @@ def parse_waf_line(line, max_bytes=16384):
                 "country": clean_text(req.get("country"), 2) or "??", "action": action,
                 "rule": str(d.get("terminatingRuleId", ""))[:80], "rule_ids": ids, "counted_rules": counted,
                 "ja4": j4 if isinstance(j4, str) and 0 < len(j4) <= 64 else None,
-                "ja3": j3 if isinstance(j3, str) and 0 < len(j3) <= 64 else None}
+                "ja3": j3 if isinstance(j3, str) and 0 < len(j3) <= 64 else None,
+                "oversized": len(line) > max_bytes}
     except (ValueError, KeyError, TypeError, AttributeError):
         return None
 
@@ -133,7 +155,7 @@ def summarise_waf(lines, decoy_paths=(), caps=None, login_paths=()):
     decoys = set(decoy_paths)
     logins = set(login_paths)
     login_times = defaultdict(list)
-    total = invalid = 0
+    total = invalid = oversized = 0
     addr = {}
     path_clients = defaultdict(set)
     path_count = Counter()
@@ -148,6 +170,7 @@ def summarise_waf(lines, decoy_paths=(), caps=None, login_paths=()):
             invalid += 1
             continue
         total += 1
+        oversized += bool(r.get("oversized"))
         first_ts = r["ts"] if first_ts is None else min(first_ts, r["ts"])
         last_ts = r["ts"] if last_ts is None else max(last_ts, r["ts"])
         actions[r["action"]] += 1
@@ -244,7 +267,7 @@ def summarise_waf(lines, decoy_paths=(), caps=None, login_paths=()):
         "kind": "waf_summary", "version": 1,
         "window": {"start": iso(first_ts) if first_ts is not None else None,
                    "end": iso(last_ts) if last_ts is not None else None},
-        "totals": {"requests": total, "invalid_lines": invalid, "distinct_addresses": len(addr),
+        "totals": {"requests": total, "invalid_lines": invalid, "oversized_lines": oversized, "distinct_addresses": len(addr),
                    "actions": dict(sorted(actions.items()))},
         "addresses": addr_rows, "paths": path_rows,
         "countries": [{"country": c, "requests": n} for c, n in countries.most_common(caps["countries"])],

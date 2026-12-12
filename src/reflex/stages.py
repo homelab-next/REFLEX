@@ -54,7 +54,19 @@ def summarise(aws, cfg, now):
     flow = summarise_flow(_read_lines(aws, cfg, since, "/vpcflowlogs/"), policy, now)
     aws.put_object(cfg.work_bucket, f"summaries/waf/{now}.json", json.dumps(waf))
     aws.put_object(cfg.work_bucket, f"summaries/flow/{now}.json", json.dumps(flow))
-    return {"waf_requests": waf["totals"]["requests"], "flow_rows": len(flow["outbound"])}
+    t = waf["totals"]
+    unusable = t["invalid_lines"] + t["oversized_lines"]
+    lines = t["requests"] + t["invalid_lines"]
+    lq = policy["log_quality"]
+    share = unusable / lines if lines else 0.0
+    if lines >= lq["min_lines"] and share > lq["unusable_share_max"]:
+        alerts.emit(aws, cfg, [alerts.alert(
+            f"log-quality|{now[:13]}", "high", "Many log lines could not be read normally",
+            f"{t['invalid_lines']} of {lines} WAF log lines in this window were unreadable and {t['oversized_lines']} were over the size limit "
+            f"(kept, with their long fields cut). Padding requests to hide them is a known evasion; look at the source.", now, "log_quality",
+            {"unusable": str(round(share * 100)), "invalid": str(t["invalid_lines"]), "oversized": str(t["oversized_lines"])})], now)
+    return {"waf_requests": t["requests"], "flow_rows": len(flow["outbound"]), "waf_invalid_lines": t["invalid_lines"],
+            "waf_oversized_lines": t["oversized_lines"], "waf_unusable_share_pct": round(share * 100)}
 
 
 # ---- 2. first seen ----------------------------------------------------------------

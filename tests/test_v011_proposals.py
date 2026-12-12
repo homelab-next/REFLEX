@@ -41,3 +41,43 @@ def test_a_new_generation_has_its_own_approval_hash(env, monkeypatch):
     stages.propose(aws, cfg, T2)
     new = next(r for r in pipe.ledger(aws, cfg, "proposed").values() if r["proposal"]["fields"] == old["proposal"]["fields"])
     assert content_hash(new["proposal"]) != content_hash(old["proposal"])
+
+
+# ---- item 2: a padded request is still a request ---------------------------------------------------
+import json
+
+from reflex.waf_summary import parse_waf_line, summarise_waf
+
+
+def _line(ip, uri="/x", pad=0, ts=1765533600000):
+    hdrs = [{"name": "User-Agent", "value": "curl/8"}]
+    if pad:
+        hdrs.append({"name": "X-Pad", "value": "A" * pad})
+    return json.dumps({"timestamp": ts, "action": "ALLOW", "terminatingRuleId": "Default_Action",
+                       "httpRequest": {"clientIp": ip, "country": "XA", "uri": uri, "args": "", "headers": hdrs}})
+
+
+def test_a_line_over_16kb_is_kept_truncated_and_counted():
+    lines = [_line("203.0.113.9", "/.env", pad=20000)] * 7 + [_line("203.0.113.8")] * 3
+    s = summarise_waf(lines, ["/.env"])
+    assert s["totals"]["requests"] == 10 and s["totals"]["invalid_lines"] == 0
+    assert s["totals"]["oversized_lines"] == 7
+    assert {(h["ip"], h["path"]) for h in s["decoy_hits"]} == {("203.0.113.9", "/.env")}
+    assert all(len(u["ua"]) <= 80 for u in s["user_agents"])
+
+
+def test_an_enormous_line_is_still_seen_by_address():
+    huge = _line("203.0.113.9", "/.env", pad=3_000_000)
+    r = parse_waf_line(huge)
+    assert r is not None and r["ip"] == "203.0.113.9" and r["oversized"] is True
+
+
+def test_the_unusable_share_raises_an_event_and_a_count(env, monkeypatch):
+    import boto3, gzip
+    aws, cfg = pipe.setup(env, monkeypatch, POL)
+    body = "\n".join([_line("203.0.113.9", pad=20000)] * 30 + ["not json"] * 30 + [_line("203.0.113.8")] * 40)
+    boto3.client("s3").put_object(Bucket=cfg.log_bucket, Key=pipe.BASE + "p.log.gz", Body=gzip.compress(body.encode()))
+    out = stages.summarise(aws, cfg, T1)
+    assert out["waf_invalid_lines"] == 30 and out["waf_oversized_lines"] == 30 and out["waf_unusable_share_pct"] == 60
+    alerts = [json.loads(aws.get_text(cfg.work_bucket, k)) for k, _ in aws.list_keys(cfg.work_bucket, "findings/")]
+    assert any(a["type"] == "log_quality" and a["data"]["unusable"] == "60" for a in alerts)
