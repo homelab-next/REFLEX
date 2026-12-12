@@ -11,10 +11,11 @@ import re
 from functools import lru_cache
 from pathlib import Path
 
-MATCHES = ("exact", "starts_with", "contains")
+MATCHES = ("exact", "starts_with", "contains", "word")
 CASES = ("sensitive", "insensitive")
 ACTIONS = ("off", "count", "block")
 CONF = ("low", "medium", "high")
+WORD_RE = re.compile(r"[A-Za-z0-9_]+")
 MAX_TOKEN = 60
 MIN_TOKEN = 4
 MAX_CUSTOMER_TOKENS = 20                       # one WAF rule each in the shadow group, so the count is small
@@ -52,6 +53,8 @@ def check_token(e, shipped_entry=False):
         errs.append("a token that is an ordinary browser, platform or runtime name is refused")
     if e["match"] not in MATCHES:
         errs.append(f"match must be one of {MATCHES}")
+    elif e["match"] == "word" and isinstance(e["token"], str) and not WORD_RE.fullmatch(e["token"]):
+        errs.append("a `word` token may hold only letters, digits and underscores (WAF's contains-word match takes nothing else)")
     if e["case"] not in CASES:
         errs.append(f"case must be one of {CASES}")
     if e.get("action", "count") not in ACTIONS:
@@ -109,6 +112,8 @@ def ua_matches(ua, token, match, case):
     if not isinstance(ua, str) or not ua:
         return False
     a, b = (ua, token) if case == "sensitive" else (ua.lower(), token.lower())
+    if match == "word":                          # WAF's contains-word: the token at the start or end of the value, or next to a character that is not a letter, digit or underscore
+        return re.search(r"(?<![A-Za-z0-9_])" + re.escape(b) + r"(?![A-Za-z0-9_])", a) is not None
     if match == "exact":
         return a.strip() == b
     if match == "starts_with":

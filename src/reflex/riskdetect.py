@@ -344,8 +344,11 @@ class WafCollector:
                 out.append(o)
             return o
         attack_seen = False
+        words = [self.tokens[k] for k in c.tokens if self.tokens[k]["match"] == "word"]
         for tk, span in c.tokens.items():
             t = self.tokens[tk]
+            if t["match"] != "word" and any(risksignals.ua_matches(t["token"], w["token"], "word", "insensitive") for w in words):
+                continue                    # a narrower name that carries a matched whole-word token adds nothing: one row, not two, for one request (the seed names stay: a customer may list them)
             add("tool_token", t["token"] + ("" if t["match"] == "contains" else f" ({t['match']})"), span)
             attack_seen = True
         for (strength, value), span in c.probes.items():

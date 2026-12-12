@@ -187,7 +187,7 @@ def build_tool_token_rule(entry, never_arn, block=False, priority=0):
     never-block set. Count in the shadow group; Block in the enforce group only for a token the customer wrote as `block`. It drops the request, nothing else."""
     sens = entry["case"] == "sensitive"
     needle = entry["token"] if sens else entry["token"].lower()
-    constraint = {"exact": "EXACTLY", "starts_with": "STARTS_WITH", "contains": "CONTAINS"}.get(entry["match"])
+    constraint = {"exact": "EXACTLY", "starts_with": "STARTS_WITH", "contains": "CONTAINS", "word": "CONTAINS_WORD"}.get(entry["match"])
     if constraint is None or not 4 <= len(needle) <= 60:
         raise RuleBuildError("not a usable attack-tool token")
     cond = {"ByteMatchStatement": {"SearchString": needle.encode("utf-8"), "FieldToMatch": {"SingleHeader": {"Name": "user-agent"}},

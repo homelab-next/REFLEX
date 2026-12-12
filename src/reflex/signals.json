@@ -820,6 +820,15 @@
     "token": "ArtEx/1.0"
    },
    {
+    "case": "insensitive",
+    "confidence": "high",
+    "match": "word",
+    "note": "the bare name as a whole word in the user agent: matches artex, ARTEX, artex/1.0, (artex; linux) and artex-anything, not Cartex/1.0, smartex-agent/2.0 or artexture",
+    "observed": "2026-12-12",
+    "source": "observed by the product's owner",
+    "token": "artex"
+   },
+   {
     "case": "sensitive",
     "confidence": "high",
     "match": "starts_with",

@@ -98,9 +98,9 @@ def test_every_shipped_token_matches_itself_and_misses_its_near_miss(t):
     tok = t["token"]
     assert hit(t, tok) or t["match"] == "exact"
     assert hit(t, tok)
-    wrapped = {"exact": tok, "starts_with": tok + "x/1.0", "contains": f"Mozilla/5.0 (x) {tok} extra"}[t["match"]]
+    wrapped = {"exact": tok, "starts_with": tok + "x/1.0", "contains": f"Mozilla/5.0 (x) {tok} extra", "word": f"Mozilla/5.0 (x) {tok} extra"}[t["match"]]
     assert hit(t, wrapped)
-    near = {"exact": tok + "5", "starts_with": "x" + tok, "contains": tok[:-1] + "~"}[t["match"]]
+    near = {"exact": tok + "5", "starts_with": "x" + tok, "contains": tok[:-1] + "~", "word": "x" + tok}[t["match"]]
     assert not hit(t, near), near
     if t["case"] == "sensitive":
         assert not hit(t, wrapped.swapcase()) and not hit(t, tok.swapcase())
@@ -352,3 +352,39 @@ def test_feature_off_the_function_reads_no_signal(rig):
     cfg_off = dataclasses.replace(cfg, risk_enabled=False)
     out = risk.risk_run(aws, cfg_off, sqs(cfg_off, [put_log(cfg, "a", waf_line(60, "203.0.113.70", "/", ua="ArtEx/1.0") + "\n")]), NOW)
     assert out["skipped_off"] == 1 and aws.scan_table(TABLE) == []
+
+
+# ---- the plain word `artex` (owner-observed: a bare name in the user agent was not matched) -------------------------------------------
+WORD = {"token": "artex", "match": "word", "case": "insensitive", "source": "observed by the product's owner", "observed": "2026-12-12"}
+
+
+@pytest.mark.parametrize("ua", ["artex", "ARTEX", "artex/1.0", "Mozilla/5.0 artex", "(artex; linux)", "artex-anything"])
+def test_the_word_kind_matches_artex_as_a_word(ua):
+    assert hit(WORD, ua)
+
+
+@pytest.mark.parametrize("ua", ["Cartex/1.0", "smartex-agent/2.0", "artexture", "artex_x", "9artex", "partex"])
+def test_the_word_kind_does_not_match_a_name_that_only_contains_it(ua):
+    assert not hit(WORD, ua)
+
+
+def test_the_plain_word_is_a_shipped_seed_on_count_with_the_owners_source():
+    seed = [t for t in TOKENS if t["token"] == "artex" and t["match"] == "word"]
+    assert len(seed) == 1 and seed[0]["case"] == "insensitive" and seed[0]["source"] == "observed by the product's owner" and seed[0].get("action", "count") == "count"
+    eff = risksignals.effective_tokens(PACK, [])
+    for ua in ("artex", "ARTEX", "artex/1.0", "Mozilla/5.0 artex", "(artex; linux)", "artex-anything"):
+        assert any(hit(t, ua) for t in eff.values()), ua
+
+
+def test_a_word_token_must_be_letters_digits_and_underscores_only():
+    assert risksignals.check_token(dict(WORD)) == []
+    assert risksignals.check_token(dict(WORD, token="art-ex")) != []
+    assert risksignals.check_token(dict(WORD, token="art ex")) != []
+
+
+def test_the_waf_rule_for_a_word_token_is_contains_word_on_the_lowered_user_agent():
+    from reflex import rulebuilder as rb
+    r = rb.build_tool_token_rule(dict(WORD, action="count"), "arn:never")
+    bm = r["Statement"]["AndStatement"]["Statements"][0]["ByteMatchStatement"]
+    assert bm["PositionalConstraint"] == "CONTAINS_WORD" and bm["SearchString"] == b"artex" and bm["TextTransformations"] == [{"Priority": 0, "Type": "LOWERCASE"}]
+    assert bm["FieldToMatch"] == {"SingleHeader": {"Name": "user-agent"}}
