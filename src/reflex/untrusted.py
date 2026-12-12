@@ -26,8 +26,9 @@ def clean_text(value, maxlen=80):
 def clean_reason(value, maxlen=240):
     """For text that leaves the account: no links, markup or control characters."""
     value = clean_text(value, maxlen * 4)
-    value = _LINK.sub("[link removed]", value)
     value = _MARKUP.sub("", value)
+    value = _LINK.sub("[link removed]", value)
+    value = value.replace("](", "] ")
     value = re.sub(r"\s+", " ", value).strip()
     return value[:maxlen]
 
