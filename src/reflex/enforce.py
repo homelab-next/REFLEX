@@ -14,7 +14,8 @@ from . import apply as ap
 from . import rulebuilder as rb
 from .aws_io import Aws, LockTokenMismatch
 from .config import Config
-from .untrusted import is_special_address, overlaps_any, parse_network
+from .contracts import default_policy
+from .untrusted import clean_text, is_special_address, overlaps_any, parse_network
 
 FMT = "%Y-%m-%dT%H:%M:%SZ"
 
@@ -412,6 +413,25 @@ def expire(aws: Aws, cfg: Config, policy, now):
     return {"expired": len(ok)}
 
 
+def restore_problems(rule, cfg, enforce_group, may_block):
+    """What a rule restored from a snapshot must satisfy: the same self-checks as a rule written fresh. Anything not Count
+    is a Block rule, allowed only in the enforce group and only while the mode is `enforce` and the kill switch is not pulled."""
+    if rule.get("Action") == {"Count": {}}:
+        st = rule.get("Statement", {}).get("AndStatement", {}).get("Statements", [])
+        refs = [x["IPSetReferenceStatement"]["ARN"] for x in rb._walk(rule) if "IPSetReferenceStatement" in x]
+        p = []
+        if len(st) != 2 or st[1] != rb._not_never(cfg.never_block_arn):
+            p.append("rule is not 'condition AND NOT never-block set'")
+        if any(a not in (cfg.watch_set_arn, cfg.block_set_arn, cfg.never_block_arn) for a in refs) or refs.count(cfg.never_block_arn) != 1:
+            p.append("rule names an IP set that is not the product's own")
+        return p
+    if not enforce_group:
+        return ["a rule that is not Count cannot be restored into the shadow group"]
+    if not may_block:
+        return ["a blocking rule cannot be restored while the mode is not enforce or the kill switch is pulled"]
+    return rb.enforce_rule_problems(rule, cfg.block_set_arn, cfg.never_block_arn)
+
+
 # ---- roll back ------------------------------------------------------------------------------------
 class RollbackError(ValueError):
     pass
@@ -430,11 +450,25 @@ def rollback(aws: Aws, cfg: Config, snapshot_key, now, actor="person"):
     name = parts[1]
     kind, arn = own[name]
     snap = json.loads(aws.get_text(cfg.snapshot_bucket, snapshot_key))
+    # A restore can undo the kill switch, so it is judged like a promotion: by the current policy and the halt flag.
+    from .contracts import load_policy
+    try:
+        policy = load_policy(aws.get_parameter(cfg.policy_param))
+    except Exception:           # noqa: BLE001 - an unreadable policy is never read as 'enforce'
+        policy = dict(default_policy(), mode="observe")
+    mode = effective_mode(aws, cfg, policy)
+    never, _ = aws.get_ip_set(cfg.never_block_arn)
     if kind == "group":
         if "rule_group" not in snap:
             raise RollbackError("snapshot is not a rule group")
         rules = rb.from_jsonable(snap["rule_group"]["Rules"])
-        bodies = snap["rule_group"].get("CustomResponseBodies") or {}
+        if not isinstance(rules, list) or not all(isinstance(r, dict) for r in rules):
+            raise RollbackError("snapshot rules are not a list of rules")
+        for r in rules:
+            bad = restore_problems(r, cfg, name == n.enforce_group, mode == "enforce")
+            if bad:
+                raise RollbackError(f"rule {clean_text(r.get('Name'), 60)}: " + "; ".join(bad))
+        bodies = rb.response_bodies(rules)               # only the fixed response bodies, whatever the snapshot says
         group, token = aws.get_rule_group(arn)
         sn = ap._snapshot(aws, cfg, name, "rulegroup-rollback", {"rule_group": group, "digest": rb.digest(group.get("Rules", []))}, now)
         try:
@@ -446,6 +480,13 @@ def rollback(aws: Aws, cfg: Config, snapshot_key, now, actor="person"):
         if "ip_set" not in snap:
             raise RollbackError("snapshot is not an IP set")
         addrs = sorted(snap["ip_set"]["Addresses"])
+        if name == n.block_set and addrs:
+            if mode != "enforce":
+                raise RollbackError(f"the block set cannot be restored while the mode is {mode}; resume (or set enforce) first")
+            for a in addrs:
+                bad = refusal({"kind": "watch_address", "fields": {"address": a}}, policy, never["Addresses"])
+                if bad:
+                    raise RollbackError(f"{clean_text(a, 50)}: {bad}")
         ipset, token = aws.get_ip_set(arn)
         sn = ap._snapshot(aws, cfg, name, "ipset-rollback", {"ip_set": {"Name": ipset["Name"], "Addresses": sorted(ipset["Addresses"])},
                                                               "digest": rb.digest(sorted(ipset["Addresses"]))}, now)

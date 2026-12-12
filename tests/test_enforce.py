@@ -252,7 +252,8 @@ def test_the_apply_handler_takes_a_rollback_event(env, monkeypatch):
     key = [r for r in pipe.ledger(aws, cfg, "promoted").values() if r["kind"] == "watch_address"][0]["snapshot_key"]
     for k, v in (("PREFIX", "example-fw"), ("WORK_BUCKET", cfg.work_bucket), ("SNAPSHOT_BUCKET", cfg.snapshot_bucket), ("LEDGER_TABLE", cfg.ledger_table),
                  ("BLOCK_SET_ARN", cfg.block_set_arn), ("ENFORCE_GROUP_ARN", cfg.enforce_group_arn),
-                 ("SHADOW_GROUP_ARN", cfg.shadow_group_arn), ("WATCH_SET_ARN", cfg.watch_set_arn)):
+                 ("SHADOW_GROUP_ARN", cfg.shadow_group_arn), ("WATCH_SET_ARN", cfg.watch_set_arn),
+                 ("POLICY_PARAM", cfg.policy_param), ("NEVER_BLOCK_ARN", cfg.never_block_arn), ("HALT_PARAM", cfg.halt_param)):
         monkeypatch.setenv(k, v)
     assert handlers.apply_handler({"action": "rollback", "snapshot_key": key})["restored"] == "example-fw-block"
 

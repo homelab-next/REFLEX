@@ -65,11 +65,14 @@ def test_the_drill_promote_pull_the_switch_every_enforce_rule_is_count(env, monk
     alerts = [json.loads(aws.get_text(cfg.work_bucket, k)) for k, _ in aws.list_keys(cfg.work_bucket, "findings/")]
     assert any(a["title"].startswith("Kill switch pulled") and a["severity"] == "critical" for a in alerts)
     snap = [k for k in out["snapshots"] if "example-fw-block/" in k][0]
-    enforce.rollback(aws, cfg, snap, "2026-12-13T11:00:00Z")
-    assert enforce_state(aws, cfg)[1] == block
-    # 6. a person resumes by changing the flag
+    with pytest.raises(enforce.RollbackError, match="halted"):                       # v0.1.1: a restore cannot undo the kill while it is pulled
+        enforce.rollback(aws, cfg, snap, "2026-12-13T11:00:00Z")
+    assert blocking(aws, cfg) == ([], [])
+    # 6. a person resumes by changing the flag, and only then can the snapshots be restored
     boto3.client("ssm").put_parameter(Name=cfg.halt_param, Type="String", Value="resumed", Overwrite=True)
     assert enforce.effective_mode(aws, cfg, {"mode": "enforce"}) == "enforce"
+    enforce.rollback(aws, cfg, snap, "2026-12-13T11:00:00Z")
+    assert enforce_state(aws, cfg)[1] == block
 
 
 def test_the_drill_in_observe_mode_is_a_no_op_that_still_halts(env, monkeypatch):
@@ -311,3 +314,34 @@ def test_one_failing_firewall_step_is_reported_and_the_rest_still_run(env, monke
     g, _ = enforce_state(aws, cfg)
     assert g["Rules"] == [] and all(r["Action"] == {"Count": {}} for r in shadow_rules(aws, cfg))        # the rules still went to Count and out
     assert out["halted"] == 1 and any("block set" in e for e in out["errors"])                             # and the flag was written; the failure is reported
+
+
+# ---- v0.1.1: a restored snapshot cannot enable Block while halted or in observe ------------------------------------------
+def test_a_snapshot_with_block_rules_cannot_be_restored_while_halted_or_in_observe_or_if_it_is_not_a_clean_rule(env, monkeypatch):
+    aws, cfg = _promoted(env, monkeypatch)
+    out = kill.kill(aws, cfg, T5)
+    g_snap = [k for k in out["snapshots"] if "example-fw-enforce/" in k and "emptied" not in k][0]      # the enforce group as it was, Block rules and all
+    with pytest.raises(enforce.RollbackError, match="halted|not enforce"):
+        enforce.rollback(aws, cfg, g_snap, "2026-12-13T11:00:00Z")
+    assert blocking(aws, cfg) == ([], [])
+    boto3.client("ssm").put_parameter(Name=cfg.halt_param, Type="String", Value="resumed", Overwrite=True)
+    boto3.client("ssm").put_parameter(Name=cfg.policy_param, Type="String", Value=json.dumps(policy(mode="observe")), Overwrite=True)
+    with pytest.raises(enforce.RollbackError, match="not enforce"):                      # observe: still not
+        enforce.rollback(aws, cfg, g_snap, "2026-12-13T11:00:00Z")
+    boto3.client("ssm").put_parameter(Name=cfg.policy_param, Type="String", Value=json.dumps(policy()), Overwrite=True)
+    # a tampered snapshot: a Block rule that is not 'condition AND NOT never-block set' is refused even in enforce mode
+    snap = json.loads(aws.get_text(cfg.snapshot_bucket, g_snap))
+    for r in snap["rule_group"]["Rules"]:
+        if r["Action"] != {"Count": {}}:
+            r["Statement"] = {"IPSetReferenceStatement": {"ARN": cfg.block_set_arn}}
+    aws.put_object(cfg.snapshot_bucket, "snapshots/example-fw-enforce/forged.json", json.dumps(snap))
+    with pytest.raises(enforce.RollbackError, match="never-block"):
+        enforce.rollback(aws, cfg, "snapshots/example-fw-enforce/forged.json", "2026-12-13T11:00:00Z")
+    assert blocking(aws, cfg) == ([], [])
+    enforce.rollback(aws, cfg, g_snap, "2026-12-13T11:00:00Z")                           # the real one, in enforce mode, is fine
+    assert blocking(aws, cfg)[0]
+    # a Block rule in a snapshot of the shadow group is never restored
+    sh = json.loads(aws.get_text(cfg.snapshot_bucket, g_snap))
+    aws.put_object(cfg.snapshot_bucket, "snapshots/example-fw-shadow/forged.json", json.dumps(sh))
+    with pytest.raises(enforce.RollbackError, match="shadow"):
+        enforce.rollback(aws, cfg, "snapshots/example-fw-shadow/forged.json", "2026-12-13T11:00:00Z")
