@@ -142,6 +142,19 @@ class Aws:
         out.sort()
         return [(k, s) for _, k, s in out[-limit:]]
 
+    def has_key(self, bucket, prefix):
+        """Is there any object at all under this prefix? (one cheap call)"""
+        return bool(self.c("s3").list_objects_v2(Bucket=bucket, Prefix=prefix, MaxKeys=1).get("KeyCount"))
+
+    def object_exists(self, bucket, key):
+        try:
+            self.c("s3").head_object(Bucket=bucket, Key=key)
+            return True
+        except ClientError as e:
+            if e.response["Error"]["Code"] in ("404", "NoSuchKey", "NotFound"):
+                return False
+            raise
+
     # ---- DynamoDB: the ledger and the first-seen table ----------------------
     def put_item(self, table, item, if_absent=False):
         """Returns True if written, False if the condition failed."""

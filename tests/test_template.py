@@ -40,6 +40,7 @@ EXPECTED_ACTIONS = {
     "NormaliseRole": {"s3:GetObject", "s3:ListBucket", "s3:PutObject", "dynamodb:Query", "sns:Publish", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
     "GuardDutyRole": {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility", "s3:PutObject", "logs:CreateLogStream", "logs:PutLogEvents"},
     "ReportRole": {"s3:GetObject", "s3:ListBucket", "s3:PutObject", "dynamodb:GetItem", "dynamodb:Query", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "HeartbeatRole": {"s3:ListBucket", "s3:PutObject", "s3:GetObject", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
     "ApproveRole": {"dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "logs:CreateLogStream", "logs:PutLogEvents"},
     "ApproverRole": {"lambda:InvokeFunction", "dynamodb:GetItem", "dynamodb:Query"},
     "SlackRole": {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility", "secretsmanager:GetSecretValue", "logs:CreateLogStream", "logs:PutLogEvents"},

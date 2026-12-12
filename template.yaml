@@ -87,6 +87,14 @@ Parameters:
     Default: "true"
     AllowedValues: ["true", "false"]
     Description: Route GuardDuty findings (through EventBridge into a queue) to REFLEX. REFLEX does not switch GuardDuty on; that is yours to do.
+  MonthlyChargeAlarmUsd:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    Description: >-
+      Optional cost cap. Above 0, and only in us-east-1 (where AWS keeps the estimate), an alarm tells you when the
+      account's WHOLE estimated monthly bill passes this many US dollars. It cannot stop anything and it counts
+      every workload in the account, not only REFLEX. Needs "Receive Billing Alerts" switched on in the billing console.
   RetentionDays:
     Type: Number
     Default: 90
@@ -102,6 +110,8 @@ Conditions:
   CreateTestAcl: !Equals [!Ref CreateTestWebAcl, "true"]
   HasVpc: !Not [!Equals [!Ref TestVpcId, ""]]
   HasWebhook: !Not [!Equals [!Ref WebhookSecretArn, ""]]
+  IsUsEast1: !Equals [!Ref "AWS::Region", us-east-1]
+  HasBillingAlarm: !And [!Condition IsUsEast1, !Not [!Equals [!Ref MonthlyChargeAlarmUsd, 0]]]
   UseGD: !Equals [!Ref UseGuardDuty, "true"]
   HasEmail: !Not [!Equals [!Ref AlertEmail, ""]]
   HasSlack: !Not [!Equals [!Ref SlackSecretArn, ""]]
@@ -643,6 +653,7 @@ Resources:
   DeliverLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-deliver", RetentionInDays: 30}}
   GuardDutyLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-guardduty", RetentionInDays: 30}}
   ReportLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-report", RetentionInDays: 30}}
+  HeartbeatLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-heartbeat", RetentionInDays: 30}}
   ApproveLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-approve", RetentionInDays: 30}}
   SlackLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-slack", RetentionInDays: 30}}
   TeamsLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-teams", RetentionInDays: 30}}
@@ -1035,6 +1046,23 @@ Resources:
               - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
               - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${ReportLogs.Arn}:*"}
 
+  HeartbeatRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Prefix}-heartbeat"
+      AssumeRolePolicyDocument: {Version: "2012-10-17", Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}]}
+      Policies:
+        - PolicyName: heartbeat
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Sid: ListLogNamesOnly, Effect: Allow, Action: "s3:ListBucket", Resource: !GetAtt LogBucket.Arn}
+              - {Sid: ListWork, Effect: Allow, Action: "s3:ListBucket", Resource: !GetAtt WorkBucket.Arn}
+              - {Sid: WriteOnceAndCheck, Effect: Allow, Action: ["s3:PutObject", "s3:GetObject"], Resource: !Sub "${WorkBucket.Arn}/findings/*"}
+              - {Sid: ReadPolicy, Effect: Allow, Action: "ssm:GetParameter", Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy"}
+              - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
+              - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${HeartbeatLogs.Arn}:*"}
+
   SummariseFunction:
     Type: AWS::Serverless::Function
     Properties:
@@ -1268,6 +1296,383 @@ Resources:
           Properties:
             Schedule: "cron(0 8 ? * MON *)"
             Description: !Sub "${Prefix} report_handler (the weekly report: what was proposed, promoted, discarded, and what a login-path limit could be)"
+
+  HeartbeatFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${Prefix}-heartbeat"
+      Handler: reflex.handlers.heartbeat_handler
+      Role: !GetAtt HeartbeatRole.Arn
+      LoggingConfig: {LogGroup: !Ref HeartbeatLogs}
+      Events:
+        Daily:
+          Type: Schedule
+          Properties:
+            Schedule: "cron(30 6 * * ? *)"
+            Input: '{"task": "heartbeat"}'
+            Description: !Sub "${Prefix} heartbeat: one event a day through every connector, so silence is noticed"
+        Watchdog:
+          Type: Schedule
+          Properties:
+            Schedule: "rate(15 minutes)"
+            Input: '{"task": "watchdog"}'
+            Description: !Sub "${Prefix} watchdog: a log source that has stopped delivering is one alert a day"
+
+  # ---------------------------------------------------------------------- alarms (silence must be noticeable)
+  NoRunAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Prefix}-no-run-in-30-minutes"
+      AlarmDescription: The first stage has not run in 30 minutes. WAF keeps enforcing its last rules; blocks that are due to expire stay until REFLEX runs again.
+      Namespace: AWS/Lambda
+      MetricName: Invocations
+      Dimensions: [{Name: FunctionName, Value: !Ref SummariseFunction}]
+      Statistic: Sum
+      Period: 1800
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlertsTopic]
+  SummariseErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Prefix}-summarise-errors"
+      AlarmDescription: A REFLEX function run failed.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref SummariseFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  FirstSeenErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Prefix}-firstseen-errors"
+      AlarmDescription: A REFLEX function run failed.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref FirstSeenFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  ProposeErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Prefix}-propose-errors"
+      AlarmDescription: A REFLEX function run failed.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref ProposeFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  ValidateErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Prefix}-validate-errors"
+      AlarmDescription: A REFLEX function run failed.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref ValidateFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  ScoreErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Prefix}-score-errors"
+      AlarmDescription: A REFLEX function run failed.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref ScoreFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  ApplyErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Prefix}-apply-errors"
+      AlarmDescription: A REFLEX function run failed.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref ApplyFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  NormaliseErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Prefix}-normalise-errors"
+      AlarmDescription: A REFLEX function run failed.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref NormaliseFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  KillErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Prefix}-kill-errors"
+      AlarmDescription: A REFLEX function run failed.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref KillFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  BreakerErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Prefix}-breaker-errors"
+      AlarmDescription: A REFLEX function run failed.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref BreakerFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  CheckErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Prefix}-check-errors"
+      AlarmDescription: A REFLEX function run failed.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref CheckFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  ApproveErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Prefix}-approve-errors"
+      AlarmDescription: A REFLEX function run failed.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref ApproveFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  ReportErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Prefix}-report-errors"
+      AlarmDescription: A REFLEX function run failed.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref ReportFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  HeartbeatErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Prefix}-heartbeat-errors"
+      AlarmDescription: A REFLEX function run failed.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref HeartbeatFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  GuardDutyErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: UseGD
+    Properties:
+      AlarmName: !Sub "${Prefix}-guardduty-errors"
+      AlarmDescription: A REFLEX function run failed.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref GuardDutyFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  DeliverErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasWebhook
+    Properties:
+      AlarmName: !Sub "${Prefix}-deliver-errors"
+      AlarmDescription: A REFLEX function run failed.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref DeliverFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  SlackErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasSlack
+    Properties:
+      AlarmName: !Sub "${Prefix}-slack-errors"
+      AlarmDescription: A REFLEX function run failed.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref SlackFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  TeamsErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasTeams
+    Properties:
+      AlarmName: !Sub "${Prefix}-teams-errors"
+      AlarmDescription: A REFLEX function run failed.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref TeamsFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  WebhookDeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasWebhook
+    Properties:
+      AlarmName: !Sub "${Prefix}-webhook-dead-letters"
+      AlarmDescription: A message could not be handled after its retries and was set aside in the dead-letter queue. A person should look at it.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{Name: QueueName, Value: !GetAtt WebhookDeadLetterQueue.QueueName}]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  SlackDeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasSlack
+    Properties:
+      AlarmName: !Sub "${Prefix}-slack-dead-letters"
+      AlarmDescription: A message could not be handled after its retries and was set aside in the dead-letter queue. A person should look at it.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{Name: QueueName, Value: !GetAtt SlackDeadLetterQueue.QueueName}]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  TeamsDeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasTeams
+    Properties:
+      AlarmName: !Sub "${Prefix}-teams-dead-letters"
+      AlarmDescription: A message could not be handled after its retries and was set aside in the dead-letter queue. A person should look at it.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{Name: QueueName, Value: !GetAtt TeamsDeadLetterQueue.QueueName}]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  GuardDutyDeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: UseGD
+    Properties:
+      AlarmName: !Sub "${Prefix}-guardduty-dead-letters"
+      AlarmDescription: A message could not be handled after its retries and was set aside in the dead-letter queue. A person should look at it.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{Name: QueueName, Value: !GetAtt GuardDutyDeadLetterQueue.QueueName}]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  BillingAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasBillingAlarm
+    Properties:
+      AlarmName: !Sub "${Prefix}-account-bill"
+      AlarmDescription: The account's estimated monthly charges (everything in the account, not only REFLEX) passed your limit. It cannot stop anything.
+      Namespace: AWS/Billing
+      MetricName: EstimatedCharges
+      Dimensions: [{Name: Currency, Value: USD}]
+      Statistic: Maximum
+      Period: 21600
+      EvaluationPeriods: 1
+      Threshold: !Ref MonthlyChargeAlarmUsd
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
 
 Outputs:
   ApproverRoleArn:

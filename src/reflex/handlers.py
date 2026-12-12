@@ -3,7 +3,7 @@ run one stage, return counts only (never bodies or secrets)."""
 import json
 import logging
 
-from . import approval, breaker, checks, config, connectors, enforce, kill, report, stages, webhook
+from . import approval, breaker, checks, config, connectors, enforce, heartbeat, kill, report, stages, webhook
 from .untrusted import clean_text
 from .aws_io import Aws, now_iso
 
@@ -136,3 +136,10 @@ def guardduty_handler(event, context=None):
 
 
 report_handler = _run(report.weekly)
+
+
+def heartbeat_handler(event=None, context=None):
+    """Two schedules, one function: {"task": "heartbeat"} daily, anything else is the log watchdog."""
+    out = heartbeat.run(Aws(), config.from_env(), now_iso(), event)
+    log.info(json.dumps({"stage": "heartbeat", **out}))
+    return out
