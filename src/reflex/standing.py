@@ -39,7 +39,7 @@ def wcu_needed(policy_caps, max_tokens=risksignals.MAX_CUSTOMER_TOKENS, honeytok
     form. Returns (shipped, with the customer's tokens). The template's ShadowCapacity is sized from the first; a group made smaller keeps what fits, in the order above."""
     never = "arn:never"
     decoy = rb.estimate_wcu(rb.build_decoy_rule("/x", never))
-    honey = rb.estimate_wcu(rb.build_honeytoken_rule({"path": "/xxxx"}, never))
+    honey = rb.estimate_wcu(rb.build_honeytoken_rule({"path": "/honey-path"}, never))
     rate = rb.estimate_wcu(rb.build_inline_rate_rule("/x", 100, 60, never))
     fp = rb.rate_wcu({"path_prefix": "/x", "count_by": "ja4_path", "limit": 100, "window_s": 60})
     tok = max(rb.estimate_wcu(rb.build_tool_token_rule({"token": "toolname", "match": m, "case": c}, never)) for m in ("exact", "starts_with", "contains", "word") for c in ("sensitive", "insensitive"))

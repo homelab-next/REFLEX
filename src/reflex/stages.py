@@ -282,9 +282,10 @@ def validate(aws, cfg, now):
     existing_rates = {rb.rate_rule_name(r["proposal"]["fields"]) for r in shadow if r.get("kind") == "rate_limit"}
     wcu = (rb.RULE_WCU_ESTIMATE["watch"] + rb.RULE_WCU_ESTIMATE["decoy"] * len(existing_decoys)
            + sum(val._rate_wcu(r["proposal"]["fields"]) for r in shadow if r.get("kind") == "rate_limit" and rb.rate_rule_name(r["proposal"]["fields"]) in existing_rates))
-    try:                                            # what the group holds NOW also counts: the standing rules (honeytokens, tool tokens, the site-wide rate rule) are not in the ledger
-        held = sum(rb.estimate_wcu(r) for r in aws.get_rule_group(cfg.shadow_group_arn)[0].get("Rules", []))
-        wcu = max(wcu, held)
+    try:                                            # the standing rules the policy asks for also take room (honeytokens, attack-tool tokens, the site-wide rate rule): they are not in the ledger. Computed from the policy: this stage may not read the group
+        want_shadow, _ = standing.standing_wanted(cfg, policy, frozenset())
+        rates = sum(val._rate_wcu(r["proposal"]["fields"]) for r in shadow if r.get("kind") == "rate_limit" and rb.rate_rule_name(r["proposal"]["fields"]) in existing_rates)
+        wcu = max(wcu, rb.RULE_WCU_ESTIMATE["watch"] + sum(rb.estimate_wcu(r) for r in want_shadow) + rates)
     except Exception:                               # noqa: BLE001 - the estimate from the ledger stands
         pass
     summaries, ok = {}, 0
