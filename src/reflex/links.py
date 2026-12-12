@@ -223,14 +223,33 @@ def _count(aws, cfg, pk, now, add=1):
     return n
 
 
+def _unsigned_refusal(aws, cfg, now, outcome, severity="medium", title=None):
+    """A request refused BEFORE its signature was proven (or one that failed it) is anyone on the internet, so it is a metric (a CloudWatch
+    embedded-metric line in the function's log, which needs no permission beyond its own log group) and at most one summary event a minute,
+    never one stored object per request: a flood cannot fill the findings/ prefix and push real findings out of a normalise run."""
+    print(json.dumps({"_aws": {"Timestamp": int(_dt(now).timestamp() * 1000), "CloudWatchMetrics": [{"Namespace": "REFLEX", "Dimensions": [["Outcome"]],
+                      "Metrics": [{"Name": "LinkRefusedUnsigned", "Unit": "Count"}]}]}, "Outcome": outcome, "LinkRefusedUnsigned": 1}))
+    n = _count(aws, cfg, "link-junk-" + now[:16], now)
+    if n & (n - 1) == 0:                       # the 1st, 2nd, 4th, 8th... of the minute rewrite the same one object, so its count lags by less than half between rewrites; the metric has the exact count
+        t = title or "Approval link requests were refused (not signed, or the signature was wrong)"
+        alerts.emit(aws, cfg, [alerts.alert(f"link|unsigned|{now[:16]}|{severity}", severity, t,
+                                            f"{n} requests to the approval link door were refused in the minute {now[:16]}Z before a valid signature was shown; the latest reason was "
+                                            f"{outcome}. The counts by reason are in the CloudWatch metric REFLEX/LinkRefusedUnsigned.", now, "approval_link",
+                                            {"outcome": "unsigned_refused", "count": str(n), "latest": outcome})], now)
+    return n
+
+
 def handle(aws: Aws, cfg: Config, event, now):
     """An API Gateway proxy event in, a proxy response out. Never raises on bad input and never echoes any of it."""
     if not isinstance(event, dict):
         return refused_page()
     ip, req = _caller(event)
 
-    def refuse(outcome, pid=None, status=None, note=""):
-        _event(aws, cfg, now, outcome, ip, req, pid, note=note)
+    def refuse(outcome, pid=None, status=None, note="", signed=False):
+        if signed:
+            _event(aws, cfg, now, outcome, ip, req, pid, note=note)
+        else:
+            _unsigned_refusal(aws, cfg, now, outcome)
         r = refused_page()
         if status:
             r["statusCode"] = status
@@ -256,38 +275,38 @@ def handle(aws: Aws, cfg: Config, event, now):
     try:
         key = _read_key(aws, cfg)
     except Exception:           # noqa: BLE001 - a missing or malformed secret is a closed door, and a High event
-        _event(aws, cfg, now, "secret_unreadable", ip, req, severity="high", title="The approval link secret could not be read")
+        _unsigned_refusal(aws, cfg, now, "secret_unreadable", severity="high", title="The approval link secret could not be read")
         return refused_page()
     link_id = verify(key, token)
     if link_id is None:                                    # before any ledger read about the link
         _count(aws, cfg, ip_pk, now)
         return refuse("bad_signature")
     if _count(aws, cfg, "link-rate-" + now[:16], now) > al["max_requests_per_minute"]:       # only a request with a valid signature counts toward the approval limit
-        return refuse("rate_limited", status=429)
+        return refuse("rate_limited", status=429, signed=True)
     link = aws.get_item(cfg.ledger_table, "link-" + link_id, "LINK")
     if link is None:
-        return refuse("unknown")
+        return refuse("unknown", signed=True)
     pid = link.get("proposal_id")
     if now > link.get("expires_at", ""):
-        return refuse("expired", pid)
+        return refuse("expired", pid, signed=True)
     if aws.get_item(cfg.ledger_table, "link-used-" + link_id, "USED") is not None:
-        return refuse("used", pid)
+        return refuse("used", pid, signed=True)
     row = _waiting(aws, cfg, pid)
     if row is None or not hmac.compare_digest(link.get("content_hash", ""), approval.content_hash(row["proposal"])):
-        return refuse("not_waiting_or_changed", pid)
+        return refuse("not_waiting_or_changed", pid, signed=True)
     if needs_mode_a(row["proposal"], policy):
-        return refuse("mode_a_only", pid, note="Refused: this kind of action must be approved with the AWS call (mode A).")
+        return refuse("mode_a_only", pid, note="Refused: this kind of action must be approved with the AWS call (mode A).", signed=True)
     if method == "GET":
         _event(aws, cfg, now, "viewed", ip, req, pid, "info", "An approval link was opened (nothing was decided)")
         return _view_page(row, f"This link works once and expires at {link['expires_at']}.")
     form = _form(event)
     if form is None or not hmac.compare_digest(form[1], link["content_hash"]):
-        return refuse("bad_form", pid)
+        return refuse("bad_form", pid, signed=True)
     if not aws.put_item(cfg.ledger_table, {"pk": "link-used-" + link_id, "sk": "USED", "used_at": now, "ttl": int(_dt(now).timestamp()) + 86400}, if_absent=True):
-        return refuse("used", pid)                         # lost the race: the single-use lock is a conditional write
+        return refuse("used", pid, signed=True)                         # lost the race: the single-use lock is a conditional write
     out = approval.decide_one(aws, cfg, {"decision": form[0], "proposal_id": pid, "content_hash": form[1], "by": "an approval link"}, now)
     if not out.get("ok"):
-        return refuse("decision_refused", pid)
+        return refuse("decision_refused", pid, signed=True)
     _event(aws, cfg, now, "approved" if form[0] == "approve" else "refused_by_person", ip, req, pid, "high",
            f"A person {'approved' if form[0] == 'approve' else 'refused'} a proposal through an approval link",
            f"The approval link for proposal {clean_text(pid, 70)} was used to {form[0]} it; the usual limits still apply.")

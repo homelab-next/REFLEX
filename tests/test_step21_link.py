@@ -80,7 +80,8 @@ def link_events(aws, cfg):
 
 
 def outcomes(aws, cfg):
-    return sorted(e["data"]["outcome"] for e in link_events(aws, cfg))
+    """The fixed code of each event; a request refused before its signature was proven is one summary event a minute that names the latest code."""
+    return sorted(e["data"]["latest"] if e["data"]["outcome"] == "unsigned_refused" else e["data"]["outcome"] for e in link_events(aws, cfg))
 
 
 # ---- the link itself ---------------------------------------------------------------------------------------------
@@ -251,7 +252,9 @@ def test_every_kind_of_bad_link_gets_the_same_answer_and_leaves_an_event(env, mo
     assert expired["statusCode"] == 404 and expired["body"] == links.refused_page()["body"]
     assert aws.get_item(cfg.ledger_table, row["pk"], "STATE")["state"] == "waiting"
     got = outcomes(aws, cfg)
-    assert {"bad_signature", "unknown", "malformed", "expired"} <= set(got) and len(got) == len(cases) + 1 + 1       # one event per request, plus the issue event
+    assert {"unknown", "expired", "issued"} <= set(got) and len(got) == 4        # the signed refusals are one event each; the six unsigned ones are one summary of the minute (its latest code is "malformed")
+    summary = [e for e in link_events(aws, cfg) if e["data"]["outcome"] == "unsigned_refused"][0]
+    assert summary["data"]["count"] == "4" and summary["data"]["latest"] == "malformed"        # rewritten at the 1st, 2nd and 4th of six; the metric has the exact count
     assert door(aws, cfg, {})["statusCode"] == 404 and door(aws, cfg, "x")["statusCode"] == 404 and door(aws, cfg, None)["statusCode"] == 404
 
 
@@ -282,7 +285,10 @@ def test_a_hostile_source_address_and_request_id_cannot_inject(env, monkeypatch)
     e = dict(req("x/nonsense"), requestContext={"requestId": "<b>x</b>\n", "identity": {"sourceIp": "203.0.113.4; rm -rf"}})
     door(aws, cfg, e)
     ev_ = link_events(aws, cfg)[-1]
-    assert ev_["data"]["source_ip"] == "unknown" and ev_["data"]["request"] == "none"
+    text = json.dumps(ev_)
+    assert "rm -rf" not in text and "<b>" not in text and ev_["data"]["latest"] == "malformed"
+    e2 = dict(req("x/nonsense"), requestContext={"requestId": "<b>x</b>\n", "identity": {"sourceIp": "203.0.113.4; rm -rf"}})
+    assert links._caller(e2) == ("unknown", "none")                                  # what the signed refusals would carry
 
 
 # ---- the kill switch, the policy, rotation, the rate ---------------------------------------------------------------
@@ -293,7 +299,8 @@ def test_it_refuses_while_halted_even_with_a_good_link(env, monkeypatch):
     aws.put_parameter(cfg.halt_param, "halted")
     assert door(aws, cfg, req(url))["statusCode"] == 404
     assert decide(aws, cfg, url, row)["statusCode"] == 404
-    assert aws.get_item(cfg.ledger_table, row["pk"], "STATE")["state"] == "waiting" and outcomes(aws, cfg).count("halted") == 2
+    assert aws.get_item(cfg.ledger_table, row["pk"], "STATE")["state"] == "waiting" and outcomes(aws, cfg).count("halted") == 1 \
+        and [e["data"]["count"] for e in link_events(aws, cfg) if e["data"]["outcome"] == "unsigned_refused"] == ["2"]       # both refusals came before a signature was proven: one summary
     aws.put_parameter(cfg.halt_param, "resumed")
     assert decide(aws, cfg, url, row)["statusCode"] == 200
 
@@ -325,7 +332,7 @@ def test_a_bad_secret_is_a_closed_door_and_a_high_event(env, monkeypatch, secret
     url = mint(aws, cfg, row)
     boto3.client("secretsmanager").put_secret_value(SecretId=cfg.link_secret_arn, SecretString=secret)
     assert door(aws, cfg, req(url))["statusCode"] == 404
-    assert any(e["data"]["outcome"] == "secret_unreadable" and e["severity"] == "high" for e in link_events(aws, cfg))
+    assert any(e["data"].get("latest") == "secret_unreadable" and e["severity"] == "high" for e in link_events(aws, cfg))
     assert links.mint(aws, cfg, {"proposal_id": row["pk"]}, T0) == {"ok": False, "why": "secret_unreadable"}
 
 
@@ -540,3 +547,50 @@ def test_the_unsigned_limit_is_a_policy_setting_with_a_default_and_a_range():
 def test_the_stage_throttle_has_room_for_real_approvals_among_junk():
     ms = R["LinkApi"]["Properties"]["MethodSettings"][0]
     assert ms["ThrottlingRateLimit"] == 20 and ms["ThrottlingBurstLimit"] == 40
+
+
+def test_a_flood_of_unsigned_requests_is_a_metric_and_one_summary_event_a_minute(env, monkeypatch, capsys):
+    aws, cfg = setup(env, monkeypatch, pol=dict(POL, approval_link={"enabled": True, "max_unsigned_per_ip_per_minute": 600}))
+    before = len(list(aws.list_keys(cfg.work_bucket, "findings/", None, 100000)))
+    for i in range(300):
+        door(aws, cfg, junk_req(i))
+    after = len(list(aws.list_keys(cfg.work_bucket, "findings/", None, 100000)))
+    assert after - before == 1                                           # one object for the whole minute, not one per request
+    ev1 = [e for e in link_events(aws, cfg)]
+    assert len(ev1) == 1 and ev1[0]["data"]["outcome"] == "unsigned_refused" and int(ev1[0]["data"]["count"]) >= 256
+    metrics = [json.loads(ln) for ln in capsys.readouterr().out.splitlines() if ln.startswith("{") and "_aws" in ln]
+    assert len(metrics) == 300 and metrics[0]["Outcome"] == "bad_signature"
+    door(aws, cfg, junk_req(1), "2026-12-12T10:01:00Z")
+    assert len(link_events(aws, cfg)) == 2                               # the next minute has its own one
+
+
+def test_refusals_after_a_valid_signature_are_still_one_event_each(env, monkeypatch):
+    aws, cfg = setup(env, monkeypatch)
+    row = put_waiting(aws, cfg)
+    url = mint(aws, cfg, row)
+    door(aws, cfg, req(url), "2026-12-12T10:16:00Z")                      # expired
+    door(aws, cfg, req(url, rid="r2"), "2026-12-12T10:17:00Z")
+    assert [e["data"]["outcome"] for e in link_events(aws, cfg) if e["data"]["outcome"] == "expired"] == ["expired", "expired"]
+
+
+def test_normalise_reads_every_finding_in_the_window_not_the_first_200(env, monkeypatch):
+    aws, cfg = pipe.setup(env, monkeypatch, POL)
+    for i in range(260):
+        stages.alerts.emit(aws, cfg, [stages.alerts.alert(f"flood-{i}", "low", f"finding {i}", "d", T0, "x")], T0)
+    out = stages.normalise(aws, cfg, "2026-12-12T10:05:00Z")
+    assert out["events"] == 260 and out["findings_left"] == 0
+
+
+def test_findings_left_by_the_time_budget_are_an_event_and_the_next_run_carries_on(env, monkeypatch):
+    aws, cfg = pipe.setup(env, monkeypatch, POL)
+    for i in range(30):
+        stages.alerts.emit(aws, cfg, [stages.alerts.alert(f"slow-{i}", "low", f"finding {i}", "d", T0, "x")], T0)
+    ticks = iter(range(10 ** 6))
+    monkeypatch.setattr(stages.logread, "_clock", lambda: next(ticks) / 4)           # a quarter of a second per look; the budget is 60 s
+    monkeypatch.setattr(stages, "FINDINGS_SECONDS", 5.0)
+    out = stages.normalise(aws, cfg, "2026-12-12T10:05:00Z")
+    assert out["findings_left"] > 0 and out["events"] < 30 + 1
+    texts = [aws.get_text(cfg.archive_bucket, k) for k, _ in aws.list_keys(cfg.archive_bucket, "events/", None, 100)]
+    assert any("Findings were left unread" in t for t in texts)
+    cur = json.loads(aws.get_text(cfg.work_bucket, "cursor/normalise.json"))["since"]
+    assert cur != "2026-12-12T10:05:00Z"                                              # the cursor stopped at the last object read

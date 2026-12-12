@@ -212,6 +212,10 @@ class Aws:
         out.sort()
         return [(k, s) for _, k, s in out[-limit:]]
 
+    def object_time(self, bucket, key):
+        """The LastModified of one object as an ISO string (UTC, seconds)."""
+        return self.c("s3").head_object(Bucket=bucket, Key=key)["LastModified"].astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
     def has_key(self, bucket, prefix):
         """Is there any object at all under this prefix? (one cheap call)"""
         return bool(self.c("s3").list_objects_v2(Bucket=bucket, Prefix=prefix, MaxKeys=1).get("KeyCount"))

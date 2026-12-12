@@ -376,6 +376,9 @@ EMIT_ENTITY = ("rejected", "shadow", "scored", "drift_stopped", "apply_failed", 
                "discarded", "promoted", "expired", "rolled_back")
 
 
+FINDINGS_SECONDS = 60.0       # the normalise function's own time budget for reading finding files (its timeout is 120 s)
+
+
 def normalise(aws, cfg, now):
     cur = "cursor/normalise.json"
     try:
@@ -391,8 +394,29 @@ def normalise(aws, cfg, now):
                 events.append(ev.finding_from_proposal(p, p["created"], acct, region))
             if state in EMIT_ENTITY:
                 events.append(ev.entity_from_ledger_row(row, acct, region))
-    for k, _ in aws.list_keys(cfg.work_bucket, "findings/", _dt(since), 200):
-        events.append(ev.finding_generic(aws.get_json(cfg.work_bucket, k), acct, region))
+    # every finding object of the window, never a silent cut: read oldest first under a time budget; what is left is said in an event, and the
+    # cursor stops at the last object read so the next run carries on from there (a repeat is the same stable id, so it is one event)
+    keys = [k for k, _ in aws.list_keys(cfg.work_bucket, "findings/", _dt(since), 10 ** 9)]
+    budget = logread.Budget(max_seconds=FINDINGS_SECONDS).start()
+    done = bad = 0
+    for k in keys:
+        if budget.hit():
+            break
+        done += 1
+        try:
+            events.append(ev.finding_generic(aws.get_json(cfg.work_bucket, k), acct, region))
+        except Exception:       # noqa: BLE001 - an object that is not one of ours, or damaged, is counted and skipped
+            bad += 1
+    left = len(keys) - done
+    if left or bad:
+        events.append(ev.finding_generic(alerts.alert(
+            f"normalise-unread|{now[:13]}", "high", "Findings were left unread" if left else "Some finding files could not be read",
+            f"The normalise run read {done - bad} of {len(keys)} finding files in its window; {left} were left for the next run (it carries on from the last one read) "
+            f"and {bad} could not be read as findings. Nothing was dropped silently.", now, "findings_unread",
+            {"read": str(done - bad), "left": str(left), "unreadable": str(bad)}), acct, region))
+    next_since = now
+    if left:
+        next_since = aws.object_time(cfg.work_bucket, keys[done - 1]) if done else since
     seen, uniq = set(), []
     for e in events:
         if e["metadata"]["uid"] not in seen:
@@ -401,8 +425,8 @@ def normalise(aws, cfg, now):
     for key, text in ev.archive_batch(uniq, now.replace(":", "")).items():
         aws.put_object(cfg.archive_bucket, key, text)
     people = tell_people(aws, cfg, uniq, now)
-    aws.put_object(cfg.work_bucket, cur, json.dumps({"since": now}))
-    return {"events": len(uniq), "alerts": people}
+    aws.put_object(cfg.work_bucket, cur, json.dumps({"since": next_since}))
+    return {"events": len(uniq), "alerts": people, "findings_left": left}
 
 
 def tell_people(aws, cfg, events, now):
