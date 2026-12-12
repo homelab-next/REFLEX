@@ -137,8 +137,11 @@ def parse_suricata(d):
     if t == "flow" and str(d.get("proto", "")).upper() == "TCP":
         tcp = d.get("tcp") if isinstance(d.get("tcp"), dict) else {}
         return dict(base, type="conn", opener=tcp.get("syn") is True)      # Suricata's flow source is the initiator
-    if t == "dns" and isinstance(d.get("dns"), dict) and d["dns"].get("type") in (None, "query", "answer"):
+    if t == "dns" and isinstance(d.get("dns"), dict) and d["dns"].get("type") in (None, "query", "answer", "request", "response"):
         q = d["dns"]
+        qs = q.get("queries")      # Suricata 7+ (dns version 3) writes the name under dns.queries[]; older versions put rrname on dns
+        if q.get("rrname") is None and isinstance(qs, list) and qs and isinstance(qs[0], dict):
+            q = dict(q, rrname=qs[0].get("rrname"), rrtype=qs[0].get("rrtype"))
         return dict(base, type="dns", query=clean_text(q.get("rrname"), 100).lower(), qtype=clean_text(q.get("rrtype"), 10),
                     rcode=clean_text(q.get("rcode"), 20))
     if t == "http" and isinstance(d.get("http"), dict):
@@ -149,7 +152,7 @@ def parse_suricata(d):
         s = d["tls"]
         ja3 = (s.get("ja3") or {}).get("hash") if isinstance(s.get("ja3"), dict) else None
         return dict(base, type="ssl", server_name=clean_text(s.get("sni"), 100).lower(), ja3=ja3 if isinstance(ja3, str) and JA3_RE.match(ja3) else "",
-                    ja4="")
+                    ja4=s.get("ja4") if isinstance(s.get("ja4"), str) and JA4_RE.match(s["ja4"]) else "")
     return {"type": "other"}               # another event type (stats, anomaly, files...): valid, and not used
 
 
