@@ -63,6 +63,15 @@ def _reason_by(p):
     return f"heuristic:{clean_text(s.get('name'), 80)}"
 
 
+def _evidence(p):
+    """The evidence rows as they leave the account. A heuristic's keys are addresses and paths read from logs (control
+    characters out, length cut); a model chose its own, so they also lose links and markup and the event says they are model text."""
+    model = p.get("source", {}).get("type") == "model"
+    clean = clean_reason if model else clean_text
+    rows = [{"table": clean_text(r.get("table"), 20), "key": clean(r.get("key"), 200)} for r in (p.get("evidence") or [])[:5] if isinstance(r, dict)]
+    return rows, ("model-written (unchecked text)" if model else "from the summary (fixed code)")
+
+
 def _base(cls, time_iso, severity, message, uid, account, region, activity=(1, "Create")):
     cu, cn, cat, catn = CLASSES[cls]
     sev = SEVERITY[severity]
@@ -81,10 +90,11 @@ def finding_from_proposal(p, time_iso, account, region):
     sev = HEURISTIC_SEVERITY.get(p["source"]["name"], "low")
     uid = stable_id("finding", p["id"])
     e = _base("detection_finding", time_iso, sev, p["reason"], uid, account, region)
-    e["finding_info"] = {"uid": p["id"], "title": clean_text(f"{p['source']['name']}: {p['kind']}", 100),
+    ev_rows, ev_by = _evidence(p)
+    e["finding_info"] = {"uid": clean_text(p["id"], 70), "title": clean_text(f"{p['source']['name']}: {p['kind']}", 100),
                          "desc": clean_reason(p["reason"]), "types": [clean_text(p["source"]["name"], 60)]}
     e["unmapped"] = {"reflex": {"kind": p["kind"], "rule_text": render_rule(p), "state": "proposed",
-                                "reason_by": _reason_by(p), "evidence": p["evidence"]}}
+                                "reason_by": _reason_by(p), "evidence": ev_rows, "evidence_by": ev_by}}
     return e
 
 
@@ -96,10 +106,12 @@ def entity_from_ledger_row(row, account, region):
            ("info" if row["state"] in ("shadow", "scored", "validated") else "low"))
     uid = stable_id("entity", row["pk"], row["state"], row.get("hash_after", ""), row["updated"])
     e = _base("entity_management", row["updated"], sev, row.get("detail", row["state"]), uid, account, region, act)
-    u = {"state": row["state"], "proposal_id": row["pk"], "kind": row.get("kind"),
-         "hash_before": row.get("hash_before"), "hash_after": row.get("hash_after"),
-         "actor": row["actor"]["name"]}
+    u = {"state": clean_text(row["state"], 30), "proposal_id": clean_text(row["pk"], 70), "kind": clean_text(row.get("kind"), 30) if row.get("kind") else None,
+         "hash_before": clean_text(row["hash_before"], 64) if row.get("hash_before") else None,
+         "hash_after": clean_text(row["hash_after"], 64) if row.get("hash_after") else None,
+         "actor": clean_text(row["actor"]["name"], 80)}
     if p:
+        u["evidence_by"] = _evidence(p)[1]
         u.update({"rule_text": render_rule(p, row["state"] == "promoted"), "reason": clean_reason(p["reason"]), "reason_by": _reason_by(p)})
         if row["state"] == "waiting":
             u["content_hash"] = _chash(p)
