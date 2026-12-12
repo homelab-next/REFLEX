@@ -395,3 +395,87 @@ def test_main_makes_one_pass_then_sleeps_with_injected_everything(tmp_path, caps
     with pytest.raises(Stop):
         forwarder.main([str(cfg)], env={"AWS_ACCESS_KEY_ID": CREDS["key"], "AWS_SECRET_ACCESS_KEY": CREDS["secret"]}, sleep=sleep, http=bucket)
     assert slept == [15] and len(out.read_text().splitlines()) == 1 and '"events": 1' in capsys.readouterr().out
+
+
+# ---- 0.2.1: a hostile object or line never stops the forwarder; a late or odd key never makes it skip real events ----------------------
+def _run_all(bucket, sink, state):
+    return forwarder.run_once(s3_for(bucket), sink, state)
+
+
+def test_a_non_dict_field_or_deep_nesting_skips_the_line_and_counts_it(tmp_path):
+    good = event("ok")
+    bad_meta = {"metadata": ["x"], "time": 1}
+    shape = [dict(good, finding_info="a string"), dict(good, unmapped=[1]), dict(good, cloud={"account": "x"}),
+             dict(good, unmapped={"reflex": "x"}), dict(good, metadata=dict(good["metadata"], product=[1])), bad_meta]
+    lines = [ev.to_json(good)] + [json.dumps(e) for e in shape] + ['{"a":' * 5000 + "1" + "}" * 5000, "[" * 100000, ev.to_json(good)]
+    body = ("\n".join(lines) + "\n").encode()
+    events, skipped = forwarder.read_events(body, "k.jsonl")
+    assert len(events) == 2 and skipped == len(lines) - 2
+    for e in events:                                                      # and what stayed can be formatted by every output
+        forwarder.cef_line(e), forwarder.syslog_frame(e), json.dumps(e)
+
+
+def test_a_decompression_bomb_is_refused_without_reading_it_whole(monkeypatch):
+    monkeypatch.setattr(forwarder, "MAX_OBJECT_BYTES", 1024 * 1024)
+    bomb = gzip.compress(b"0" * (50 * 1024 * 1024))
+    assert len(bomb) < 200 * 1024
+    with pytest.raises(forwarder.ForwarderError):
+        forwarder.read_events(bomb, "k.jsonl.gz")
+    two_members = gzip.compress(jsonl(event("a"))) + gzip.compress(jsonl(event("b")))
+    assert len(forwarder.read_events(two_members, "k.jsonl.gz")[0]) == 2             # an honest object of several members still reads
+
+
+def test_a_poisoned_object_is_skipped_with_an_error_line_and_the_state_moves_past_it(tmp_path, capsys):
+    objs = {"events/2026/12/12/20261212T100500Z.jsonl": jsonl(event("1")),
+            "events/2026/12/12/20261212T101500Z.jsonl.gz": b"\x1f\x8b not really gzip",
+            "events/2026/12/12/20261212T102500Z.jsonl": jsonl(event("3"))}
+    bucket, sink, state = FakeBucket(objs), Sink(), str(tmp_path / "state.json")
+    out = _run_all(bucket, sink, state)
+    assert out["objects"] == 3 and out["events"] == 2 and out.get("poisoned") == 1
+    assert "poisoned" in capsys.readouterr().err and json.load(open(state))["last_key"].endswith("T102500Z.jsonl")
+    assert _run_all(bucket, sink, state)["objects"] == 0                              # never retried, never stuck
+    assert [len(b) for b in sink.batches] == [1, 1]
+
+
+def test_an_output_failure_is_still_not_a_poisoned_object(tmp_path):
+    objs = {f"events/2026/12/12/20261212T10{m:02d}00Z.jsonl": jsonl(event(str(m))) for m in (5, 20)}
+    state = str(tmp_path / "state.json")
+    with pytest.raises(forwarder.ForwarderError):
+        _run_all(FakeBucket(objs), Sink(fail_on=0), state)
+    assert _run_all(FakeBucket(objs), Sink(), state)["objects"] == 2
+
+
+def test_a_key_that_sorts_last_cannot_make_the_forwarder_skip_later_real_events(tmp_path):
+    objs = {"events/2026/12/12/20261212T100500Z.jsonl": jsonl(event("1")),
+            "events/2099/01/01/20261212T100600Z.jsonl": jsonl(event("future"))}          # an event time far in the future sorts after everything real
+    bucket, sink, state = FakeBucket(objs), Sink(), str(tmp_path / "state.json")
+    assert _run_all(bucket, sink, state)["objects"] == 2
+    bucket.objects["events/2026/12/12/20261212T101500Z.jsonl"] = jsonl(event("real, later"))
+    assert _run_all(bucket, sink, state)["objects"] == 1
+
+
+def test_an_object_written_late_into_an_earlier_day_is_still_read(tmp_path):
+    """The batch name is the time of the run, the folder is the event's date, so a run can write into yesterday's folder after today's has been read."""
+    objs = {"events/2026/12/12/20261212T100500Z.jsonl": jsonl(event("1")), "events/2026/12/12/20261212T100900Z.jsonl": jsonl(event("2"))}
+    bucket, sink, state = FakeBucket(objs), Sink(), str(tmp_path / "state.json")
+    assert _run_all(bucket, sink, state)["objects"] == 2
+    bucket.objects["events/2026/12/11/20261212T101000Z.jsonl"] = jsonl(event("yesterday's event, written now"))
+    bucket.objects["events/2026/12/12/20261212T100700Z.jsonl"] = jsonl(event("sorts before the last one"))
+    assert _run_all(bucket, sink, state)["objects"] == 2
+    assert _run_all(bucket, sink, state)["objects"] == 0                              # and nothing is repeated
+
+
+def test_more_than_the_per_run_limit_of_known_objects_does_not_hide_new_ones(tmp_path, monkeypatch):
+    monkeypatch.setattr(forwarder, "MAX_OBJECTS_PER_RUN", 5)
+    objs = {f"events/2026/12/12/20261212T10{m:02d}00Z.jsonl": jsonl(event(str(m))) for m in range(0, 9)}
+    bucket, sink, state = FakeBucket(objs, page=3), Sink(), str(tmp_path / "state.json")
+    assert _run_all(bucket, sink, state)["objects"] == 5 and _run_all(bucket, sink, state)["objects"] == 4
+    bucket.objects["events/2026/12/12/20261212T112000Z.jsonl"] = jsonl(event("new"))
+    assert _run_all(bucket, sink, state)["objects"] == 1
+
+
+def test_a_state_file_from_an_older_forwarder_is_honoured(tmp_path):
+    objs = {"events/2026/12/12/20261212T100500Z.jsonl": jsonl(event("1")), "events/2026/12/12/20261212T102000Z.jsonl": jsonl(event("2"))}
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"last_key": "events/2026/12/12/20261212T100500Z.jsonl"}))
+    assert _run_all(FakeBucket(objs), Sink(), str(state))["objects"] == 1

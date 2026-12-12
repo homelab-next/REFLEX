@@ -14,7 +14,8 @@ forwarder.json:
      "output": {"type": "wazuh_file", "path": "/var/log/reflex/events.json"}}
   or "output": {"type": "syslog", "host": "siem.example.test", "port": 6514, "ca_file": "/etc/ssl/siem-ca.pem"}
 
-It remembers the last archive object it finished (events/ keys sort by time) and gives each object to the output whole, so a crash can repeat one object:
+It remembers the archive objects it finished, by name, for the last few days of the archive's date folders (events/YYYY/MM/DD/), and gives each object to the
+output whole, so a crash can repeat one object:
 every event carries a stable id (metadata.uid) for the SIEM to drop repeats. Every line it reads is treated as hostile data: it must be one JSON object of
 bounded size, and what is written is re-serialised or escaped, never copied raw."""
 import datetime
@@ -32,6 +33,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 MAX_LINE = 65536
 MAX_OBJECTS_PER_RUN = 500
@@ -48,6 +50,10 @@ VERSION = "1"
 
 class ForwarderError(Exception):
     """Something the program cannot go on with. The message is fixed words and never text from a log."""
+
+
+class PoisonedObject(ForwarderError):
+    """One archive object that cannot be read (damaged, not gzip, too large when unpacked). It is skipped with an error line; the run goes on."""
 
 
 # ---- Signature Version 4, for the two S3 calls ------------------------------------------------------------------------------
@@ -114,44 +120,79 @@ class S3:
             raise ForwarderError(f"the bucket answered {status}")
         return body
 
-    def list_archive(self, prefix, start_after="", limit=MAX_OBJECTS_PER_RUN):
-        """Keys under the prefix after `start_after`, in the order S3 gives them (by name), at most `limit`."""
+    def list_archive(self, prefix, start_after="", limit=None, skip=None):
+        """Keys under the prefix after `start_after`, in the order S3 gives them (by name). `skip(key)` says a key is already done: it is passed over and
+        does not count toward `limit`, so a long run of known objects can never hide a new one. At most `limit` keys are returned."""
+        limit = limit or MAX_OBJECTS_PER_RUN
         out, token = [], None
         while len(out) < limit:
-            q = {"list-type": "2", "prefix": prefix, "max-keys": str(min(1000, limit - len(out)))}
+            q = {"list-type": "2", "prefix": prefix, "max-keys": "1000"}
             if token:
                 q["continuation-token"] = token
             elif start_after:
                 q["start-after"] = start_after
             body = self._fetch("/", q).decode("utf-8", "replace")
-            out += [html.unescape(k) for k in re.findall(r"<Key>([^<]{1,1024})</Key>", body)]
+            out += [k for k in (html.unescape(k) for k in re.findall(r"<Key>([^<]{1,1024})</Key>", body))
+                    if k.endswith((".jsonl", ".jsonl.gz")) and not (skip and skip(k))]
             m = re.search(r"<NextContinuationToken>([^<]{1,2048})</NextContinuationToken>", body)
             if not (re.search(r"<IsTruncated>true</IsTruncated>", body) and m):
                 break
             token = html.unescape(m.group(1))
-        return [k for k in out[:limit] if k.endswith((".jsonl", ".jsonl.gz"))]
+        return out[:limit]
 
     def get(self, key):
         return self._fetch("/" + key, {})
 
 
 # ---- reading events ------------------------------------------------------------------------------------------------------------
-def read_events(body, key):
-    """The events of one archive object (JSON lines, optionally gzip). A line that is not a JSON object with a metadata.uid is skipped and counted."""
-    if key.endswith(".gz") or body[:2] == b"\x1f\x8b":
+def _gunzip(body, limit):
+    """gzip (one member or several) unpacked with a hard cap on the OUTPUT, so a small object cannot become gigabytes."""
+    out, total = [], 0
+    while body:
+        d = zlib.decompressobj(31)
         try:
-            body = gzip.decompress(body)
-        except (OSError, EOFError) as e:
-            raise ForwarderError("an archive object would not decompress") from e
+            chunk = d.decompress(body, limit - total + 1)
+        except zlib.error as e:
+            raise PoisonedObject("an archive object would not decompress") from e
+        total += len(chunk)
+        if total > limit or d.unconsumed_tail:
+            raise PoisonedObject("an archive object is too large when unpacked")
+        if not d.eof:
+            raise PoisonedObject("an archive object would not decompress")
+        out.append(chunk)
+        body = d.unused_data
+    return b"".join(out)
+
+
+def _usable(e):
+    """An event that every output can format: checked by formatting it, so a field of the wrong type anywhere is a skipped line, not a stopped run."""
+    try:
+        if not (isinstance(e, dict) and isinstance((e.get("metadata") or {}).get("uid"), str) and isinstance(e.get("time"), int)):
+            return False
+        cef_line(e)
+        syslog_frame(e)
+        json.dumps(e, sort_keys=True, separators=(",", ":"))
+        return True
+    except (ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError, RecursionError, OSError):
+        return False
+
+
+def read_events(body, key):
+    """The events of one archive object (JSON lines, optionally gzip). A line that is not a JSON object with a metadata.uid, or that an output could not
+    format, is skipped and counted. An object that will not unpack, or is too large, raises PoisonedObject."""
+    if len(body) > MAX_OBJECT_BYTES:
+        raise PoisonedObject("an archive object is too large")
+    if key.endswith(".gz") or body[:2] == b"\x1f\x8b":
+        body = _gunzip(body, MAX_OBJECT_BYTES)
     events, skipped = [], 0
     for ln in body.decode("utf-8", "replace").splitlines():
         if not ln.strip():
             continue
         try:
             e = json.loads(ln) if len(ln) <= MAX_LINE else None
-        except ValueError:
+        except (ValueError, RecursionError):
             e = None
-        if isinstance(e, dict) and isinstance((e.get("metadata") or {}).get("uid"), str) and isinstance(e.get("time"), int):
+        if _usable(e):
             events.append(e)
         else:
             skipped += 1
@@ -260,40 +301,82 @@ class SyslogSink:
 
 
 # ---- the run ------------------------------------------------------------------------------------------------------------------------
+DAYS_BACK = 2           # how many days before the newest day seen a run looks again, for an object written late into an earlier day's folder
+
+
 def load_state(path):
+    """(last_key, done): the last key finished (kept for a person to read, and the only memory of an older forwarder), and the set of keys finished
+    that are still inside the window a run looks at."""
     try:
         with open(path) as f:
             d = json.load(f)
-        return d["last_key"] if isinstance(d, dict) and isinstance(d.get("last_key"), str) else ""
+        last = d["last_key"] if isinstance(d, dict) and isinstance(d.get("last_key"), str) else ""
+        done = {k for k in d.get("done", []) if isinstance(k, str)} if isinstance(d, dict) and isinstance(d.get("done", []), list) else set()
+        return last, done, isinstance(d, dict) and "done" not in d
     except (OSError, ValueError, KeyError):
-        return ""
+        return "", set(), False
 
 
-def save_state(path, last_key):
+def save_state(path, last_key, done=()):
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
-        json.dump({"last_key": last_key}, f)
+        json.dump({"last_key": last_key, "done": sorted(done)}, f)
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
 
 
+def _day(key):
+    """The YYYY/MM/DD of an archive key (events/YYYY/MM/DD/...), or None."""
+    m = re.match(r"^[^/]+/(\d{4})/(\d{2})/(\d{2})/", key)
+    try:
+        return datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+    except ValueError:
+        return None
+
+
+def _window_start(prefix, keys, today):
+    """Where the next listing starts: the folder DAYS_BACK days before the newest day finished. That day is capped at today, so a key with a date far in
+    the future (which sorts last) cannot move the window past the real events. The archive's layout (a folder per event date, a file per run) is what
+    this relies on, not the order of the names."""
+    days = [d for d in map(_day, keys) if d]
+    if not days:
+        return ""
+    newest = min(max(days), today)
+    return f"{prefix}{(newest - datetime.timedelta(days=DAYS_BACK)):%Y/%m/%d}/"
+
+
 def run_once(s3, sink, state_path, prefix="events/"):
-    """List what is new, hand each object to the output whole, and remember it only after the output took it. An object that fails stops the run
-    (nothing after it is read), so nothing is skipped; the next run starts at it again."""
-    last = load_state(state_path)
-    keys = s3.list_archive(prefix, last)
-    n_events = n_skipped = done = 0
+    """List what is new, hand each object to the output whole, and remember it only after the output took it. An output failure stops the run (nothing
+    after it is read), so nothing is skipped; the next run starts at it again. An object that cannot be read at all (poisoned) is skipped with an error
+    line and counted as done. Finished keys are remembered by name for the last few days of the archive's date folders, not as "the last key in order",
+    so a key that sorts late (or an object written late into an earlier folder) cannot make a later real event be skipped."""
+    last, done, legacy = load_state(state_path)
+    old_last = last if legacy else ""                       # a state file from an older forwarder: everything up to its last key is done, as it then meant
+    today = s3.clock().date()
+    start = _window_start(prefix, list(done) + ([last] if last else []), today)
+    start = min(start, old_last) if start and old_last else start
+    keys = s3.list_archive(prefix, start, skip=lambda k: k in done or (old_last and k <= old_last))
+    n_events = n_skipped = n_done = n_poisoned = 0
     for k in keys:
-        if k <= last:
-            continue
-        body = s3.get(k)
-        events, skipped = read_events(body, k)
+        try:
+            events, skipped = read_events(s3.get(k), k)
+        except PoisonedObject as e:
+            print(f"forwarder: skipped a poisoned archive object ({str(e)}): {CONTROL.sub(' ', k)[:200]}", file=sys.stderr, flush=True)
+            events, skipped = [], 0
+            n_poisoned += 1
         if events:
             sink.send(events)
-        save_state(state_path, k)
-        last, done, n_events, n_skipped = k, done + 1, n_events + len(events), n_skipped + skipped
-    return {"objects": done, "events": n_events, "skipped_lines": n_skipped}
+        done.add(k)
+        last = k
+        floor = _window_start(prefix, done, today)
+        done = {x for x in done if x >= floor}
+        save_state(state_path, last, done)
+        n_done, n_events, n_skipped = n_done + 1, n_events + len(events), n_skipped + skipped
+    out = {"objects": n_done, "events": n_events, "skipped_lines": n_skipped}
+    if n_poisoned:
+        out["poisoned"] = n_poisoned
+    return out
 
 
 def make_sink(out):

@@ -30,7 +30,7 @@ or, for syslog with CEF over TLS:
  "output": {"type": "syslog", "host": "siem.example.test", "port": 6514, "ca_file": "/etc/ssl/siem-ca.pem"}
 ```
 
-Run it with `python3 forwarder.py forwarder.json` (a service unit or a container is yours to write). It checks the bucket every `interval_s` seconds (at least 15), hands each new archive object to the output whole and then remembers it in `state_file`. If the output fails, the run stops at that object and the next run starts at it again, so nothing is skipped. A crash can repeat one object: every event has a stable id (`metadata.uid`), which the SIEM can use to drop repeats.
+Run it with `python3 forwarder.py forwarder.json` (a service unit or a container is yours to write). It checks the bucket every `interval_s` seconds (at least 15), hands each new archive object to the output whole and then remembers it in `state_file` (by name, for the last two days of the archive's date folders `events/YYYY/MM/DD/`, not as "the last key in order": a run can write into an earlier day's folder, and a key that sorts last must not hide later events; an object written more than two days late into an old folder is not seen). An object that cannot be read (not gzip, or more than 64 MB when unpacked) is skipped with one error line on stderr and is not retried; a line that is not an event an output can format is skipped and counted. An older `state_file` (with only `last_key`) is honoured: everything up to that key is treated as done. If the output fails, the run stops at that object and the next run starts at it again, so nothing is skipped. A crash can repeat one object: every event has a stable id (`metadata.uid`), which the SIEM can use to drop repeats.
 
 ## 3. The Wazuh file
 
