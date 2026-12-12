@@ -100,6 +100,19 @@ class Aws:
                 raise LockTokenMismatch(arn) from e
             raise
 
+    def list_web_acls(self, scope):
+        """Read only: the web ACLs of this scope, so the product can tell whether its groups are connected."""
+        out, marker = [], None
+        while True:
+            r = self.c("wafv2").list_web_acls(Scope=scope, Limit=100, **({"NextMarker": marker} if marker else {}))
+            out += r.get("WebACLs", [])
+            marker = r.get("NextMarker")
+            if not marker or len(out) >= 500:
+                return out
+
+    def get_web_acl(self, name, scope, acl_id):
+        return self.c("wafv2").get_web_acl(Name=name, Scope=scope, Id=acl_id)["WebACL"]
+
     def check_capacity(self, scope, rules):
         return self.c("wafv2").check_capacity(Scope=scope, Rules=rules)["Capacity"]
 

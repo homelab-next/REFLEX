@@ -5,7 +5,7 @@ proposal: the caller merges, heuristics first. Everything here is fixed code aro
 is handed in (`invoke`), so tests use a fake and no test reaches a model."""
 import json
 
-from . import heuristics
+from . import alerts, heuristics
 from .contracts import MAX_REASON, check_proposal
 from .untrusted import clean_reason, clean_text
 
@@ -96,9 +96,8 @@ def parse_answer(text, now, model_id, max_n):
     return out
 
 
-def _event(key, severity, title, desc, now, data=None):
-    return {"key": key, "time": now, "severity": severity, "title": title, "desc": desc,
-            "type": "model", "category": "self", "data": data or {}}
+def _event(key, severity, title, desc, now):
+    return alerts.alert(key, severity, title, desc, now, "model")
 
 
 def propose(summary, policy, now, heuristic_proposals, invoke, model_id, usage):

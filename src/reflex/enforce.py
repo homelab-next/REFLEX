@@ -8,8 +8,8 @@ shadow writes (a hand edit stops writing to that object; the product never overw
 import json
 from datetime import datetime, timedelta, timezone
 
+from . import alerts
 from . import apply as ap
-from . import events as ev
 from . import rulebuilder as rb
 from .aws_io import Aws, LockTokenMismatch
 from .config import Config
@@ -154,16 +154,6 @@ def counts(aws, cfg, now):
     return c
 
 
-def _alert(key, severity, title, desc, now, data=None):
-    return {"key": key, "time": now, "severity": severity, "title": title, "desc": desc, "type": "cap",
-            "category": "self", "data": data or {}}
-
-
-def _emit(aws, cfg, events, now):
-    for f in events:
-        aws.put_object(cfg.work_bucket, f"findings/{now[:10]}/{ev.stable_id('finding', f['key'])}.json", json.dumps(f))
-
-
 # ---- promote ----------------------------------------------------------------------------------
 def promote(aws: Aws, cfg: Config, policy, now):
     mode = effective_mode(aws, cfg, policy)
@@ -188,16 +178,16 @@ def promote(aws: Aws, cfg: Config, policy, now):
             waiting += 1
         elif where == "address":
             if c["addr_hour"] >= caps["blocks_per_hour"] or c["addr_total"] >= caps["blocks_total"]:
-                events.append(_alert(f"cap|address|{now[:13]}", "high", "Cap reached: no more addresses blocked",
-                                     "The per-hour or total cap on blocked addresses was reached; the agent stopped.", now))
+                events.append(alerts.alert(f"cap|address|{now[:13]}", "high", "Cap reached: no more addresses blocked",
+                                     "The per-hour or total cap on blocked addresses was reached; the agent stopped.", now, "cap"))
                 continue
             c["addr_hour"] += 1
             c["addr_total"] += 1
             addr.append((r, str(parse_network(p["fields"]["address"]))))
         else:
             if c["pat_day"] >= caps["pattern_rules_per_day"] or c["pat_total"] >= caps["pattern_rules_total"]:
-                events.append(_alert(f"cap|pattern|{now[:10]}", "high", "Cap reached: no more pattern rules promoted",
-                                     "The per-day or total cap on promoted pattern rules was reached; the agent stopped.", now))
+                events.append(alerts.alert(f"cap|pattern|{now[:10]}", "high", "Cap reached: no more pattern rules promoted",
+                                     "The per-day or total cap on promoted pattern rules was reached; the agent stopped.", now, "cap"))
                 continue
             c["pat_day"] += 1
             c["pat_total"] += 1
@@ -205,7 +195,7 @@ def promote(aws: Aws, cfg: Config, policy, now):
     done = 0
     if addr or decoy:
         done = _execute(aws, cfg, policy, addr, decoy, now)
-    _emit(aws, cfg, events, now)
+    alerts.emit(aws, cfg, events, now)
     return {"promoted": done, "waiting": waiting, "capped": len(events), "mode": mode}
 
 

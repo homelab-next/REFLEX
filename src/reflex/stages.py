@@ -9,7 +9,7 @@ from . import apply as apply_mod
 from . import enforce
 from . import events as ev
 from . import first_seen as fs
-from . import agent, heuristics, validate as val
+from . import agent, alerts, heuristics, validate as val
 from . import rulebuilder as rb
 from .aws_io import Aws
 from .config import Config
@@ -94,12 +94,6 @@ def model_level(policy, cfg):
     return 1 if policy["model"] == "one_agent" and cfg.model_id not in ("", "none") else 0
 
 
-def write_findings(aws, cfg, events, now):
-    for f in events:
-        uid = ev.stable_id("finding", f["key"])
-        aws.put_object(cfg.work_bucket, f"findings/{now[:10]}/{uid}.json", json.dumps(f))
-
-
 def propose(aws, cfg, now, invoke=None, usage=None):
     policy = get_policy(aws, cfg)
     level = model_level(policy, cfg)
@@ -114,7 +108,7 @@ def propose(aws, cfg, now, invoke=None, usage=None):
             extra, events = agent.propose(summary, policy, now, proposals, invoke, cfg.model_id, usage)
             have = {p["id"] for p in proposals}
             proposals += [p for p in extra if p["id"] not in have]       # the model adds; it never removes
-            write_findings(aws, cfg, events, now)
+            alerts.emit(aws, cfg, events, now)
         for p in proposals:
             row = {"pk": p["id"], "sk": "STATE", "state": "proposed", "kind": p["kind"], "proposal": p,
                    "actor": {"type": p["source"]["type"], "name": p["source"]["name"]}, "updated": now,

@@ -2,25 +2,26 @@
 
 REFLEX is a standalone agentic firewall for one AWS account. It is installed into the customer's account with one SAM/CloudFormation template, runs entirely inside that account, and sends out only the messages the customer configures. AWS WAF itself enforces; REFLEX only reads logs and writes rules. The full design is in [`docs/design.md`](docs/design.md); the four data contracts are in [`docs/contracts.md`](docs/contracts.md).
 
-**Status: the first slice, built and tested on a laptop. It has never been deployed to any AWS account and has never run against real traffic.** Treat every AWS-facing detail as unproven until it has run in a throwaway account (see "What is unproven").
+**Status: steps 1 to 13 of the design's build order, built and tested on a laptop. It has never been deployed to any AWS account and has never run against real traffic.** Treat every AWS-facing detail as unproven until it has run in a throwaway account (see "What is unproven").
 
-## What the first slice does
+## What it does
 
-Steps 1 to 9 of the design's build order, all plain Python 3 (standard library plus boto3 in the Lambda):
+Steps 1 to 9 (the first slice, no blocking): four contracts with checkers; SUMMARISE for WAF logs (bounded, with per-address and per-fingerprint rows); level-0 heuristics; VALIDATE and the rule builder (never-block wrapping on every rule); replay and shadow scoring with the four proxies; APPLY to a Count-only shadow group and a watch IP set with snapshot, ledger row and lock token; a pinned OCSF event profile, an archive and an HTTPS webhook; VPC Flow Log summary, the first-seen table and the first-outbound-SSH finding; one SAM template with one role per function.
 
-1. Four contracts with checkers: proposal, ledger record, first-seen record, policy document.
-2. SUMMARISE for WAF logs into a bounded summary (counts, top values, per-fingerprint actor rows). Every string from a log is cut, stripped of control characters, and never interpreted.
-3. Three level-0 heuristics: loud address, probing, decoy hit.
-4. VALIDATE and the rule builder: schema, limits, evidence looked up in the summary (no claimed count is trusted), the never-block list, the decoy pre-check, capacity estimate; rules are built as "condition AND NOT in the never-block set" and carry the action Count.
-5. Replay and shadow scoring from stored logs, with the four proxies (established clients, known-good, breadth, protected paths).
-6. APPLY: writes a decoy rule into the Count-only shadow rule group and addresses into the watch IP set, with an S3 snapshot first, a ledger row after, and WAF's lock token. A hand edit makes the write fail; the product then stops writing to that object and says so.
-7. Events: a pinned OCSF profile, a date-named JSON-lines archive, and an HTTPS webhook connector (HMAC-signed, secret from Secrets Manager).
-8. VPC Flow Log summary, the first-seen table, and the first-time-outbound-SSH (port 22) finding with a learning period and a "relearning" alert in place of a flood.
-9. `template.yaml`: buckets, tables, one role per function, the shadow rule group, a watch set, the customer's never-block set, an optional test web ACL whose reference to the shadow group is forced to Count, WAF logging, optional flow logs for a test VPC, the timer chain, the fan-out topic, queue and deliver function.
+Steps 10 to 13 (added since):
 
-## What the first slice does NOT do
+10. **Attacker traits.** Path mutation and rotating-actor heuristics; rate limits (per address, or counted by JA4/JA3 fingerprint as a custom key and scoped to a path prefix) built, replayed and held in shadow; the automated-attacker sample (`waf_automated_attacker.jsonl` and the same traffic without rotation, which must not fire "rotating actor").
+11. **Level 1.** `model.py` is the one file that calls the model (Bedrock Converse, no tools); `agent.py` builds a prompt from the summary only and parses the answer as data; the model id is an install parameter (`ModelId`, default `none`) and the policy must also say `model: one_agent`. Every test uses a fake model. The injection set, the token ceilings and refusal handling are tested; the propose role may call exactly one model id and nothing else.
+12. **Enforcement, only if the customer says so.** An enforce rule group and a block IP set, both created EMPTY. Promotion by policy (only when `mode` is `enforce` and the halt flag is not set), the answering decoy with fixed responses, caps, customer-set expiry (a number or "never"), one-step roll back.
+13. **It stops when told.** The kill switch (its own role and function, no ledger, no queue, no model), the circuit breaker, the drift check, the "connected to the web ACL?" check, and the drill (`tests/test_kill.py`): promote, pull the switch, assert every enforce rule is Count and the block set is empty.
 
-**It blocks nothing.** There is no enforce rule group, no block IP set, no Block action anywhere (a test walks the template and the rule builder for one), no web ACL change on the customer's ACL, no NACL or Network Firewall change, no promotion, no expiry, no roll back, no kill switch, no approval flow. There is no model: level 0, heuristics only. The decoy only counts, the outbound-SSH finding is only an alert, and a scored rule is only scored. Path mutation, rotating actor, rate limits, GuardDuty as a source, email/Slack, alarms and the weekly report come in later steps.
+**With the install defaults nothing blocks.** The policy mode defaults to `observe`, the enforce group and block set start empty, the test web ACL forces both groups to Count, and in `observe` or `halted` the promotion code makes no firewall call at all (tests count the writes). Blocking needs the customer to set `mode` to `enforce`, to attach the enforce group to the web ACL without the override, and to stay within the caps.
+
+## What it does NOT do yet
+
+No approval flow (step 14: anything that needs a person waits in state `waiting`), no email/Slack/Teams, no GuardDuty source, no weekly report, no heartbeat or alarms, no level 2 graph, no NACL or Network Firewall module. No discard stage: a shadow rule that scored badly stays in the Count-only shadow group. The CloudWatch alarm path to the kill switch is not built (the breaker function does the same job from the logs).
+
+**Pulling the switch:** invoke the `<prefix>-kill` function (`{"reason": "..."}`), or let the breaker do it. **Resuming:** put any value other than `halted` into `/<prefix>/halt`; restoring the snapshots the kill switch took (`apply` function, `{"action": "rollback", "snapshot_key": "..."}`) puts the rules back as they were. The manual switch with no product at all is in the design (set the enforce group's reference in the web ACL to override to Count).
 
 ## Running the tests
 
@@ -36,13 +37,16 @@ python3 -m venv .venv
 
 ## Where things are
 
-`src/reflex/`: `contracts`, `waf_summary`, `heuristics`, `validate`, `rulebuilder`, `scoring`, `apply`, `events`, `webhook`, `flow`, `first_seen` are plain Python; `aws_io.py` is the one file that calls AWS; `stages.py` and `handlers.py` wire the scheduled chain (summarise, first-seen, propose, validate, score, apply, normalise, each a minute after the last, handing over through the work bucket and the ledger).
+`src/reflex/`: `contracts`, `waf_summary`, `heuristics`, `validate`, `rulebuilder`, `scoring`, `apply`, `events`, `webhook`, `flow`, `first_seen` are plain Python; `aws_io.py` is the one file that calls AWS and `model.py` the one that calls the model; `agent.py` (level 1), `enforce.py` (promote, expire, roll back), `kill.py`, `breaker.py`, `checks.py` (drift and connected) and `alerts.py` came with steps 11 to 13; `stages.py` and `handlers.py` wire the scheduled chain (summarise, first-seen, propose, validate, score, apply, normalise, each a minute after the last, handing over through the work bucket and the ledger).
 
 ## Choices where the design was unclear or wrong
 
 - **IP sets are IPv4 or IPv6, not both.** The design has one watch set; WAF needs one per address family. The slice has an IPv4 watch set and refuses IPv6 proposals.
 - **A single address cannot meet the 1% client-breadth mark on a small site**, so one address is exempt from the client-share check (a pattern rule is not); the check is "at most 1% of clients, and never fewer than one".
+- **The last-written digest of each object is a small object in the work bucket** (`lastwrite/<name>.json`), not a ledger row, because the kill switch must work without the ledger and the drift check must still recognise the kill switch's own writes.
+- **The test fake for moto** replaces "no rules" and "no response bodies" in `UpdateRuleGroup` as the real service does (moto leaves them unchanged); see `tests/conftest.py`.
 - **Replay and the decoy pre-check need raw logs, but the design's validate role has none.** They run in the score function (which has log access) as a step between validate and apply, so a proposal passes through two extra ledger states, `validated` then `cleared`.
+- **Two more roles than the design's table, for step 13.** `breaker` (reads logs, may invoke only the kill function) and `check` (reads the product's four objects and the web ACLs, writes only alerts and a drift marker). The design's `kill` role is as written: the same firewall resources as apply, the halt flag (not the policy), two buckets, an explicit Deny on the customer's objects; no ledger. The section-8 comparison test checks the apply role against the design's JSON (now including the enforce group and block set) and the kill role against the apply role.
 - **The design's role table has no emitter, no policy reads and no work-bucket reads.** I added a `normalise` role (ledger read, archive write, SNS publish) and the plain least-privilege reads and writes each stage needs. The apply role's JSON matches design section 8 statement for statement, minus the Network Firewall allow and the enforce group and block set (which do not exist in the slice); a test compares it with the JSON in the design.
 - **Aggregated TCP flags cannot tell an opener from a reply** (see the fixtures README). The SSH detection uses the ports as well.
 - **A decoy rule is proposed only after the decoy was hit** (the evidence check needs a hit), so the first hit is seen in the logs and the rule counts later ones.
@@ -64,7 +68,7 @@ Everything that touches a real AWS account: the template's deployment, the WAF r
 
 ## Support and responsibility
 
-Best effort, through issues, with no guaranteed response. This slice cannot block traffic, but later versions can: the user is responsible for the product's settings.
+Best effort, through issues, with no guaranteed response. The product can block real traffic once the customer sets `mode` to `enforce`: the user is responsible for the product's settings.
 
 ## Licence
 

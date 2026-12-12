@@ -32,6 +32,9 @@ EXPECTED_ACTIONS = {
     "ValidateRole": {"s3:GetObject", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "wafv2:GetIPSet", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
     "ScoreRole": {"s3:GetObject", "s3:ListBucket", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
     "ApplyRole": {"wafv2:GetRuleGroup", "wafv2:UpdateRuleGroup", "wafv2:GetIPSet", "wafv2:UpdateIPSet", "wafv2:CheckCapacity", "s3:PutObject", "s3:GetObject", "ssm:GetParameter", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "KillRole": {"wafv2:GetRuleGroup", "wafv2:UpdateRuleGroup", "wafv2:GetIPSet", "wafv2:UpdateIPSet", "ssm:PutParameter", "s3:PutObject", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "BreakerRole": {"s3:GetObject", "s3:ListBucket", "s3:PutObject", "ssm:GetParameter", "lambda:InvokeFunction", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "CheckRole": {"wafv2:GetRuleGroup", "wafv2:GetIPSet", "wafv2:ListWebACLs", "wafv2:GetWebACL", "s3:GetObject", "s3:PutObject", "dynamodb:PutItem", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
     "NormaliseRole": {"s3:GetObject", "s3:ListBucket", "s3:PutObject", "dynamodb:Query", "sns:Publish", "logs:CreateLogStream", "logs:PutLogEvents"},
     "DeliverRole": {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility", "secretsmanager:GetSecretValue", "logs:CreateLogStream", "logs:PutLogEvents"},
 }
@@ -125,7 +128,7 @@ def test_no_wildcard_actions_and_no_star_resource_on_a_write():
                 assert not a.startswith(("iam:", "network-firewall:", "ec2:")), (role, a)
                 assert not a.startswith("bedrock:") or (role, a) == ("ProposeRole", "bedrock:InvokeModel"), (role, a)
                 if "*" in cfn.as_list(st["Resource"]):
-                    assert (role, a) == ("ApplyRole", "wafv2:CheckCapacity"), (role, a)
+                    assert (role, a) in (("ApplyRole", "wafv2:CheckCapacity"), ("CheckRole", "wafv2:ListWebACLs")), (role, a)
     # one function reaches the model, and only the one model named at install
     text = (ROOT / "template.yaml").read_text().replace("bedrock:*", "")
     assert text.count("bedrock:InvokeModel") == 1 and "foundation-model/${ModelId}" in text
@@ -143,7 +146,7 @@ def test_only_the_apply_role_can_write_a_firewall_object():
     assert EXPECTED_ACTIONS["ValidateRole"] & {"wafv2:GetRuleGroup"} == set()
 
 
-WRITERS = {"ApplyRole"}      # the roles that may write a firewall object (the kill role joins in step 13)
+WRITERS = {"ApplyRole", "KillRole"}      # the only roles that may write a firewall object
 
 
 def design_apply_role():
@@ -168,7 +171,7 @@ def test_apply_role_matches_design_section_8():
     assert seen == {"OwnWafRuleGroupsOnly", "OwnIpSetsOnly", "ReadNeverBlock", "CapacityCheck", "NeverTheCustomersObjects"}
     # beyond the design's JSON, "write access to the snapshot bucket and the ledger table": exactly these
     extras = {s["Sid"] for s in ours.values()} - seen
-    assert extras == {"WriteSnapshots", "ReadSnapshotsForRollback", "WriteCapAlerts", "ReadPolicyAndHaltFlag", "LedgerReadWrite", "OwnLogs"}
+    assert extras == {"WriteSnapshots", "ReadSnapshotsForRollback", "WriteAlertsAndLastWrite", "ReadPolicyAndHaltFlag", "LedgerReadWrite", "OwnLogs"}
 
 
 # ---- the write role cannot touch anything but the product's own objects ----------------------
@@ -221,6 +224,54 @@ def test_apply_role_cannot_touch_anything_but_its_own_rule_group_and_ip_set(acti
     assert allows("ApplyRole", action, resource) is expected
 
 
+# the kill role is fenced the same way on the firewall, and may write only the halt flag among settings
+@pytest.mark.parametrize("action,resource,expected", [
+    ("wafv2:UpdateRuleGroup", W + "rulegroup/example-fw-shadow/abc", True),
+    ("wafv2:UpdateRuleGroup", W + "rulegroup/example-fw-enforce/abc", True),
+    ("wafv2:UpdateIPSet", W + "ipset/example-fw-watch/abc", True),
+    ("wafv2:UpdateIPSet", W + "ipset/example-fw-block/abc", True),
+    ("wafv2:UpdateIPSet", W + "ipset/example-fw-never-block/abc", False),
+    ("wafv2:UpdateRuleGroup", W + "rulegroup/customer-rules/abc", False),
+    ("wafv2:UpdateRuleGroup", "arn:aws:wafv2:us-east-1:" + "9" * 12 + ":regional/rulegroup/example-fw-enforce/abc", False),
+    ("wafv2:UpdateWebACL", W + "webacl/customer-acl/abc", False),
+    ("wafv2:AssociateWebACL", W + "webacl/customer-acl/abc", False),
+    ("wafv2:DeleteRuleGroup", W + "rulegroup/example-fw-enforce/abc", False),
+    ("wafv2:PutLoggingConfiguration", W + "webacl/customer-acl/abc", False),
+    ("ssm:PutParameter", "arn:aws:ssm:us-east-1:111122223333:parameter/example-fw/halt", True),
+    ("ssm:PutParameter", "arn:aws:ssm:us-east-1:111122223333:parameter/example-fw/policy", False),
+    ("ssm:GetParameter", "arn:aws:ssm:us-east-1:111122223333:parameter/example-fw/policy", False),
+    ("dynamodb:PutItem", "*", False), ("dynamodb:Query", "*", False),       # no ledger
+    ("sqs:SendMessage", "*", False), ("sns:Publish", "*", False),            # no queues, no topic
+    ("bedrock:InvokeModel", "*", False), ("lambda:InvokeFunction", "*", False), ("iam:PassRole", "*", False),
+])
+def test_kill_role_is_fenced_and_independent_of_the_agent(action, resource, expected):
+    assert allows("KillRole", action, resource) is expected
+
+
+def test_kill_role_updates_the_same_named_resources_as_apply():
+    ours = {s["Sid"]: s for s in cfn.role_statements(T, "KillRole") if "Sid" in s}
+    apply_ = {s["Sid"]: s for s in cfn.role_statements(T, "ApplyRole") if "Sid" in s}
+    for sid in ("OwnWafRuleGroupsOnly", "OwnIpSetsOnly"):                # design: "kill: update the same named resources as apply"
+        assert ours[sid]["Action"] == apply_[sid]["Action"] and ours[sid]["Resource"] == apply_[sid]["Resource"]
+    # its explicit Deny names the same customer objects
+    deny_a = {x for s in apply_.values() if s["Effect"] == "Deny" for x in cfn.as_list(s["Action"])}
+    deny_k = {x for s in ours.values() if s["Effect"] == "Deny" for x in cfn.as_list(s["Action"])}
+    assert deny_a - deny_k == set() or deny_a - deny_k == {"ssm:PutParameter"}
+
+
+def test_breaker_can_only_invoke_the_kill_function_and_check_cannot_write_a_firewall():
+    kill_arn = "arn:aws:lambda:us-east-1:111122223333:function:example-fw-kill"
+    assert allows("BreakerRole", "lambda:InvokeFunction", kill_arn)
+    assert not allows("BreakerRole", "lambda:InvokeFunction", kill_arn.replace("-kill", "-apply"))
+    assert not any(a.startswith("wafv2:") for s in cfn.role_statements(T, "BreakerRole") for a in cfn.as_list(s["Action"]))
+    assert not allows("CheckRole", "wafv2:UpdateRuleGroup", W + "rulegroup/example-fw-enforce/abc")
+    assert not allows("CheckRole", "wafv2:UpdateWebACL", W + "webacl/customer-acl/abc")
+    assert allows("CheckRole", "wafv2:GetWebACL", W + "webacl/customer-acl/abc") and allows("CheckRole", "wafv2:ListWebACLs", "*")
+    # the kill function has no timer and no queue: it runs only when invoked
+    assert "Events" not in R["KillFunction"]["Properties"]
+    assert R["BreakerFunction"]["Properties"]["Environment"]["Variables"]["KILL_FUNCTION"] == {"Fn::Sub": "${Prefix}-kill"}
+
+
 def test_deny_beats_a_widened_allow():
     """A later careless edit that widens an Allow still cannot reach the customer's web ACL."""
     import copy
@@ -256,7 +307,7 @@ def test_functions_have_their_own_role_and_no_inbound_door():
         assert v["Properties"]["Handler"].startswith("reflex.handlers.")
         assert callable(getattr(handlers, v["Properties"]["Handler"].split(".")[-1])), k
         assert "FunctionUrlConfig" not in v["Properties"]
-        for ev in v["Properties"]["Events"].values():
+        for ev in v["Properties"].get("Events", {}).values():
             assert ev["Type"] in ("Schedule", "SQS")        # nothing listens for outside connections
     assert T["Globals"]["Function"]["ReservedConcurrentExecutions"] == 1
     assert not [n for n in walk(T) if "AWS::ApiGateway" in json.dumps(n)]

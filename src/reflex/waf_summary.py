@@ -43,10 +43,17 @@ def parse_waf_line(line, max_bytes=16384):
         action = d.get("action") if d.get("action") in ("ALLOW", "BLOCK", "COUNT", "CAPTCHA", "CHALLENGE") else "OTHER"
         counted = [str(r.get("ruleId", ""))[:80] for r in (d.get("nonTerminatingMatchingRules") or [])
                    if isinstance(r, dict)]
+        ids = [str(d.get("terminatingRuleId", ""))[:80]]
+        for g in (d.get("ruleGroupList") or [])[:5]:
+            if isinstance(g, dict):
+                ids.append(str(g.get("ruleGroupId", ""))[:80])
+                tr = g.get("terminatingRule")
+                if isinstance(tr, dict):
+                    ids.append(str(tr.get("ruleId", ""))[:80])
         j4, j3 = d.get("ja4Fingerprint"), d.get("ja3Fingerprint")
         return {"ts": ts, "ip": ip, "uri": uri[:2000], "args": args[:2000], "ua": ua[:500],
                 "country": clean_text(req.get("country"), 2) or "??", "action": action,
-                "rule": str(d.get("terminatingRuleId", ""))[:80], "counted_rules": counted,
+                "rule": str(d.get("terminatingRuleId", ""))[:80], "rule_ids": ids, "counted_rules": counted,
                 "ja4": j4 if isinstance(j4, str) and 0 < len(j4) <= 64 else None,
                 "ja3": j3 if isinstance(j3, str) and 0 < len(j3) <= 64 else None}
     except (ValueError, KeyError, TypeError, AttributeError):

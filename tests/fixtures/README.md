@@ -8,7 +8,8 @@ Everything here is invented. Accounts are AWS's documentation account `111122223
 | `waf_empty.jsonl` | an empty window |
 | `waf_hostile.jsonl` | injection-looking text in the path, query, user agent, junk lines, invalid addresses, huge values |
 | `waf_decoy_probe.jsonl` | a decoy hit, a scanner (40 distinct paths) and a loud address (400 requests) among normal traffic |
-| `waf_rotating.jsonl` | one TLS fingerprint across 12 addresses and 12 user agents, same path order, mutated paths. Used from step 10; summarised but not acted on in the first slice |
+| `waf_rotating.jsonl` | one TLS fingerprint across 12 addresses and 12 user agents, same path order, mutated paths. An older, evenly timed sample: "rotating actor" fires, "path mutation" does not (a word-list rhythm) |
+| `waf_automated_attacker.jsonl`, `waf_attacker_norotation.jsonl` | step 10: one fingerprint on 12 addresses and 12 user agents, the same path order, mutated paths, jittered gaps, and one decoy touch; and the same traffic from one address and one user agent |
 | `waf_history.jsonl` | four earlier days of the same honest clients, for "established client" scoring |
 | `waf_after_shadow.jsonl` | traffic half an hour later, for the shadow score |
 | `flow_*.log` | VPC Flow Logs in the custom format, header line first |

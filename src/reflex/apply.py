@@ -4,6 +4,8 @@ a ledger row. The lock token makes a hand edit visible: the write fails, the pro
 stops writing to that object and says so; it never overwrites a person's edit."""
 import json
 
+from botocore.exceptions import ClientError
+
 from . import rulebuilder as rb
 from .aws_io import Aws, LockTokenMismatch
 from .config import Config
@@ -20,17 +22,19 @@ def drift_marker(aws: Aws, cfg: Config, name):
     return r if r and r.get("state") == "drift_stopped" else None
 
 
-LAST_SK = "LASTWRITE"
-
-
 def record_write(aws: Aws, cfg: Config, name, digest, now):
-    """What the product last wrote to one of its objects; the drift check compares the live object to it."""
-    aws.put_item(cfg.ledger_table, {"pk": _drift_pk(name), "sk": LAST_SK, "digest": digest, "updated": now})
+    """What the product last wrote to one of its objects, as a small object in the work bucket (the kill
+    switch has no ledger, so this lives beside it); the drift check compares the live object to it."""
+    aws.put_object(cfg.work_bucket, f"lastwrite/{name}.json", json.dumps({"digest": digest, "updated": now}))
 
 
 def last_write(aws: Aws, cfg: Config, name):
-    r = aws.get_item(cfg.ledger_table, _drift_pk(name), LAST_SK)
-    return r["digest"] if r else None
+    try:
+        return aws.get_json(cfg.work_bucket, f"lastwrite/{name}.json")["digest"]
+    except ClientError as e:
+        if e.response["Error"]["Code"] in ("NoSuchKey", "404"):
+            return None
+        raise
 
 
 def write_state(aws, cfg, row, state, now, actor, detail, **extra):

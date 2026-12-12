@@ -3,7 +3,8 @@ run one stage, return counts only (never bodies or secrets)."""
 import json
 import logging
 
-from . import config, enforce, stages, webhook
+from . import breaker, checks, config, enforce, kill, stages, webhook
+from .untrusted import clean_text
 from .aws_io import Aws, now_iso
 
 log = logging.getLogger()
@@ -40,6 +41,16 @@ def apply_handler(event=None, context=None):
 
 
 normalise_handler = _run(stages.normalise)
+check_handler = _run(checks.check_stage)
+breaker_handler = _run(breaker.check)
+
+
+def kill_handler(event=None, context=None):
+    """The kill switch. Invoked by a person (or by the circuit breaker); reads only the environment."""
+    reason = clean_text(event.get("reason"), 120) if isinstance(event, dict) and event.get("reason") else "a person pulled the kill switch"
+    out = kill.kill(Aws(), config.from_env(), now_iso(), reason)
+    log.info(json.dumps({"stage": "kill", **{k: v for k, v in out.items() if isinstance(v, int)}}))
+    return out
 
 
 def unwrap(body):
