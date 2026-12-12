@@ -1,0 +1,163 @@
+"""The data of the risk scorer (risk-design sections 1, 4.4, 9 and 10.5): the rule registry with its points, the windows, the caps, the
+"follows" table and the signal data pack. Data, not logic: a later step adds a rule by adding one entry to `RULES` (and its row to the
+ATT&CK table in `attack.py`); nothing in the scorer names a rule.
+
+EVERY NUMBER HERE IS A STARTING VALUE, UNCALIBRATED. None has met real traffic. Findings and docs say so wherever they show one
+(`STARTING_VALUES_NOTE`) until a person approves a baseline (a later step)."""
+
+STARTING_VALUES_NOTE = "starting values, uncalibrated: no points value or threshold here has met real traffic"
+
+# ---- classes ------------------------------------------------------------------------------------------------------------
+CLASSES = ("deception", "heavy", "normal")          # the class decides two things: whether the habit discount may apply (normal only) and
+                                                    # whether a signal may open an episode alone (a rule marked `alone`)
+
+# ---- the rule registry --------------------------------------------------------------------------------------------------
+# points: the base value. max: the most a customer may raise it to (they may always lower it). alone: opens an episode whatever the threshold;
+# a customer may not add a rule to the alone list. attack/variant: the row of the ATT&CK table the observation is stamped with.
+# `label` is a short fixed phrase for findings (never text from a log).
+def _rule(points, cls, attack, variant=None, alone=False, label="", max_points=None):
+    return {"points": points, "class": cls, "alone": alone, "attack": attack, "variant": variant, "label": label,
+            "max": max_points if max_points is not None else int(points * 1.5)}
+
+
+RULES = {
+    # the existing heuristics (design section 9: "become observations"; the design names no points for them, these are this build's starting values)
+    "decoy_hit": _rule(60, "deception", "decoy_hit", alone=True, label="a decoy path was requested by a request that does not look like a browser's"),
+    "decoy_hit_browser": _rule(15, "normal", "decoy_hit", label="a decoy path was requested by a request that looks like a browser's (may be a planted link)"),
+    "loud_address": _rule(10, "normal", "loud_address", label="one address sent far more requests than usual"),
+    "probing": _rule(25, "normal", "probing", label="one address asked for many distinct paths no other client asked for"),
+    "path_mutation": _rule(25, "normal", "answer_driven", label="requests that are each a small edit of the one before, quickly"),
+    "feedback_probing": _rule(25, "normal", "answer_driven", label="after answers that said no, the next request was a small edit of the failed one"),
+    "rotating_actor": _rule(20, "normal", "rotating", label="one client fingerprint used many addresses for the same paths"),
+    "login_pressure": _rule(15, "normal", "login_pressure", label="many requests to a login path from one address"),
+    "failed_logins": _rule(15, "normal", "failed_logins", label="one address failed to log in many times"),
+    "credential_stuffing": _rule(25, "normal", "credential_stuffing", label="many addresses failed to log in a few times each on one login path"),
+    "first_outbound_ssh": _rule(15, "normal", "first_outbound_ssh", label="the first outbound SSH connection from this machine"),
+    "new_port": _rule(8, "normal", "new_port", label="a destination port this machine never used"),
+    "new_country": _rule(8, "normal", "new_country", label="a country this machine never reached"),
+    "rare_destination": _rule(5, "normal", "rare_destination", label="a destination few machines use"),
+    # GuardDuty (design 7.4): High 40 heavy and alone, Medium 20 heavy, Low 8
+    "guardduty_high": _rule(40, "heavy", "guardduty", alone=True, label="GuardDuty reported a High finding"),
+    "guardduty_medium": _rule(20, "heavy", "guardduty", label="GuardDuty reported a Medium finding"),
+    "guardduty_low": _rule(8, "normal", "guardduty", label="GuardDuty reported a Low finding"),
+    # the optional sensor (design 7.4): 30 heavy, 15, 5
+    "sensor_alert_high": _rule(30, "heavy", "sensor", label="the sensor raised a high-severity alert"),
+    "sensor_alert_medium": _rule(15, "normal", "sensor", label="the sensor raised a medium-severity alert"),
+    "sensor_alert_low": _rule(5, "normal", "sensor", label="the sensor raised a low-severity alert"),
+    "sensor_notice": _rule(15, "normal", "sensor", label="the sensor raised a notice"),
+}
+
+# ---- the windows (design 1.2) --------------------------------------------------------------------------------------------
+# seconds: the window's length on EVENT time. half_life_hours: the decay of an observation's value by the age of its last sighting (None: none).
+WINDOWS = {
+    "10m": {"seconds": 600, "half_life_hours": None},       # primary: the fast chain
+    "1h": {"seconds": 3600, "half_life_hours": None},
+    "24h": {"seconds": 86400, "half_life_hours": 12},        # second net
+    "7d": {"seconds": 604800, "half_life_hours": 84},        # second net: catches one signal a day
+}
+
+# ---- caps, breadth, chain (design 1.3) -----------------------------------------------------------------------------------
+CAPS = {"rule": 40, "technique": 50, "tactic": 60, "chain": 45}
+STAGE_MIN_POINTS = 8                                          # a tactic counts as a stage (breadth, chain) with at least this many points after caps
+BREADTH = {1: 1.0, 2: 1.25, 3: 1.5, 4: 1.75}                  # four or more x1.75
+CHAIN_STEP = 8
+CHAIN_FAST_STEP = 15
+CHAIN_FAST_SECONDS = 600
+HABIT_FACTOR = 0.25
+
+# which tactic may follow which (design 1.3). A handful of technique-level entries may add steps this table lacks: TECHNIQUE_FOLLOWS is where they go
+# (it is empty: the design names none, and none is invented here).
+FOLLOWS = {
+    "reconnaissance": {"initial-access"},
+    "initial-access": {"command-and-control", "discovery", "credential-access"},
+    "command-and-control": {"discovery", "exfiltration"},
+    "credential-access": {"lateral-movement", "initial-access"},
+    "discovery": {"lateral-movement", "exfiltration"},
+    "lateral-movement": {"collection", "exfiltration"},
+    "collection": {"exfiltration"},
+}
+TECHNIQUE_FOLLOWS = {}          # {(technique, technique): True}, checked before the tactic table
+
+# ---- thresholds and limits (design 1.5, 1.6, 2.2, 10.5) ------------------------------------------------------------------
+# Before any baseline is approved these apply to every window and every finding says "uncalibrated".
+THRESHOLDS = {"open": 50, "escalate": 90}
+CLOSE_SHARE = 0.6                  # an episode closes when every window is below this share of `open` ...
+CLOSE_AFTER_HOURS = 24             # ... for this long
+UPDATE_MINUTES = 15                # at most one update event per episode in this time
+LIMITS = {"max_open_episodes": 200, "opens_per_hour": 20, "write_budget_per_hour": 3000, "max_new_entities_per_run": 100,
+          "max_queue_age_minutes": 10, "run_seconds": 90, "max_future_minutes": 10, "max_late_days": 7, "bucket_minutes": 10}
+OBS_RETENTION_DAYS = 8             # an observation row is kept this long after `last`
+STATE_RETENTION_DAYS = 15
+EPISODE_RETENTION_DAYS = 90
+MAX_EVIDENCE = 120                 # a cleaned evidence key is cut here
+
+# ---- the signal data pack (design 4.4): data with a version, never code --------------------------------------------------
+# Later steps add their sections (script-class tool names, model-hub domains, pivot ports...). A customer may replace the pack through the
+# `/<prefix>/signals` parameter; `check_signals` is the shape such a replacement must have.
+SIGNALS = {"version": 1, "note": STARTING_VALUES_NOTE, "sections": {}}
+SIGNAL_SECTIONS = ()               # the names a pack may carry; each later step adds its own
+
+
+def points_of(rule, risk_policy=None):
+    """The base points of `rule` after the customer's `risk.points` override: lowered freely, raised only up to the rule's shipped maximum.
+    A rule that is not in the registry has no points (an unknown rule is never scored)."""
+    r = RULES.get(rule)
+    if r is None:
+        return 0
+    over = (risk_policy or {}).get("points", {}).get(rule)
+    if isinstance(over, (int, float)) and not isinstance(over, bool) and over >= 0:
+        return min(over, r["max"])
+    return r["points"]
+
+
+def thresholds_of(risk_policy=None):
+    t = (risk_policy or {}).get("thresholds") or {}
+    return {k: t.get(k, v) for k, v in THRESHOLDS.items()}
+
+
+def check_registry(rules=None, open_threshold=None):
+    """Errors in a rule registry. The safety rule it holds: a rule that is not `alone` can never open an episode by itself at the starting
+    threshold (its points, at their shipped maximum, stay under `open`), so a single ordinary observation is never an episode."""
+    rules = RULES if rules is None else rules
+    op = THRESHOLDS["open"] if open_threshold is None else open_threshold
+    e = []
+    for name, r in sorted(rules.items()):
+        if not (isinstance(name, str) and name.replace("_", "").isalnum() and name == name.lower()):
+            e.append(f"rule name {name!r} must be lower-case letters, digits and underscores")
+        if set(r) != {"points", "class", "alone", "attack", "variant", "label", "max"}:
+            e.append(f"{name}: keys are wrong: {sorted(r)}")
+            continue
+        if r["class"] not in CLASSES:
+            e.append(f"{name}: class must be one of {CLASSES}")
+        if not (isinstance(r["points"], (int, float)) and not isinstance(r["points"], bool) and 0 < r["points"] <= 100):
+            e.append(f"{name}: points must be 1..100")
+        if not (isinstance(r["max"], (int, float)) and r["max"] >= r["points"]):
+            e.append(f"{name}: max must be at least the points")
+        if not isinstance(r["alone"], bool):
+            e.append(f"{name}: alone must be true or false")
+        if r["alone"] and r["class"] == "normal":
+            e.append(f"{name}: a normal rule may not be alone (only deception and heavy signals open an episode by themselves)")
+        if not r["alone"] and isinstance(r["max"], (int, float)) and r["max"] >= op:
+            e.append(f"{name}: a rule that is not alone must stay under the open threshold ({op}) even at its maximum, so one observation never opens an episode")
+        if not (isinstance(r["label"], str) and 1 <= len(r["label"]) <= 160):
+            e.append(f"{name}: label must be 1..160 characters of fixed text")
+    return e
+
+
+def check_signals(doc):
+    """The shape of a signal pack (the shipped one or a customer's replacement): {version, note?, sections: {name: ...}}. Unknown sections are refused."""
+    if not isinstance(doc, dict):
+        return ["signals must be an object"]
+    e = []
+    if set(doc) - {"version", "note", "sections"}:
+        e.append(f"unknown keys {sorted(set(doc) - {'version', 'note', 'sections'})}")
+    if not (isinstance(doc.get("version"), int) and not isinstance(doc.get("version"), bool) and doc["version"] >= 1):
+        e.append("version must be an integer of 1 or more")
+    sec = doc.get("sections")
+    if not isinstance(sec, dict):
+        e.append("sections must be an object")
+    else:
+        for k in sec:
+            if k not in SIGNAL_SECTIONS:
+                e.append(f"unknown signals section {str(k)[:40]!r}")
+    return e
