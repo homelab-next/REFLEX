@@ -21,8 +21,10 @@ import hashlib
 import hmac
 import html
 import json
+import math
 import re
 import secrets
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs
 
@@ -56,14 +58,30 @@ def _iso(dt):
     return dt.strftime(FMT)
 
 
+def _weak(key):
+    """True for a key that cannot be 32 random bytes encoded: a repeated character or a repeated block ('abab...', '0123456789' x 4), too few
+    distinct characters, or a low Shannon entropy per character. A screen, not a proof (a person's pattern can pass it); the template's generated
+    secret always passes."""
+    if (key + key).find(key, 1) < len(key):                    # the whole key is a shorter block repeated
+        return True
+    n = len(key)
+    counts = Counter(key)
+    if len(counts) < 10 or max(counts.values()) > n / 4:
+        return True
+    entropy = -sum(c / n * math.log2(c / n) for c in counts.values())
+    return entropy < 3.0
+
+
 def parse_secret(text):
-    """The signing secret: {"key": "<32 to 200 characters>"} and nothing else."""
+    """The signing secret: {"key": "<32 to 200 characters of high entropy>"} and nothing else (a weak or repeating key is refused)."""
     try:
         d = json.loads(text)
-    except (ValueError, TypeError) as e:
+    except (ValueError, TypeError, RecursionError) as e:
         raise LinkConfigError("the link secret is not JSON") from e
     if not isinstance(d, dict) or set(d) != {"key"} or not isinstance(d["key"], str) or not 32 <= len(d["key"]) <= 200:
         raise LinkConfigError('the link secret must be {"key": "<at least 32 characters>"}')
+    if _weak(d["key"]):
+        raise LinkConfigError("the link secret is not random enough (use 32 or more random bytes, encoded; or let the template generate it)")
     return d["key"].encode()
 
 

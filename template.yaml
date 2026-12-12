@@ -148,26 +148,20 @@ Parameters:
     Description: >-
       OPT-IN, OFF BY DEFAULT. APPROVAL MODE B: "true" creates ONE public HTTPS address (API Gateway) so that an alert email can carry a signed link that
       approves or refuses one proposal. THAT IS AN INBOUND DOOR: with the default "false" nothing in this stack listens for a connection from outside.
-      Needs ApprovalLinkSecretArn, and the policy must also say approval_link.enabled. Read the threat model in docs/design.md (section 6) first.
+      With ApprovalLinkSecretArn empty the stack generates the signing key; the policy must also say approval_link.enabled. Read the threat model in docs/design.md (section 6) first.
   ApprovalLinkSecretArn:
     Type: String
     Default: ""
     AllowedPattern: "^(arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+)?$"
     Description: >-
-      Approval mode B only. ARN of a Secrets Manager secret holding {"key": "<at least 32 random characters>"}, the key that signs every link. You rotate it
-      (put a new value); rotating it makes every outstanding link useless at once. Only the two link functions can read it.
+      Approval mode B only. LEAVE EMPTY and the stack generates the key that signs every link (64 random characters, made by Secrets Manager, never shown to the
+      template or a log). Or give the ARN of your own secret holding {"key": "<32 to 200 characters of high entropy>"}; a repeated or low-entropy key is refused at run time.
+      Either way you rotate it by putting a new value, which makes every outstanding link useless at once. Only the two link functions can read it.
   RetentionDays:
     Type: Number
     Default: 90
     MinValue: 1
     Description: Days to keep logs, work files and the archive.
-
-Rules:
-  ApprovalLinkNeedsASecret:
-    RuleCondition: !Equals [!Ref ApprovalLinkEnabled, "true"]
-    Assertions:
-      - Assert: !Not [!Equals [!Ref ApprovalLinkSecretArn, ""]]
-        AssertDescription: ApprovalLinkEnabled needs ApprovalLinkSecretArn (the key that signs the links).
 
 Mappings:
   ScopeMap:
@@ -190,7 +184,9 @@ Conditions:
   HasAlarmAcl: !Or [!Condition CreateTestAcl, !Condition HasAlarmName]
   HasNacl: !Not [!Equals [!Ref NaclId, ""]]
   UseNfw: !Equals [!Ref NetworkFirewallGroups, "true"]
-  ApprovalLink: !And [!Equals [!Ref ApprovalLinkEnabled, "true"], !Not [!Equals [!Ref ApprovalLinkSecretArn, ""]]]
+  ApprovalLink: !Equals [!Ref ApprovalLinkEnabled, "true"]
+  OwnLinkSecret: !Not [!Equals [!Ref ApprovalLinkSecretArn, ""]]
+  GenerateLinkSecret: !And [!Equals [!Ref ApprovalLinkEnabled, "true"], !Equals [!Ref ApprovalLinkSecretArn, ""]]
 
 Globals:
   Function:
@@ -224,7 +220,7 @@ Globals:
         HALT_PARAM: !Sub "/${Prefix}/halt"
         NACL_ID: !Ref NaclId
         NACL_FIRST_RULE: !Ref NaclReservedStart
-        LINK_SECRET_ARN: !Ref ApprovalLinkSecretArn
+        LINK_SECRET_ARN: !If [GenerateLinkSecret, !Ref LinkSecret, !Ref ApprovalLinkSecretArn]
         NFW_ENABLED: !Ref NetworkFirewallGroups
         NFW_CAPACITY: !Ref NetworkFirewallCapacity
 
@@ -1226,6 +1222,14 @@ Resources:
 
   # APPROVAL MODE B (opt-in, ApprovalLinkEnabled). Two roles: the DOOR (reached from the internet through API Gateway) and the MINT (invoked only by
   # the normalise function). Neither can touch a firewall object, the model, the policy or the other's work; both may read only the one signing secret.
+  # The signing key, made by Secrets Manager when the customer names none: 64 random characters, {"key": "..."}. Not rotated by the stack (a person puts a new value).
+  LinkSecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: GenerateLinkSecret
+    Properties:
+      Description: !Sub "${Prefix} approval link signing key (generated; put a new value to rotate it and end every outstanding link)"
+      GenerateSecretString: {SecretStringTemplate: "{}", GenerateStringKey: key, PasswordLength: 64, ExcludePunctuation: true}
+
   LinkRole:
     Type: AWS::IAM::Role
     Condition: ApprovalLink
@@ -1238,7 +1242,7 @@ Resources:
             Version: "2012-10-17"
             Statement:
               - {Sid: LedgerReadWrite, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem"], Resource: !GetAtt LedgerTable.Arn, Condition: {"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["link-*", "p-*"]}}}      # link records, markers and counters; the proposal rows it decides
-              - {Sid: OwnSigningSecret, Effect: Allow, Action: "secretsmanager:GetSecretValue", Resource: !Ref ApprovalLinkSecretArn}
+              - {Sid: OwnSigningSecret, Effect: Allow, Action: "secretsmanager:GetSecretValue", Resource: !If [OwnLinkSecret, !Ref ApprovalLinkSecretArn, !Ref LinkSecret]}
               - {Sid: ReadPolicyAndHaltFlag, Effect: Allow, Action: "ssm:GetParameter", Resource: [!Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy", !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/halt"]}
               - {Sid: WriteEvents, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/findings/*"}
               - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
@@ -1257,7 +1261,7 @@ Resources:
             Statement:
               - {Sid: LedgerRead, Effect: Allow, Action: "dynamodb:GetItem", Resource: !GetAtt LedgerTable.Arn, Condition: {"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["link-*", "p-*"]}}}
               - {Sid: LedgerWriteLinksOnly, Effect: Allow, Action: "dynamodb:PutItem", Resource: !GetAtt LedgerTable.Arn, Condition: {"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["link-*"]}}}
-              - {Sid: OwnSigningSecret, Effect: Allow, Action: "secretsmanager:GetSecretValue", Resource: !Ref ApprovalLinkSecretArn}
+              - {Sid: OwnSigningSecret, Effect: Allow, Action: "secretsmanager:GetSecretValue", Resource: !If [OwnLinkSecret, !Ref ApprovalLinkSecretArn, !Ref LinkSecret]}
               - {Sid: ReadPolicyAndHaltFlag, Effect: Allow, Action: "ssm:GetParameter", Resource: [!Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy", !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/halt"]}
               - {Sid: WriteEvents, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/findings/*"}
               - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}

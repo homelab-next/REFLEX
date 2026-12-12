@@ -470,7 +470,7 @@ The agent can send a request for approval outward with no difficulty. The hard p
 
 ### Approval mode B: threat model (built in 0.2.0)
 
-Mode B is the one inbound door, so it is reviewed on its own. It is **off by default twice over**: the template creates nothing unless `ApprovalLinkEnabled=true` and a signing secret is named, and even then the policy must say `approval_link.enabled`. What it can do is a strict subset of mode A: it calls the same decision function (`decide_one`), so it can only release one proposal that is waiting, with the exact content hash, and a release by itself blocks nothing (the promotion code, its caps, the lists and the mode still decide).
+Mode B is the one inbound door, so it is reviewed on its own. It is **off by default twice over**: the template creates nothing unless `ApprovalLinkEnabled=true` (it generates the signing secret in Secrets Manager, 64 random characters, unless the customer names their own; 0.2.1, the first build asked the customer for a secret and checked only its length, so `kkkk...` worked), and even then the policy must say `approval_link.enabled`. What it can do is a strict subset of mode A: it calls the same decision function (`decide_one`), so it can only release one proposal that is waiting, with the exact content hash, and a release by itself blocks nothing (the promotion code, its caps, the lists and the mode still decide).
 
 | Threat | What stops it | What remains |
 |---|---|---|

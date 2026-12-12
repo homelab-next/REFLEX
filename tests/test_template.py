@@ -21,7 +21,7 @@ ALLOWED_TYPES = {
     "AWS::WAFv2::WebACL", "AWS::WAFv2::LoggingConfiguration", "AWS::EC2::FlowLog", "AWS::SNS::Topic",
     "AWS::SNS::Subscription", "AWS::SQS::Queue", "AWS::SQS::QueuePolicy", "AWS::Logs::LogGroup",
     "AWS::SNS::TopicPolicy", "AWS::Lambda::Permission", "AWS::CloudWatch::Alarm", "AWS::Events::Rule", "AWS::Serverless::LayerVersion", "AWS::IAM::ManagedPolicy",
-    "AWS::Serverless::Api", "AWS::WAFv2::WebACLAssociation", "AWS::NetworkFirewall::RuleGroup"}   # the last two only behind ApprovalLink (mode B)
+    "AWS::Serverless::Api", "AWS::WAFv2::WebACLAssociation", "AWS::NetworkFirewall::RuleGroup", "AWS::SecretsManager::Secret"}   # the last two only behind ApprovalLink (mode B)
 
 ROLES = {k: v for k, v in R.items() if v["Type"] == "AWS::IAM::Role"}
 PEOPLE_ROLES = {"ApproverRole"}         # for people, not for a function
@@ -377,7 +377,7 @@ def test_flow_log_format_is_the_one_the_code_reads():
 
 
 def test_no_secret_value_in_the_template():
-    text = (ROOT / "template.yaml").read_text().lower()
+    text = (ROOT / "template.yaml").read_text().lower().replace("passwordlength", "")      # the property of the generated link key (a length, not a value)
     for bad in ("akia", "password", "api_key", "hooks.slack", "begin private key"):
         assert bad not in text
     assert "WebhookSecretArn" in T["Parameters"] and "WEBHOOK_SECRET_ARN" not in json.dumps(T["Globals"])
