@@ -64,7 +64,7 @@
         {
           "detector": "fast_lane:honeytoken",
           "since": "0.3.0",
-          "what": "the fast lane's honeytoken trigger"
+          "what": "the fast lane's honeytoken trigger (observe keeps one row per address, trigger kind and hour since 0.3.1)"
         }
       ]
     },
@@ -119,7 +119,7 @@
         {
           "detector": "fast_lane:honeytoken",
           "since": "0.3.0",
-          "what": "the fast lane's honeytoken trigger, from an address with no other trigger (observe mode keeps one row per address per hour, so a second trigger kind from the same address is not recorded separately)"
+          "what": "the fast lane's honeytoken trigger, from an address with no other trigger"
         }
       ]
     }

@@ -13,6 +13,7 @@ from .contracts import load_policy
 from .waf_summary import parse_waf_line
 
 FMT = "%Y-%m-%dT%H:%M:%SZ"
+MAX_TRACKED = 100000          # addresses held at once; a flood of distinct addresses must not exhaust the function's memory (lab/memory.py)
 
 
 def blocked_by_product(rec, cfg: Config):
@@ -30,7 +31,7 @@ def measure(lines, cfg: Config, decoys=()):
     rules (a rate rule, say) blocking much of it is the one thing the breaker exists to catch."""
     per_ip = {}
     stopped = set()
-    excluded = 0
+    excluded = o_total = o_blocked = 0
     decoys = set(decoys)
     for ln in lines:
         r = parse_waf_line(ln)
@@ -40,6 +41,16 @@ def measure(lines, cfg: Config, decoys=()):
         if r["uri"] in decoys or any(i.startswith(rb.ANSWER_PREFIX) for i in ids):
             excluded += 1
             continue
+        e = per_ip.get(r["ip"])
+        if e is None and len(per_ip) >= MAX_TRACKED:
+            # beyond the table: judged one request at a time. A hit on the block-set rule is an attacker already stopped (left out of both
+            # sides, as above); anything else counts as it would for a tracked address.
+            if rb.BLOCK_RULE in ids:
+                excluded += 1
+            else:
+                o_total += 1
+                o_blocked += blocked_by_product(r, cfg)
+            continue
         e = per_ip.setdefault(r["ip"], [0, 0])
         e[0] += 1
         if blocked_by_product(r, cfg):
@@ -47,7 +58,7 @@ def measure(lines, cfg: Config, decoys=()):
                 stopped.add(r["ip"])
             else:
                 e[1] += 1
-    total = blocked = 0
+    total, blocked = o_total, o_blocked
     for ip, (t, b) in per_ip.items():
         if ip in stopped:
             excluded += t

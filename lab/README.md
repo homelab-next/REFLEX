@@ -5,6 +5,7 @@ Everything here runs on one machine, on loopback, with moto standing in for AWS.
 ```
 PYTHONPATH=src python -m lab.runner --out OUTDIR [--end 7200]      # the scenario in observe, then enforce; report.json and report.html
 PYTHONPATH=src python -m lab.load --lines 120000 --profile heavy|moderate --report FILE.json
+PYTHONPATH=src python -m lab.memory --dir WORKDIR --profile moderate|heavy|flood|fat --report FILE.json   # each real stage alone in a child process: peak memory and CPU
 PYTHONPATH=src python -m lab.sensors_real --out DIR --report FILE.json   # real Suricata and Zeek in Docker (needs the images; see the module)
 ```
 
@@ -33,3 +34,18 @@ The tests (`tests/test_lab*.py`) are small and fast. The runs above are long and
 - **No real attacker, no AI attacker.** The script is fixed. How a model-driven attacker behaves on a real network is not tested.
 - **moto is not AWS.** IAM, resource policies, quotas, eventual consistency, throttling and region behaviour are not tested. CloudFormation, the Firehose tap and the subscription filter pattern are not exercised at all.
 - **Memory figures** are the whole process's peak (moto holds the objects too): an upper bound for REFLEX, not its own footprint.
+
+## What the real-sensor run found (Suricata 8.0.8, Zeek 9.0.2, 10 MIT-licensed sample captures)
+
+Images, pinned by digest: `jasonish/suricata@sha256:d5a3a1785299ab40918d465e54fedf8e3afeeedba76bb64b0cc74dbc20bda2c3`, `zeek/zeek@sha256:3e411089767bdcb3c5e6c07c1326d8bbad95a7a5515c7fc345ca48373ca66366`. About 5,100 real lines (Suricata 2,385; Zeek conn 924, http 1,790, dns 22, ssl 14). Two parser mismatches, both fixed in `src/reflex/sensor.py` (Suricata's DNS `queries[]` and `request` type; `tls.ja4`). Two gaps that are the sensors' defaults, not bugs: no SNI in Suricata's TLS events here, no JA3 or JA4 in Zeek's default `ssl.log`. Only `behaviors/suricata/behaviors.rules` was loaded (22 alerts); the repository's other rule files and all `.zeek` scripts were not run.
+
+## Memory (`lab.memory`), after the 0.3.1 fixes: peak MB of the real stage alone, at 512 MB
+
+| profile | summarise (all sources) | access | sensor | breaker | score |
+|---|---|---|---|---|---|
+| moderate (120k lines) | 99 | 45 | 42 | 44 | 156 |
+| heavy hostile (120k) | 99 | 45 | 42 | 41 | 61 |
+| flood (700k, all distinct) | 138 | 54 | 42 | 55 | 217 |
+| padded (120k, fields at their limits) | 138 | 45 | 42 | 49 | 188 |
+
+Before: flood summarise 810, flood breaker 178, padded summarise 233, padded score 410. CPU time at 512 MB is estimated from the child's CPU time scaled by Lambda's share of a vCPU (about 0.29; a **check**): the flood run is the only one near the 120 s timeout, which is why the four summarise sources now share a 100 s time budget.

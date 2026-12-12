@@ -236,10 +236,10 @@ def fast_handle(aws: Aws, cfg: Config, event, clock=None):
            "established": 0, "already_blocked": 0, "live": 0, "capped": 0, "no_block_rule": 0, "drift": 0, "conflict": 0}
     if mode == "off":
         return out                                    # off by default: nothing read, nothing written
-    trigs, seen_addr = [], set()
-    for t in fast_triggers(event, policy):
-        if t["ip"] not in seen_addr and len(trigs) < MAX_TRIGGERS:
-            seen_addr.add(t["ip"])
+    trigs, seen_kind = [], set()
+    for t in fast_triggers(event, policy):           # one trigger per address and kind: an address can show each of the three kinds, and no more
+        if (t["ip"], t["kind"]) not in seen_kind and len(trigs) < MAX_TRIGGERS:
+            seen_kind.add((t["ip"], t["kind"]))
             trigs.append(t)
     out["triggers"] = len(trigs)
     if not trigs:
@@ -287,7 +287,7 @@ def fast_handle(aws: Aws, cfg: Config, event, clock=None):
     c, caps = enforce.counts(aws, cfg, now), policy["caps"]
     pending, events = [], []
     for t in ready:
-        if cidr(t) in live_set:
+        if cidr(t) in live_set or any(cidr(t) == cidr(x) for x, _ in pending):         # (a second kind from an address already being blocked in this run)
             out["already_blocked"] += 1
             continue
         if c["addr_hour"] >= caps["blocks_per_hour"] or c["addr_total"] >= caps["blocks_total"]:
@@ -333,11 +333,12 @@ def fast_handle(aws: Aws, cfg: Config, event, clock=None):
 
 
 def _observe(aws, cfg, t, seen_dt, clock, why, now, out):
-    """Observe mode: no write to WAF. One row per address per hour: 'would have blocked ... N seconds after the request'."""
+    """Observe mode: no write to WAF. One row per address and trigger kind per hour (so at most three per address and hour, whatever the flood):
+    'would have blocked ... N seconds after the request'."""
     done = clock()
     fast = _timing(t, seen_dt, done)
     n = fast["seconds_request_to_write"]
-    pk = f"fast-obs-{t['ip'].replace('.', '-')}-{now[:13].replace('-', '').replace('T', '')}"
+    pk = f"fast-obs-{t['ip'].replace('.', '-')}-{t['kind']}-{now[:13].replace('-', '').replace('T', '')}"
     ttl = int(datetime.strptime(now, FMT).replace(tzinfo=timezone.utc).timestamp()) + 30 * 86400
     row = {"pk": pk, "sk": "STATE", "state": "fast_observed", "kind": "watch_address", "actor": {"type": "system", "name": "fast_lane"}, "updated": now,
            "detail": clean_text(f"would have blocked {t['ip']}/32 ({t['kind']}), {n} seconds after the request; not done because {why}", 500),
@@ -408,10 +409,15 @@ def fast_stats(aws, cfg, since):
         for r in aws.query_state(cfg.ledger_table, state, since=since, limit=500):
             if fast_is_block(r) and r["fast"].get("seconds_request_to_write"):
                 vals.append(r["fast"]["seconds_request_to_write"])
+    addrs, kinds = set(), {}
     for r in aws.query_state(cfg.ledger_table, "fast_observed", since=since, limit=500):
         if r.get("fast", {}).get("seconds_request_to_write"):
             obs.append(r["fast"]["seconds_request_to_write"])
+            addrs.add(str(r["fast"].get("would_block", "")))
+            k = str(r["fast"].get("trigger", "?"))
+            kinds[k] = kinds.get(k, 0) + 1
 
     def pair(v):
         return (round(statistics.median(v), 2), round(max(v), 2)) if v else None
-    return {"blocks": len(vals), "blocks_median_worst": pair(vals), "observed": len(obs), "observed_median_worst": pair(obs)}
+    return {"blocks": len(vals), "blocks_median_worst": pair(vals), "observed": len(obs), "observed_median_worst": pair(obs),
+            "observed_addresses": len(addrs), "observed_by_kind": dict(sorted(kinds.items()))}

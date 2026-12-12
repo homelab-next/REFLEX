@@ -530,3 +530,31 @@ def test_the_lambda_handler_runs_the_lane_end_to_end_and_logs_counts_only(env, m
     assert out["blocked"] == 1 and block_set(aws, cfg) == {ATTACKER + "/32"}
     logged = " ".join(r.getMessage() for r in caplog.records)
     assert '"stage": "fast"' in logged and ATTACKER not in logged and "/.env" not in logged          # counts only: no address, no path in the log
+
+
+# ---- observe mode keeps one row per address AND trigger kind per hour (found by the lab: a second kind from the same address was hidden) -------
+def test_observe_records_each_trigger_kind_of_one_address_and_counts_addresses_and_triggers_apart(env, monkeypatch):
+    from reflex import report
+    pol = policy(fast="observe", fast_lane={"mode": "observe", "honeytokens": [{"path": "/internal/ledger-7f3a"}]})
+    aws, cfg = prepare(env, monkeypatch, pol)
+    run(aws, cfg, logs_event(line(uri="/.env", rid="d1")), Clock())
+    out = run(aws, cfg, logs_event(line(uri="/internal/ledger-7f3a", rid="h1", age=1.0)), Clock())
+    assert out["observed"] == 1                                                      # the honeytoken is not hidden by the decoy row
+    run(aws, cfg, logs_event(line(uri="/.env", rid="d2")), Clock())                  # the same kind in the same hour: still one row
+    run(aws, cfg, logs_event(line(ip=OTHER, uri="/.env", rid="d3")), Clock())
+    st = fastlane.fast_stats(aws, cfg, "2026-12-05T00:00:00Z")
+    assert st["observed"] == 3 and st["observed_addresses"] == 2 and st["observed_by_kind"] == {"decoy": 2, "honeytoken": 1}
+    report.weekly(aws, cfg, "2026-12-14T08:00:00Z")
+    w = [x for x in (json.loads(aws.get_text(cfg.work_bucket, k)) for k, _ in aws.list_keys(cfg.work_bucket, "findings/")) if x["type"] == "weekly_report"][0]
+    assert w["data"]["fast_lane_would_have_blocked"] == "3" and w["data"]["fast_lane_would_have_blocked_addresses"] == "2"
+    assert "3 would-have-blocked triggers from 2 addresses (decoy 2, honeytoken 1)" in w["desc"]
+
+
+def test_observe_rows_are_bounded_to_three_per_address_and_hour_in_a_batch(env, monkeypatch):
+    pol = policy(fast="observe", fast_lane={"mode": "observe", "honeytokens": [{"path": "/internal/ledger-7f3a"}, {"path": "/internal/other-9b2c"}]})
+    aws, cfg = prepare(env, monkeypatch, pol)
+    msgs = [line(uri=u, rid=f"b{i}") for i, u in enumerate(["/.env", "/internal/ledger-7f3a", "/internal/other-9b2c"] * 50)]
+    out = run(aws, cfg, logs_event(*msgs), Clock())
+    assert out["triggers"] == 2 and out["observed"] == 2                         # the two kinds present; each at most once per address and run
+    out = run(aws, cfg, logs_event(*msgs), Clock())
+    assert len(rows(aws, cfg, "fast_observed")) == 2                             # ...and the hour's rows do not grow
