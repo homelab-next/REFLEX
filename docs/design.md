@@ -660,7 +660,14 @@ Plus write access to the snapshot bucket, `findings/` in the work bucket, the le
     "Resource": "arn:aws:lambda:us-east-1:111122223333:function:example-fw-approve" } ] }
 ```
 
-The same three statements are in both link roles. Plus, by exact names: `GetItem` and `PutItem` on the ledger table (nothing else on it), `s3:PutObject` on `findings/` in the work bucket, its own log group. The normalise role gains one `lambda:InvokeFunction` on the mint function and only when mode B is installed.
+The same three statements are in both link roles. Plus, by exact names, on the ledger table (nothing else on it) and only for the partition keys each needs, by a `dynamodb:LeadingKeys` condition (0.2.1; IAM cannot name an item, but it can name the start of its partition key):
+
+```json
+{ "Sid": "LedgerReadWrite (the door)", "Effect": "Allow", "Action": ["dynamodb:GetItem", "dynamodb:PutItem"],
+  "Condition": { "ForAllValues:StringLike": { "dynamodb:LeadingKeys": ["link-*", "p-*"] } } }
+```
+
+The door reaches `link-*` (link records, used markers, rate and junk counters) and `p-*` (the proposal rows it decides; a decision is written as one transaction, which needs only `PutItem`). The mint has `GetItem` on `link-*` and `p-*` and `PutItem` on `link-*` only, so it cannot write a proposal row. Neither can read or write the model usage counters or any other row of the table. Also: `s3:PutObject` on `findings/` in the work bucket, its own log group. The normalise role gains one `lambda:InvokeFunction` on the mint function and only when mode B is installed.
 
 ### The Network Firewall groups (optional module, 0.2.0)
 

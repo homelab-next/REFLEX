@@ -501,9 +501,10 @@ def test_the_link_roles_match_design_section_8(role):
     for d in design_link_roles():
         o = ours[d["Sid"]]
         assert o["Effect"] == d["Effect"] and cfn.as_list(o["Action"]) == cfn.as_list(d["Action"]) and cfn.as_list(o["Resource"]) == cfn.as_list(d["Resource"]), d["Sid"]
-    assert set(ours) - {d["Sid"] for d in design_link_roles()} == {"LedgerReadWrite", "WriteEvents", "OwnLogs"}
-    led = ours["LedgerReadWrite"]
-    assert sorted(led["Action"]) == ["dynamodb:GetItem", "dynamodb:PutItem"]            # no Query: the door cannot list proposals
+    ledger = {"LedgerReadWrite"} if role == "LinkRole" else {"LedgerRead", "LedgerWriteLinksOnly"}
+    assert set(ours) - {d["Sid"] for d in design_link_roles()} == ledger | {"WriteEvents", "OwnLogs"}
+    acts = sorted(a for k in ledger for a in cfn.as_list(ours[k]["Action"]))
+    assert acts == ["dynamodb:GetItem", "dynamodb:PutItem"]                              # no Query: the door cannot list proposals
 
 
 # ---- 0.2.1: junk cannot deny real approvals; refusals of unsigned requests are a metric and one summary event a minute -----------------
@@ -629,3 +630,40 @@ def test_two_posts_still_race_for_one_decision(env, monkeypatch):
     assert decide(aws, cfg, url, row)["statusCode"] == 200
     assert decide(aws, cfg, url, row, rid="second")["statusCode"] == 404
     assert outcomes(aws, cfg).count("approved") == 1 and "used" in outcomes(aws, cfg)
+
+
+def keys_of(st):
+    return cfn.as_list(st["Condition"]["ForAllValues:StringLike"]["dynamodb:LeadingKeys"])
+
+
+def test_the_link_roles_reach_only_the_ledger_keys_they_need():
+    """0.2.1: IAM cannot scope a table's items by name, but it can by partition key: LeadingKeys. The door touches link records, counters and markers
+    (all `link-...`) and the proposal rows it decides (`p-...`); the mint reads proposals and writes only `link-...`."""
+    door_, mint_ = {s["Sid"]: s for s in cfn.role_statements(T, "LinkRole", ON)}, {s["Sid"]: s for s in cfn.role_statements(T, "LinkMintRole", ON)}
+    assert keys_of(door_["LedgerReadWrite"]) == ["link-*", "p-*"]
+    assert keys_of(mint_["LedgerRead"]) == ["link-*", "p-*"] and cfn.as_list(mint_["LedgerRead"]["Action"]) == ["dynamodb:GetItem"]
+    assert keys_of(mint_["LedgerWriteLinksOnly"]) == ["link-*"] and cfn.as_list(mint_["LedgerWriteLinksOnly"]["Action"]) == ["dynamodb:PutItem"]
+    text = (cfn.ROOT / "docs" / "design.md").read_text()
+    i = text.index("### The link roles' permissions")
+    section = text[i:text.index("### The Network Firewall groups")]
+    assert "dynamodb:LeadingKeys" in section and "link-*" in section and "p-*" in section
+
+
+def test_no_ledger_key_the_door_or_the_mint_writes_or_reads_falls_outside_its_prefixes(env, monkeypatch):
+    """Every partition key touched while minting, viewing, deciding and being flooded (recorded at the call) is under a prefix the template allows."""
+    import fnmatch
+    aws, cfg = setup(env, monkeypatch)
+    seen = {"put": set(), "get": set()}
+    rp, rl, rg = Aws.put_item, Aws.put_items_locked, Aws.get_item
+    monkeypatch.setattr(Aws, "put_item", lambda self, t, item, if_absent=False: seen["put"].add(item["pk"]) or rp(self, t, item, if_absent))
+    monkeypatch.setattr(Aws, "put_items_locked", lambda self, t, lock, items: seen["put"].update([lock["pk"]] + [i["pk"] for i in items]) or rl(self, t, lock, items))
+    monkeypatch.setattr(Aws, "get_item", lambda self, t, pk, sk: seen["get"].add(pk) or rg(self, t, pk, sk))
+    row = put_waiting(aws, cfg)
+    seen["put"].clear()
+    url = mint(aws, cfg, row)
+    mint_puts = set(seen["put"])
+    assert door(aws, cfg, req(url))["statusCode"] == 200 and decide(aws, cfg, url, row)["statusCode"] == 200
+    door(aws, cfg, junk_req(1))
+    assert mint_puts and all(fnmatch.fnmatchcase(k, "link-*") for k in mint_puts)                      # the mint writes only link-...
+    assert all(fnmatch.fnmatchcase(k, "link-*") or fnmatch.fnmatchcase(k, "p-*") for k in seen["put"] | seen["get"]), seen
+    assert any(k.startswith("link-used-") for k in seen["put"]) and any(k.startswith("link-ip-") for k in seen["get"])

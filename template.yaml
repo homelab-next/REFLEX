@@ -1214,7 +1214,7 @@ Resources:
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              - {Sid: LedgerReadWrite, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem"], Resource: !GetAtt LedgerTable.Arn}
+              - {Sid: LedgerReadWrite, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem"], Resource: !GetAtt LedgerTable.Arn, Condition: {"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["link-*", "p-*"]}}}      # link records, markers and counters; the proposal rows it decides
               - {Sid: OwnSigningSecret, Effect: Allow, Action: "secretsmanager:GetSecretValue", Resource: !Ref ApprovalLinkSecretArn}
               - {Sid: ReadPolicyAndHaltFlag, Effect: Allow, Action: "ssm:GetParameter", Resource: [!Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy", !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/halt"]}
               - {Sid: WriteEvents, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/findings/*"}
@@ -1232,7 +1232,8 @@ Resources:
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              - {Sid: LedgerReadWrite, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem"], Resource: !GetAtt LedgerTable.Arn}
+              - {Sid: LedgerRead, Effect: Allow, Action: "dynamodb:GetItem", Resource: !GetAtt LedgerTable.Arn, Condition: {"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["link-*", "p-*"]}}}
+              - {Sid: LedgerWriteLinksOnly, Effect: Allow, Action: "dynamodb:PutItem", Resource: !GetAtt LedgerTable.Arn, Condition: {"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["link-*"]}}}
               - {Sid: OwnSigningSecret, Effect: Allow, Action: "secretsmanager:GetSecretValue", Resource: !Ref ApprovalLinkSecretArn}
               - {Sid: ReadPolicyAndHaltFlag, Effect: Allow, Action: "ssm:GetParameter", Resource: [!Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy", !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/halt"]}
               - {Sid: WriteEvents, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/findings/*"}
