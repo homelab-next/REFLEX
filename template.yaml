@@ -677,7 +677,7 @@ Resources:
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              - {Sid: ReadLogs, Effect: Allow, Action: "s3:GetObject", Resource: !Sub "${LogBucket.Arn}/AWSLogs/*"}
+              - {Sid: ReadLogsAndSensorLogs, Effect: Allow, Action: "s3:GetObject", Resource: [!Sub "${LogBucket.Arn}/AWSLogs/*", !Sub "${LogBucket.Arn}/sensors/*"]}
               - {Sid: ListLogs, Effect: Allow, Action: "s3:ListBucket", Resource: !GetAtt LogBucket.Arn}
               - {Sid: WriteSummaries, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/summaries/*"}
               - {Sid: ReadPolicy, Effect: Allow, Action: "ssm:GetParameter", Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy"}
@@ -694,7 +694,7 @@ Resources:
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              - {Sid: ReadFlowSummariesFindingsGuardDutyAndTheCountryTable, Effect: Allow, Action: "s3:GetObject", Resource: [!Sub "${WorkBucket.Arn}/summaries/flow/*", !Sub "${WorkBucket.Arn}/findings/*", !Sub "${WorkBucket.Arn}/guardduty/*", !Sub "${WorkBucket.Arn}/config/*"]}
+              - {Sid: ReadFlowSummariesFindingsGuardDutyAndTheCountryTable, Effect: Allow, Action: "s3:GetObject", Resource: [!Sub "${WorkBucket.Arn}/summaries/flow/*", !Sub "${WorkBucket.Arn}/summaries/sensor/*", !Sub "${WorkBucket.Arn}/findings/*", !Sub "${WorkBucket.Arn}/guardduty/*", !Sub "${WorkBucket.Arn}/config/*"]}
               - {Sid: ListWork, Effect: Allow, Action: "s3:ListBucket", Resource: !GetAtt WorkBucket.Arn}
               - {Sid: WriteFindings, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/findings/*"}
               - {Sid: FirstSeenTable, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query"], Resource: !GetAtt FirstSeenTable.Arn}

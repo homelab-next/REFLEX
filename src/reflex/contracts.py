@@ -193,7 +193,8 @@ def default_policy():
         "alerts": {"severity_floor": 4, "max_per_day": 100},          # 4 = High; people see High and above, every approval request and every kill
         "login_paths": [],                                          # customer-named login paths (login-pressure heuristic)
         "login": {"requests_per_5min": 20},
-        "heartbeat": {"watch_waf_logs": True, "watch_flow_logs": True, "stale_minutes": 60},
+        "heartbeat": {"watch_waf_logs": True, "watch_flow_logs": True, "watch_sensor_logs": True, "stale_minutes": 60},
+        "sensors": {"enabled": False, "max_findings_per_run": 20},       # the optional sensor module (Suricata eve.json, Zeek logs under sensors/): off until the customer says so
         "decoy_response": "not_found",
         "log_quality": {"unusable_share_max": 0.05, "min_lines": 20},   # alert when more of a window's log lines than this are unparseable or oversized
         "breaker": {"enabled": True, "threshold_share": 0.05, "window_minutes": 10, "min_requests": 50},
@@ -219,7 +220,7 @@ _POLICY_SHAPE = {
     "proxy_list": list, "protected_paths": list, "decoy_paths": dict, "thresholds": dict,
     "caps": dict, "widest_range_v4_prefix": int, "shadow": dict, "scoring": dict,
     "expiry": dict, "first_seen": dict, "model_limits": dict, "autonomy": dict,
-    "decoy_response": str, "graph": dict, "breaker": dict, "alerts": dict, "login_paths": list, "login": dict, "guardduty": dict, "heartbeat": dict,
+    "decoy_response": str, "graph": dict, "sensors": dict, "breaker": dict, "alerts": dict, "login_paths": list, "login": dict, "guardduty": dict, "heartbeat": dict,
     "log_quality": dict,
 }
 
@@ -299,7 +300,7 @@ def check_policy(doc):
                 e.append(f"unknown key guardduty.{k}")
             elif not (isinstance(v, list) and all(isinstance(t, str) and GD_TYPE_RE.match(t) for t in v) and len(v) <= 50):
                 e.append(f"guardduty.{k} must be a list of finding type names")
-    for sect in ("thresholds", "caps", "shadow", "scoring", "expiry", "first_seen", "model_limits", "autonomy", "breaker", "alerts", "login", "heartbeat", "log_quality", "graph"):
+    for sect in ("thresholds", "caps", "shadow", "scoring", "expiry", "first_seen", "model_limits", "autonomy", "breaker", "alerts", "login", "heartbeat", "log_quality", "graph", "sensors"):
         if isinstance(doc.get(sect), dict):
             for k, v in doc[sect].items():
                 if k not in base[sect]:

@@ -1,0 +1,16 @@
+#separator \x09
+#set_separator	,
+#empty_field	(empty)
+#unset_field	-
+#path	conn
+#open	2026-12-12-10-00-00
+#fields	ts	uid	id.orig_h	id.orig_p	id.resp_h	id.resp_p	proto	service	conn_state	history
+#types	time	string	addr	port	addr	port	enum	string	string	string
+1797069901	C1	10.0.1.5	51000	203.0.113.80	22	tcp	ssh	SF	ShADadfF
+1797069902	C2	10.0.1.5	51001	203.0.113.80	22	tcp	ssh	SF	ShADadfF
+1797069903	C3	10.0.1.8	40000	203.0.113.83	8443	tcp	-	S0	S
+1797069904	C4	203.0.113.84	33000	10.0.1.9	22	tcp	ssh	SF	ShADadfF
+1797069905	C5	10.0.1.5	22	203.0.113.85	51234	tcp	-	OTH	hADadfF
+1797069906	C6	10.0.1.5	51002	10.0.2.4	22	tcp	ssh	SF	ShADadfF
+1797069907	C7	10.0.1.5	51003	203.0.113.86	53	udp	dns	SF	Dd
+#close	2026-12-12-11-00-00

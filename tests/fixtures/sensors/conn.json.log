@@ -1,0 +1,2 @@
+{"ts": 1797069901, "uid": "C1", "id.orig_h": "10.0.1.5", "id.orig_p": 51000, "id.resp_h": "203.0.113.80", "id.resp_p": 22, "proto": "tcp", "conn_state": "SF", "history": "ShADadfF"}
+{"ts": 1797069902, "uid": "C9", "id.orig_h": "10.0.1.5", "id.orig_p": 22, "id.resp_h": "203.0.113.85", "id.resp_p": 51234, "proto": "tcp", "conn_state": "OTH", "history": "hADadfF"}

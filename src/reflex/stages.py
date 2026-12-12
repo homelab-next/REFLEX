@@ -9,7 +9,7 @@ from . import apply as apply_mod
 from . import enforce
 from . import events as ev
 from . import first_seen as fs
-from . import agent, alerts, graph, guardduty, heuristics, logread, validate as val
+from . import agent, alerts, graph, guardduty, heuristics, logread, sensor, validate as val
 from . import connectors as conn
 from . import rulebuilder as rb
 from .aws_io import Aws
@@ -43,6 +43,24 @@ def _recent_summaries(aws, cfg, kind, since_dt):
 _write_state = apply_mod.write_state
 
 
+def summarise_sensors(aws, cfg, since, budget, policy):
+    """The optional sensor module: each object under sensors/ is read by the kind its NAME says (never by its content), under the
+    same budget as the other logs. An object whose name says nothing is skipped and counted."""
+    budget.start()
+    keys = [k for k, _ in aws.list_keys(cfg.log_bucket, sensor.PREFIX, since, cfg.max_log_objects)]
+
+    def recs():
+        for i, k in enumerate(keys):
+            if budget.hit():
+                budget.objects_skipped += len(keys) - i
+                return
+            kind = sensor.classify(k)
+            if kind is None:
+                continue
+            yield from sensor.records(kind, logread.read_lines(aws, cfg.log_bucket, [k], budget))
+    return sensor.summarise_sensor(recs(), policy)
+
+
 # ---- 1. summarise ---------------------------------------------------------------
 def summarise(aws, cfg, now):
     policy = get_policy(aws, cfg)
@@ -51,7 +69,14 @@ def summarise(aws, cfg, now):
     wb, fb = logread.Budget(), logread.Budget()
     waf = summarise_waf(_read_lines(aws, cfg, since, "/WAFLogs/", budget=wb), decoys, login_paths=policy["login_paths"])
     flow = summarise_flow(_read_lines(aws, cfg, since, "/vpcflowlogs/", budget=fb), policy, now)
-    alerts.emit(aws, cfg, [e for e in (logread.budget_event(wb, "WAF summary", now), logread.budget_event(fb, "flow summary", now)) if e], now)
+    sb, sensor_rows = logread.Budget(), 0
+    if policy["sensors"]["enabled"]:
+        ssum = summarise_sensors(aws, cfg, since, sb, policy)
+        aws.put_object(cfg.work_bucket, f"summaries/sensor/{now}.json", json.dumps(ssum))
+        flow["outbound"] = sorted(flow["outbound"] + ssum["outbound"], key=lambda r: (r["first_ts"], r["source"], r["destination"], r["port"]))
+        sensor_rows = len(ssum["outbound"])
+    alerts.emit(aws, cfg, [e for e in (logread.budget_event(wb, "WAF summary", now), logread.budget_event(fb, "flow summary", now),
+                                       logread.budget_event(sb, "sensor summary", now)) if e], now)
     aws.put_object(cfg.work_bucket, f"summaries/waf/{now}.json", json.dumps(waf))
     aws.put_object(cfg.work_bucket, f"summaries/flow/{now}.json", json.dumps(flow))
     t = waf["totals"]
@@ -65,7 +90,7 @@ def summarise(aws, cfg, now):
             f"{t['invalid_lines']} of {lines} WAF log lines in this window were unreadable and {t['oversized_lines']} were over the size limit "
             f"(kept, with their long fields cut). Padding requests to hide them is a known evasion; look at the source.", now, "log_quality",
             {"unusable": str(round(share * 100)), "invalid": str(t["invalid_lines"]), "oversized": str(t["oversized_lines"])})], now)
-    return {"waf_requests": t["requests"], "flow_rows": len(flow["outbound"]), "waf_invalid_lines": t["invalid_lines"],
+    return {"waf_requests": t["requests"], "flow_rows": len(flow["outbound"]), "sensor_rows": sensor_rows, "sensor_budget_hit": int(bool(sb.reason)), "waf_invalid_lines": t["invalid_lines"],
             "waf_oversized_lines": t["oversized_lines"], "waf_unusable_share_pct": round(share * 100),
             "waf_budget_hit": int(bool(wb.reason)), "flow_budget_hit": int(bool(fb.reason))}
 
@@ -91,6 +116,11 @@ def first_seen(aws, cfg, now, store=None):
             uid = ev.stable_id("finding", f["key"])
             aws.put_object(cfg.work_bucket, f"findings/{now[:10]}/{uid}.json", json.dumps(f))
             n += 1
+    if policy["sensors"]["enabled"]:       # sensor alerts and notices: findings only, never a rule
+        for key, summary in _recent_summaries(aws, cfg, "sensor", _dt(now) - timedelta(minutes=cfg.window_minutes)):
+            for f in sensor.findings(summary, policy, now):
+                aws.put_object(cfg.work_bucket, f"findings/{now[:10]}/{ev.stable_id('finding', f['key'])}.json", json.dumps(f))
+                n += 1
     # a finding from the last hour that GuardDuty has only now caught up with: rewritten under the same id, one step more severe
     for k, _ in aws.list_keys(cfg.work_bucket, "findings/", _dt(now) - timedelta(hours=1), 200):
         try:

@@ -16,7 +16,8 @@ from .contracts import load_policy
 from .events import stable_id
 
 FMT = "%Y-%m-%dT%H:%M:%SZ"
-SOURCES = (("waf", "/WAFLogs/", "WAF logs", "watch_waf_logs"), ("flow", "/vpcflowlogs/", "VPC Flow Logs", "watch_flow_logs"))
+SOURCES = (("waf", "/WAFLogs/", "WAF logs", "watch_waf_logs"), ("flow", "/vpcflowlogs/", "VPC Flow Logs", "watch_flow_logs"),
+           ("sensor", "sensors/", "sensor logs", "watch_sensor_logs"))
 
 
 def _once(aws, cfg, f, now):
@@ -45,9 +46,9 @@ def watchdog(aws, cfg, now):
     acct = cfg.names.account
     out = 0
     for name, marker, label, flag in SOURCES:
-        if not hb[flag]:
+        if not hb[flag] or (name == "sensor" and not policy["sensors"]["enabled"]):
             continue
-        prefix = f"AWSLogs/{acct}{marker}"
+        prefix = marker if name == "sensor" else f"AWSLogs/{acct}{marker}"
         recent = [k for k, _ in aws.list_keys(cfg.log_bucket, prefix, since, 1)]
         if recent:
             continue
