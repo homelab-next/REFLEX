@@ -441,7 +441,10 @@ Resources:
     Condition: RiskOn
     Properties:
       QueueName: !Sub "${Prefix}-risk"
-      VisibilityTimeout: 720                          # six times the function's timeout
+      # six times the function's timeout. A message that comes back after this is three times older than a first delivery may be (the function allows a returned message that,
+      # RETRY_AGE_FACTOR), so a retry is not dropped as stale. The function reports ONLY the message whose object it could not read, so one bad object cannot take its batch to the
+      # dead-letter queue; maxReceiveCount stays 5 (the release test caps every queue at 5). The timer and the queue share the one copy: a throttled delivery counts as a receive.
+      VisibilityTimeout: 720
       MessageRetentionPeriod: 3600                    # a message older than an hour is no use to a burst scorer; the slow lane reads every log
       SqsManagedSseEnabled: true
       RedrivePolicy:

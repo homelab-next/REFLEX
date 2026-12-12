@@ -14,6 +14,7 @@ opened per hour. What a cap drops is counted and said once in an event."""
 import hashlib
 import json
 import time
+import zlib
 from datetime import datetime, timedelta, timezone
 from urllib.parse import unquote_plus
 
@@ -34,6 +35,7 @@ WAF_MARKER, FLOW_MARKER, ALB_MARKER = "/WAFLogs/", "/vpcflowlogs/", "/elasticloa
 MAX_KEY = 1024
 RESERVE_SHARE = 0.1             # of the hourly write budget, held back for deception observations alone (the other tiers also have their own share: riskdata.TIER_SHARES)
 MAX_ENTITIES_READ = 500         # entities one run reads and scores; the rest are counted as dropped
+RETRY_AGE_FACTOR = 3            # a message that came back (a failed or throttled delivery) may be this many times older than a first delivery: the queue's visibility timeout is longer than the first limit
 TIMER_LOOKBACK_MINUTES = 30     # how far back the timer looks for the slow lane's summaries and findings when it has no cursor
 
 
@@ -113,12 +115,15 @@ def _read_each(aws, cfg, keys, budget, stats):
         if budget.hit():
             budget.objects_skipped += 1
             continue
+        stats.setdefault("_reached", set()).add(k)
         try:
             yield from logread.read_lines(aws, cfg.log_bucket, [k], budget)
         except ClientError as e:
             if e.response.get("Error", {}).get("Code") not in ("NoSuchKey", "404", "NotFound"):
                 raise
             stats["objects_missing"] = stats.get("objects_missing", 0) + 1
+        except (OSError, EOFError, zlib.error):          # a file that is not a whole gzip stream: reading it again cannot change that, so it is counted and the batch goes on
+            stats["objects_unreadable"] = stats.get("objects_unreadable", 0) + 1
 
 
 BEHAVIOUR_RULES = ("probing", "path_mutation", "feedback_probing", "block_adapt")          # behaviour that, from a client WAF let through, joins it to the instance it reached
@@ -319,7 +324,11 @@ def risk_run(aws: Aws, cfg: Config, event, now, store=None):
         keys, by_msg = [], {}
         recs = [r for r in recs if isinstance(r, dict)]            # a record that is not an object is not a message
         for r in recs:
-            ks, c = parse_s3_records(r.get("body", ""), cfg.log_bucket, now, lim["max_queue_age_minutes"])
+            try:
+                retry = int(((r.get("attributes") or {}).get("ApproximateReceiveCount")) or 1) > 1
+            except (TypeError, ValueError):
+                retry = False
+            ks, c = parse_s3_records(r.get("body", ""), cfg.log_bucket, now, lim["max_queue_age_minutes"] * (RETRY_AGE_FACTOR if retry else 1))
             out["objects_stale"] += c["stale"]
             out["objects_refused"] += c["refused"]
             by_msg[r.get("messageId")] = [k for k, _ in ks]
@@ -331,17 +340,39 @@ def risk_run(aws: Aws, cfg: Config, event, now, store=None):
         try:
             stats = wstats
             cand, skipped = observations_from_logs(aws, cfg, policy, keys, budget, now, stats, store=store)
-            out["objects_missing"] = stats.get("objects_missing", 0)
-            out["phases_skipped"] = stats.get("phases_skipped", 0)
-            out["cluster_comparisons"] = stats.get("cluster_comparisons", 0)
-            out["collector_clients_dropped"] = stats.get("waf_clients_dropped", 0)
-            out["collector_clients_evicted"] = stats.get("waf_clients_evicted", 0)
-        except Exception:                       # noqa: BLE001 - an unexpected failure (not a bad line): every message of the batch is retried
-            failures = [{"itemIdentifier": r["messageId"]} for r in recs if "messageId" in r]
-            cand, skipped = [], 0
+        except Exception:                       # noqa: BLE001 - an unexpected failure (not a bad line): find the message that causes it; only that one is retried
+            cand, skipped, failures = [], 0, []
+            wstats.clear()
+            for mid, ks in by_msg.items():
+                if not mid or not ks:
+                    continue
+                ms = {}
+                try:
+                    c, sk = observations_from_logs(aws, cfg, policy, ks, budget, now, ms, store=store)
+                except Exception:               # noqa: BLE001
+                    failures.append({"itemIdentifier": mid})
+                    continue
+                cand += c
+                skipped += sk
+                for k, v in ms.items():
+                    if k == "_reached":
+                        wstats.setdefault("_reached", set()).update(v)
+                    elif k == "_clusters":
+                        wstats["_clusters"] = {"clusters": {**((wstats.get("_clusters") or {}).get("clusters") or {}), **v["clusters"]}, "bridges": ((wstats.get("_clusters") or {}).get("bridges") or []) + v["bridges"],
+                                               "stats": v["stats"]}
+                    elif isinstance(v, int) and not isinstance(v, bool):
+                        wstats[k] = wstats.get(k, 0) + v
+            out["batch_isolated"] = 1
+        out["objects_missing"] = wstats.get("objects_missing", 0)
+        out["objects_unreadable"] = wstats.get("objects_unreadable", 0)
+        out["phases_skipped"] = wstats.get("phases_skipped", 0)
+        out["cluster_comparisons"] = wstats.get("cluster_comparisons", 0)
+        out["collector_clients_dropped"] = wstats.get("waf_clients_dropped", 0)
+        out["collector_clients_evicted"] = wstats.get("waf_clients_evicted", 0)
         if budget.reason:                       # the run could not read everything: the messages of the objects it did not reach go back to the queue
-            reached = set(keys[:budget.objects_read])
-            failures = [{"itemIdentifier": m} for m, ks in by_msg.items() if m and any(k not in reached for k in ks)]
+            reached = wstats.get("_reached") or set()
+            late = [{"itemIdentifier": m} for m, ks in by_msg.items() if m and any(k not in reached for k in ks)]
+            failures = failures + [f for f in late if f not in failures]
             alerts.emit(aws, cfg, [e for e in (logread.budget_event(budget, "risk function", now),) if e], now)
     else:
         cur = _cursor(aws, cfg, now)

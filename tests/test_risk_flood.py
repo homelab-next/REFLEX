@@ -5,7 +5,7 @@ import json
 import pytest
 
 from reflex import risk, riskadapter, riskepisode
-from synth import at
+from synth import at, waf_line
 from test_risk_function import NOW, TABLE, policy, put_log, rig, risk_events, set_policy, sqs, table      # noqa: F401 - rig is a fixture
 
 
@@ -276,3 +276,62 @@ def test_the_same_run_twice_writes_the_same_event_object_once(rig, monkeypatch):
     n = len(risk_events(aws, cfg))
     risk.risk_run(aws, cfg, sqs(cfg, keys), NOW)
     assert len(risk_events(aws, cfg)) == n == 1
+
+
+# ---- batches: one bad object fails its own message only; a retry is not thrown away as stale -----------------------------------------------------------
+def _msgs(cfg, keys, t="2026-12-12T10:04:30.000Z", counts=None):
+    ev = sqs(cfg, keys, t=t)
+    for r, c in zip(ev["Records"], counts or [None] * len(keys)):
+        if c:
+            r["attributes"] = {"ApproximateReceiveCount": str(c)}
+    return ev
+
+
+def test_one_object_that_cannot_be_read_fails_its_own_message_and_not_the_batch(rig, monkeypatch):
+    from reflex.aws_io import Aws
+    aws, cfg, called = rig
+    set_policy(cfg, policy())
+    ka = put_log(cfg, "a", "\n".join([waf_line(60, "203.0.113.50", "/.env"), waf_line(61, "203.0.113.50", "/backup.zip")]) + "\n")
+    kb = put_log(cfg, "b", "bad")
+    kc = put_log(cfg, "c", "\n".join([waf_line(60, "203.0.113.51", "/.env"), waf_line(61, "203.0.113.51", "/backup.zip")]) + "\n")
+    real = Aws.stream_lines
+
+    def picky(self, bucket, key, max_line=1_000_000, chunk=65536):
+        if key == kb:
+            raise RuntimeError("a throttled or broken read of one object")
+        return real(self, bucket, key, max_line, chunk)
+    monkeypatch.setattr(Aws, "stream_lines", picky)
+    out = risk.risk_run(aws, cfg, _msgs(cfg, [ka, kb, kc]), NOW)
+    assert out["batchItemFailures"] == [{"itemIdentifier": "m1"}], out["batchItemFailures"]
+    assert {"addr:203.0.113.50", "addr:203.0.113.51"} <= set(opened(aws))                  # the two good messages were scored and are not retried
+
+
+def test_an_unreadable_object_is_counted_and_not_retried_because_a_retry_cannot_fix_it(rig):
+    aws, cfg, called = rig
+    key = "AWSLogs/111122223333/WAFLogs/us-east-1/example-fw-test/2026/12/12/10/broken.log.gz"
+    import gzip
+    import boto3
+    boto3.client("s3").put_object(Bucket=cfg.log_bucket, Key=key, Body=gzip.compress(bytes((i * 7919) % 251 for i in range(20000)))[:200])         # a gzip file cut short
+    out = risk.risk_run(aws, cfg, sqs(cfg, [key]), NOW)
+    assert out["objects_unreadable"] == 1 and out["batchItemFailures"] == []
+
+
+def test_a_returned_message_is_allowed_to_be_older_than_a_first_delivery(rig):
+    aws, cfg, called = rig
+    set_policy(cfg, policy())
+    k = put_log(cfg, "a", "\n".join([waf_line(60, "203.0.113.50", "/.env"), waf_line(61, "203.0.113.50", "/backup.zip")]) + "\n")
+    old = "2026-12-12T09:50:30.000Z"                                                           # 15 minutes before NOW: stale on a first delivery
+    assert risk.risk_run(aws, cfg, _msgs(cfg, [k], t=old, counts=[1]), NOW)["objects_stale"] == 1
+    out = risk.risk_run(aws, cfg, _msgs(cfg, [k], t=old, counts=[2]), NOW)
+    assert out["objects_stale"] == 0 and out["objects"] == 1 and out["episodes_opened"] == 1
+
+
+def test_objects_not_reached_for_lack_of_time_go_back_and_only_those(rig, monkeypatch):
+    from reflex import riskdata
+    aws, cfg, called = rig
+    set_policy(cfg, policy())
+    ka = put_log(cfg, "a", waf_line(60, "203.0.113.50", "/.env") + "\n")
+    kb = put_log(cfg, "b", waf_line(60, "203.0.113.51", "/.env") + "\n")
+    monkeypatch.setattr(riskdata, "LIMITS", dict(riskdata.LIMITS, run_seconds=0))
+    out = risk.risk_run(aws, cfg, _msgs(cfg, [ka, kb]), NOW)
+    assert out["batchItemFailures"] == [{"itemIdentifier": "m0"}, {"itemIdentifier": "m1"}]
