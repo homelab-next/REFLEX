@@ -19,7 +19,7 @@ from urllib.parse import unquote_plus
 
 from botocore.exceptions import ClientError
 
-from . import alerts, heuristics, riskbrake, logread, riskadapter, riskcluster, riskdata, riskdetect, riskepisode, risksignals
+from . import alerts, heuristics, riskbrake, logread, riskadapter, riskcluster, riskdata, riskdetect, riskepisode, riskflow, risksignals
 from . import riskcontracts as rc
 from .aws_io import Aws
 from .config import Config
@@ -30,7 +30,7 @@ from .untrusted import LINE_ERRORS, clean_text
 from .waf_summary import summarise_waf
 
 FMT = "%Y-%m-%dT%H:%M:%SZ"
-WAF_MARKER, FLOW_MARKER = "/WAFLogs/", "/vpcflowlogs/"
+WAF_MARKER, FLOW_MARKER, ALB_MARKER = "/WAFLogs/", "/vpcflowlogs/", "/elasticloadbalancing/"
 MAX_KEY = 1024
 RESERVE_SHARE = 0.1             # of the hourly write budget, held back for deception and heavy observations
 MAX_ENTITIES_READ = 500         # entities one run reads and scores; the rest are counted as dropped
@@ -74,7 +74,7 @@ def parse_s3_records(body, bucket, now, max_age_minutes):
             s3 = r["s3"]
             key = unquote_plus(s3["object"]["key"])
             ok = (r.get("eventSource") == "aws:s3" and s3["bucket"]["name"] == bucket and isinstance(key, str) and 0 < len(key) <= MAX_KEY
-                  and key.startswith("AWSLogs/") and (WAF_MARKER in key or FLOW_MARKER in key) and all(32 <= ord(ch) < 127 for ch in key))
+                  and key.startswith("AWSLogs/") and (WAF_MARKER in key or FLOW_MARKER in key or ALB_MARKER in key) and all(32 <= ord(ch) < 127 for ch in key))
             if not ok:
                 c["refused"] += 1
                 continue
@@ -139,7 +139,7 @@ def observations_from_logs(aws, cfg, policy, keys, budget, now, stats=None, stor
     (Flow objects are read by `riskflow`, in the same call.)"""
     stats = stats if stats is not None else {}
     waf_keys = [k for k in keys if WAF_MARKER in k]
-    cand, skipped = [], 0
+    cand, skipped, joins = [], 0, []
     if waf_keys:
         decoys = sorted(set(policy["decoy_paths"]["suggested"]) | set(policy["decoy_paths"]["confirmed"]))
         est = _established(aws, cfg)
@@ -163,6 +163,11 @@ def observations_from_logs(aws, cfg, policy, keys, budget, now, stats=None, stor
             cand += _joins(store, joins, now, stats)
             _list_hits(store, policy, hits, now)
             _brake(aws, cfg, policy, col, now, stats)
+    flow_keys, alb_keys = [k for k in keys if FLOW_MARKER in k], [k for k in keys if ALB_MARKER in k]
+    if (flow_keys or joins) and store is not None:
+        cand = list(cand) + riskflow.observe(aws, store, policy, cfg.first_seen_table, _read_each(aws, cfg, flow_keys, budget, stats), joins, now, stats)
+    if alb_keys:
+        cand = list(cand) + riskflow.large_responses(_read_each(aws, cfg, alb_keys, budget, stats), now)
     return cand, skipped
 
 

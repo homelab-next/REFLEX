@@ -530,7 +530,7 @@ def test_risk_role_matches_design_section_8():
         got = [r.replace("<RiskTable.Arn>", "arn:aws:dynamodb:us-east-1:111122223333:table/example-fw-risk") for r in cfn.as_list(o["Resource"])]
         assert got == cfn.as_list(d["Resource"]), d["Sid"]
     assert seen == {"OwnTable", "NeverTheFirewallsOrTheModelOrTheParameters", "NeverInvokeApprove"}
-    assert {s for s in ours} - seen == {"OwnQueue", "ReadLogObjects", "ReadSlowLaneSummariesFindingsAndOwnFiles", "ListWork", "WriteFindingsAndOwnFiles", "ReadPolicy", "WakeNormalise", "OwnLogs"}
+    assert {s for s in ours} - seen == {"OwnQueue", "ReadLogObjects", "ReadSlowLaneSummariesFindingsAndOwnFiles", "ListWork", "WriteFindingsAndOwnFiles", "ReadPolicy", "ReadFirstSeen", "WakeNormalise", "OwnLogs"}
 
 
 def test_the_apply_role_reads_only_the_tool_token_brake_and_only_when_the_scorer_is_installed():

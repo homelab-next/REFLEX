@@ -44,6 +44,23 @@ def background(rng, start, end, n, prefix="198.51.100."):
             for _ in range(n)]
 
 
+FLOW_HEADER = "version account-id interface-id srcaddr dstaddr srcport dstport protocol packets bytes start end action log-status instance-id flow-direction tcp-flags pkt-srcaddr pkt-dstaddr"
+INST = "i-0abc1234567890def"
+
+
+def flow_line(sec, dst, dport, src="10.0.1.10", sport=49152, byts=3000, action="ACCEPT", flags=2, inst=INST, direction="egress", dur=60, eni="eni-0aaa1111bbbb2222c"):
+    """One VPC Flow Log line (fixed format) for a connection started `sec` seconds after BASE_T. Default: an opener (SYN) from an instance to `dst`:`dport`."""
+    t = int(BASE_T.timestamp()) + sec
+    return f"2 111122223333 {eni} {src} {dst} {sport} {dport} 6 20 {byts} {t} {t + dur} {action} OK {inst} {direction} {flags} {src} {dst}"
+
+
+def alb_line(sec, client, path, sent, status=200):
+    """One ALB access-log line (https): `sent` bytes to the client."""
+    t = (BASE_T + timedelta(seconds=sec)).strftime("%Y-%m-%dT%H:%M:%S.000000Z")
+    return (f'https {t} app/example-alb/50dc6c495c0c9188 {client}:51000 10.0.1.10:80 0.001 0.002 0.000 {status} {status} 100 {sent} '
+            f'"GET https://www.example.com:443{path} HTTP/1.1" "Mozilla/5.0" ECDHE-RSA-AES128-GCM-SHA256 TLSv1.2 arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/t/1 "Root=1-67891233-abcdef012345678912345678" "-" "-" 0 {t} "forward" "-" "-" "10.0.1.10:80" "200" "-" "-"')
+
+
 class Delivery:
     """Delivers requests as log objects after a simulated delay and runs the risk function at each delivery. A file holds one minute of requests (Firehose
     buffers about a minute) and arrives `delay` seconds after the END of that minute."""

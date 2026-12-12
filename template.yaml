@@ -1613,6 +1613,7 @@ Resources:
               - {Sid: ListWork, Effect: Allow, Action: "s3:ListBucket", Resource: !GetAtt WorkBucket.Arn}
               - {Sid: WriteFindingsAndOwnFiles, Effect: Allow, Action: "s3:PutObject", Resource: [!Sub "${WorkBucket.Arn}/findings/*", !Sub "${WorkBucket.Arn}/risk/*"]}
               - {Sid: OwnTable, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:UpdateItem"], Resource: [!GetAtt RiskTable.Arn, !Sub "${RiskTable.Arn}/index/open-index"]}
+              - {Sid: ReadFirstSeen, Effect: Allow, Action: "dynamodb:GetItem", Resource: !GetAtt FirstSeenTable.Arn}
               - {Sid: ReadPolicy, Effect: Allow, Action: "ssm:GetParameter", Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy"}
               - {Sid: WakeNormalise, Effect: Allow, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-normalise"}
               - Sid: NeverTheFirewallsOrTheModelOrTheParameters
