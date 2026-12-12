@@ -294,6 +294,62 @@ class Aws:
                 break
         return out
 
+    def update_item(self, table, pk, sk, update, names=None, values=None, condition=None):
+        """One UpdateItem. Returns True if applied, False if the condition failed (the risk store's conditional writes). Values may be
+        Python sets (string sets) and None; numbers go through Decimal."""
+        kw = {}
+        if names:
+            kw["ExpressionAttributeNames"] = names
+        if values:
+            kw["ExpressionAttributeValues"] = item_to_ddb(values)
+        if condition:
+            kw["ConditionExpression"] = condition
+        try:
+            self.c("dynamodb").update_item(TableName=table, Key=item_to_ddb({"pk": pk, "sk": sk}), UpdateExpression=update, **kw)
+            return True
+        except ClientError as e:
+            if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                return False
+            raise
+
+    def query_sk_prefix(self, table, pk, sk_prefix, limit=2000):
+        """Items of one partition whose sort key starts with `sk_prefix`, following DynamoDB's pages, at most `limit`."""
+        out, start = [], None
+        while len(out) < limit:
+            kw = {"ExclusiveStartKey": start} if start else {}
+            r = self.c("dynamodb").query(TableName=table, KeyConditionExpression="pk = :p AND begins_with(sk, :s)",
+                                         ExpressionAttributeValues=item_to_ddb({":p": pk, ":s": sk_prefix}), **kw)
+            out += [item_from_ddb(i) for i in r["Items"]]
+            start = r.get("LastEvaluatedKey")
+            if not start:
+                break
+        return out[:limit]
+
+    def query_index(self, table, index, hash_attr, hash_value, limit=500):
+        """Up to `limit` items of a sparse index with this hash value (the open episodes), following pages."""
+        out, start = [], None
+        while len(out) < limit:
+            kw = {"ExclusiveStartKey": start} if start else {}
+            r = self.c("dynamodb").query(TableName=table, IndexName=index, KeyConditionExpression="#h = :v",
+                                         ExpressionAttributeNames={"#h": hash_attr}, ExpressionAttributeValues=item_to_ddb({":v": hash_value}), **kw)
+            out += [item_from_ddb(i) for i in r["Items"]]
+            start = r.get("LastEvaluatedKey")
+            if not start:
+                break
+        return out[:limit]
+
+    def scan_table(self, table, limit=100000):
+        """Every item of a table (the baseline function and the tests only; the risk function's role cannot scan)."""
+        out, start = [], None
+        while len(out) < limit:
+            kw = {"ExclusiveStartKey": start} if start else {}
+            r = self.c("dynamodb").scan(TableName=table, **kw)
+            out += [item_from_ddb(i) for i in r["Items"]]
+            start = r.get("LastEvaluatedKey")
+            if not start:
+                break
+        return out
+
     def touch_first_seen(self, table, pk, sk, now_iso, ttl):
         self.c("dynamodb").update_item(
             TableName=table, Key=item_to_ddb({"pk": pk, "sk": sk}),
@@ -315,6 +371,10 @@ class Aws:
 
     def put_parameter(self, name, value):
         self.c("ssm").put_parameter(Name=name, Value=value, Type="String", Overwrite=True)
+
+    def invoke_event(self, name, payload):
+        """Asynchronous call of one function by name or ARN: returns at once, the caller never waits for the answer (the risk function wakes normalise)."""
+        self.c("lambda").invoke(FunctionName=name, InvocationType="Event", Payload=json.dumps(payload).encode())
 
     def invoke_function(self, name, payload):
         """Synchronous call of one function by name or ARN (the circuit breaker pulls the kill switch)."""

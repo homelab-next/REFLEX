@@ -41,3 +41,14 @@ def make_env(with_watch_rule=True):
                  never_block_arn=never["ARN"], topic_arn="", shadow_capacity=100,
                  enforce_group_arn=enforce["ARN"], block_set_arn=block["ARN"], halt_param=NAMES.halt_param)
     return Aws(region="us-east-1"), cfg
+
+
+def make_risk_table(name="example-risk"):
+    """The risk table of the template (risk-design 10.1): key pk/sk, a sparse index of open episodes, a ttl attribute."""
+    boto3.client("dynamodb").create_table(
+        TableName=name, BillingMode="PAY_PER_REQUEST",
+        AttributeDefinitions=[{"AttributeName": a, "AttributeType": "S"} for a in ("pk", "sk", "gsi_open", "updated")],
+        KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
+        GlobalSecondaryIndexes=[{"IndexName": "open-index", "KeySchema": [{"AttributeName": "gsi_open", "KeyType": "HASH"}, {"AttributeName": "updated", "KeyType": "RANGE"}],
+                                 "Projection": {"ProjectionType": "ALL"}}])
+    return name
