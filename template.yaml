@@ -126,6 +126,21 @@ Parameters:
     Description: >-
       The first of the 8 rule numbers per direction (ingress and egress each) that REFLEX may use in NaclId, so 10 means 10 to 17. Pick a range none of your
       entries uses and that sits BELOW your allow entries (the lowest number is evaluated first). An entry of yours in the range is never changed or removed: its slot is skipped.
+  NetworkFirewallGroups:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      OPT-IN, OFF BY DEFAULT (version 1.2). "true" creates REFLEX's two stateful rule groups for AWS Network Firewall (an alert group and a drop group).
+      REFLEX never creates or edits a firewall or a firewall policy: YOU attach the two groups to your own policy by hand (see the stack outputs).
+      The groups themselves cost nothing extra; the firewall you attach them to does (about 0.395 USD per endpoint-hour, which is roughly 290 USD a month, plus
+      0.065 USD per GB processed, at us-east-1 list prices: check yours).
+  NetworkFirewallCapacity:
+    Type: Number
+    Default: 100
+    MinValue: 10
+    MaxValue: 30000
+    Description: The capacity each of the two groups is created with (one rule uses one unit; it cannot be changed afterwards). Only used when NetworkFirewallGroups is "true".
   ApprovalLinkEnabled:
     Type: String
     Default: "false"
@@ -174,6 +189,7 @@ Conditions:
   HasAlarmName: !Not [!Equals [!Ref AlarmWebAclName, ""]]
   HasAlarmAcl: !Or [!Condition CreateTestAcl, !Condition HasAlarmName]
   HasNacl: !Not [!Equals [!Ref NaclId, ""]]
+  UseNfw: !Equals [!Ref NetworkFirewallGroups, "true"]
   ApprovalLink: !And [!Equals [!Ref ApprovalLinkEnabled, "true"], !Not [!Equals [!Ref ApprovalLinkSecretArn, ""]]]
 
 Globals:
@@ -209,6 +225,8 @@ Globals:
         NACL_ID: !Ref NaclId
         NACL_FIRST_RULE: !Ref NaclReservedStart
         LINK_SECRET_ARN: !Ref ApprovalLinkSecretArn
+        NFW_ENABLED: !Ref NetworkFirewallGroups
+        NFW_CAPACITY: !Ref NetworkFirewallCapacity
 
 Resources:
   # ---------------------------------------------------------------- buckets
@@ -890,6 +908,30 @@ Resources:
               - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
               - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${ScoreLogs.Arn}:*"}
 
+  # ---- optional (NetworkFirewallGroups): REFLEX's own two stateful rule groups. No firewall, no policy: the customer attaches these by hand.
+  NfwAlertGroup:
+    Type: AWS::NetworkFirewall::RuleGroup
+    Condition: UseNfw
+    Properties:
+      RuleGroupName: !Sub "${Prefix}-nfw-alert"
+      Type: STATEFUL
+      Capacity: !Ref NetworkFirewallCapacity
+      Description: REFLEX shadow group. Alert rules only, written by the product after validation. Attach it to your firewall policy by hand.
+      RuleGroup:
+        RulesSource:
+          RulesString: "# REFLEX: no rules in this group"
+  NfwDropGroup:
+    Type: AWS::NetworkFirewall::RuleGroup
+    Condition: UseNfw
+    Properties:
+      RuleGroupName: !Sub "${Prefix}-nfw-drop"
+      Type: STATEFUL
+      Capacity: !Ref NetworkFirewallCapacity
+      Description: REFLEX enforce group. Drop rules, written only after a person approved each one. Attach it to your firewall policy by hand.
+      RuleGroup:
+        RulesSource:
+          RulesString: "# REFLEX: no rules in this group"
+
   ApplyRole:
     Type: AWS::IAM::Role
     Properties:
@@ -920,6 +962,15 @@ Resources:
                 Effect: Allow
                 Action: "wafv2:CheckCapacity"
                 Resource: "*"
+              - !If
+                - UseNfw
+                - Sid: OwnNetworkFirewallGroupsOnly
+                  Effect: Allow
+                  Action: ["network-firewall:DescribeRuleGroup", "network-firewall:UpdateRuleGroup"]
+                  Resource:
+                    - !Sub "arn:${AWS::Partition}:network-firewall:${AWS::Region}:${AWS::AccountId}:stateful-rulegroup/${Prefix}-nfw-alert"
+                    - !Sub "arn:${AWS::Partition}:network-firewall:${AWS::Region}:${AWS::AccountId}:stateful-rulegroup/${Prefix}-nfw-drop"
+                - !Ref AWS::NoValue
               - Sid: NeverTheCustomersObjects
                 Effect: Deny
                 Action:
@@ -979,6 +1030,15 @@ Resources:
               - {Sid: WriteTheModeOnly, Effect: Allow, Action: "ssm:PutParameter", Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/halt"}
               - {Sid: WriteSnapshots, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${SnapshotBucket.Arn}/snapshots/*"}
               - {Sid: WriteAlertsAndLastWrite, Effect: Allow, Action: "s3:PutObject", Resource: [!Sub "${WorkBucket.Arn}/findings/*", !Sub "${WorkBucket.Arn}/lastwrite/*"]}
+              - !If
+                - UseNfw
+                - Sid: OwnNetworkFirewallGroupsOnly
+                  Effect: Allow
+                  Action: ["network-firewall:DescribeRuleGroup", "network-firewall:UpdateRuleGroup"]
+                  Resource:
+                    - !Sub "arn:${AWS::Partition}:network-firewall:${AWS::Region}:${AWS::AccountId}:stateful-rulegroup/${Prefix}-nfw-alert"
+                    - !Sub "arn:${AWS::Partition}:network-firewall:${AWS::Region}:${AWS::AccountId}:stateful-rulegroup/${Prefix}-nfw-drop"
+                - !Ref AWS::NoValue
               - Sid: NeverTheCustomersObjects
                 Effect: Deny
                 Action:
@@ -2212,6 +2272,10 @@ Outputs:
     Description: Fill this list with addresses that must never be touched.
   ArchiveBucketName:
     Value: !Ref ArchiveBucket
+  NetworkFirewallGroupsToAttach:
+    Condition: UseNfw
+    Description: Attach BOTH groups to your own firewall policy by hand (stateful rule group references). REFLEX never edits your firewall or policy.
+    Value: !Sub "${NfwAlertGroup.RuleGroupArn} ${NfwDropGroup.RuleGroupArn}"
   ApprovalLinkBaseUrl:
     Condition: ApprovalLink
     Value: !Sub "https://${LinkApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/prod"

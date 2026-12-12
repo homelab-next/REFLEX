@@ -3,7 +3,7 @@ run one stage, return counts only (never bodies or secrets)."""
 import json
 import logging
 
-from . import approval, breaker, checks, config, connectors, enforce, heartbeat, kill, links, nacl, report, siem, stages, webhook
+from . import approval, breaker, checks, config, connectors, enforce, heartbeat, kill, links, nacl, nfw, report, siem, stages, webhook
 from .untrusted import clean_text
 from .aws_io import Aws, now_iso
 
@@ -34,7 +34,12 @@ def apply_handler(event=None, context=None):
     (one call to one function). Nothing else in the event is read."""
     if isinstance(event, dict) and event.get("action") == "rollback":
         cfg = config.from_env()
-        out = enforce.rollback(Aws(), cfg, str(event.get("snapshot_key", "")), now_iso())
+        key = str(event.get("snapshot_key", ""))
+        if key.startswith((f"snapshots/{cfg.names.nfw_alert_group}/", f"snapshots/{cfg.names.nfw_drop_group}/")):
+            out = nfw.nfw_rollback(Aws(), cfg, key, now_iso())            # the optional Network Firewall groups: removes only
+            log.info(json.dumps({"stage": "nfw_rollback", **out}))
+            return out
+        out = enforce.rollback(Aws(), cfg, key, now_iso())
         log.info(json.dumps({"stage": "rollback", "rows": out["rows"]}))
         return out
     return _apply_timer(event, context)

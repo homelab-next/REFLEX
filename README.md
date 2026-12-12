@@ -2,7 +2,7 @@
 
 REFLEX is a standalone agentic firewall for **one AWS account**. You install it with one template, it runs entirely inside your account, and the only things that leave are the messages you configure (events to a SIEM, alerts to people). **AWS WAF does the enforcing; REFLEX only reads logs and writes rules into two rule groups and three IP sets that it creates and owns.** A language model is optional, is never in the traffic path, and never calls AWS. The full design is in [`docs/design.md`](docs/design.md); the four data contracts are in [`docs/contracts.md`](docs/contracts.md).
 
-**Status: version 0.1.1 (the fixes of an adversarial review of 0.1.0 are in the resolved list below, marked v0.1.1). Built and tested on a laptop against an in-memory imitation of AWS. It has never been deployed to any AWS account and has never seen real traffic.** Read "What is unproven" before you trust any AWS-facing detail, and run it first in a throwaway account or, at most, in `observe` mode as `docs/deploy-first-test.md` describes.
+**Status: version 0.2.0 (0.1.1 was the fixes of an adversarial review of 0.1.0, marked v0.1.1 below; 0.2.0 adds three optional modules, all OFF by default: the NACL module, approval mode B and the Network Firewall groups). Built and tested on a laptop against an in-memory imitation of AWS. It has never been deployed to any AWS account and has never seen real traffic.** Read "What is unproven" before you trust any AWS-facing detail, and run it first in a throwaway account or, at most, in `observe` mode as `docs/deploy-first-test.md` describes.
 
 **With the install defaults nothing blocks.** The policy mode is `observe`, the enforce rule group and the block IP set start empty, and the optional test web ACL forces both rule groups to Count. Blocking needs you to set `mode` to `enforce` and to attach the enforce group to your web ACL without the Count override.
 
@@ -27,8 +27,8 @@ Every line must say `OK`. Then read `template.yaml`: it is the one file that say
 ## Install
 
 ```
-tar xzf reflex-0.1.1-source.tar.gz
-cd reflex-0.1.1
+tar xzf reflex-0.2.0-source.tar.gz
+cd reflex-0.2.0
 sam build
 sam deploy --stack-name reflex --resolve-s3 \
   --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND \
@@ -50,6 +50,7 @@ Use your own address for `AlertEmail` (AWS sends one confirmation link) or leave
 | `EscalationModelId` | Level 2 only: the one stronger model a novel case may go to. `none` by default; the policy must also say `"graph": {"escalation": true}`. |
 | `AlarmWebAclName`, `EnforceRuleMetricName`, `BlockAlarmThreshold` | The alarm that pulls the kill switch when the enforce group blocks too much (design section 6). |
 | `NaclId`, `NaclReservedStart` | The optional NACL module (below). Off while `NaclId` is empty. |
+| `NetworkFirewallGroups`, `NetworkFirewallCapacity` | Creates REFLEX's two stateful Network Firewall rule groups (version 1.2, `false` by default; see item 9 below). |
 | `ApprovalLinkEnabled`, `ApprovalLinkSecretArn` | Approval mode B, the signed link (below). **An inbound door; `false` and empty by default.** |
 | `MonthlyChargeAlarmUsd` | An optional alarm on the whole account's estimated bill (`us-east-1` only; it cannot stop anything). |
 
@@ -71,6 +72,8 @@ Use your own address for `AlertEmail` (AWS sends one confirmation link) or leave
 7. **Optional: the NACL module (off by default; version 1.1).** Name one network ACL (`NaclId=acl-...`) and REFLEX may own 8 rule numbers per direction in it (`NaclReservedStart`, default 10, so 10 to 17), and the policy says `"egress_enforcement": "nacl"`. A first-time outbound SSH finding then becomes a `nacl_deny` proposal, which **always waits for a person**: a network ACL has no Count mode, so there is no shadow step. After an approval (valid for an hour), in `enforce` mode and while the kill switch is not pulled, a separate function with its own role writes one TCP deny entry, which expires (`expiry.address_hours`, default 24, or never). It never creates or replaces anything but its own entries: a rule number of yours in the range is skipped, not changed. **This fence is weaker than WAF's, plainly: IAM can limit the module's role to the one ACL you name but cannot limit it to those rule numbers, so the same permission could delete one of your entries in that ACL. What keeps it off your entries is code (it deletes only an entry the ledger says it wrote and that still matches) and the rule that nothing is written without a person. A NACL is stateless and works per subnet, so one entry affects every machine in the subnets that use it. For the strongest fence, name an ACL that holds nothing of yours, or leave it off.** Roll back one step: invoke `example-fw-nacl` with `{"action": "rollback", "snapshot_key": "snapshots/example-fw-nacl/..."}`; it removes the entries of that run and recreates none.
 
 8. **Optional: approval mode B, the signed approve link (off by default; version 1.1). THIS OPENS ONE PUBLIC HTTPS ADDRESS.** With the defaults nothing in REFLEX listens for a connection from outside. If you want an alert email to carry a link instead of a command: create a secret `{"key": "at-least-32-random-characters"}` in Secrets Manager (you rotate it by putting a new value; every outstanding link then stops working), install with `ApprovalLinkEnabled=true and ApprovalLinkSecretArn set to its ARN` (the stack then creates an API Gateway address, its own web ACL with a rate limit, and two small functions), and put `"approval_link": {"enabled": true}` in the policy. Read the threat model in `docs/design.md` (section 6) first: the link is a bearer token, so anyone who holds the email can approve that one proposal within its 15 minutes, once, and CloudTrail cannot say who clicked. Opening the link only shows the rule and two buttons; a link works once, expires in 15 minutes (`approval_link.expiry_minutes`, at most 60), is tied to the proposal's hash, is refused while the kill switch is pulled, and goes into the plain-text alert only, never into the events sent to the SIEM. A range, a rate limit and a NACL or firewall rule still need the AWS call unless you set `approval_link.wide_needs_mode_a` to `false`. Every use and every refused use is an event.
+
+9. **Optional: the Network Firewall groups (off by default; version 1.2).** `NetworkFirewallGroups=true` creates two stateful rule groups, `example-fw-nfw-alert` and `example-fw-nfw-drop` (with your own prefix) (Suricata-compatible text), and nothing else: **REFLEX never creates or edits a firewall or a firewall policy, and its roles have an explicit Deny on every policy and firewall action.** You attach both groups to your own firewall policy by hand (the stack output lists them). **Cost:** the groups themselves cost nothing extra as far as the design could check; the firewall you attach them to is the expensive part, about 0.395 USD per endpoint-hour (about 290 USD a month per endpoint, one per availability zone used) plus about 0.065 USD per GB processed at list prices: check your region. Set `"egress_enforcement": "nfw"` in the policy to let a first-time-outbound finding be proposed as a rule. The lifecycle: validated, then written as an ALERT rule (shadow; nothing is dropped), then, after the shadow period, it waits for a person; only an approval, the same caps as WAF pattern rules, `enforce` mode and no kill switch move it to the drop group. An egress block is never automatic. The kill switch returns every drop rule to alert. Rules expire (`expiry.address_hours`). `{"action": "rollback", "snapshot_key": "snapshots/.../key.json"}` to the apply function removes what a run wrote and never writes a drop rule back. Capacity is checked at validation and again at the write.
 
 ## Using it
 
@@ -100,7 +103,7 @@ python3 -m venv .venv
 .venv/bin/python -m pytest
 ```
 
-`cfn-lint` is in the requirements and the template test runs it. The webhook test starts a throwaway local HTTPS receiver on the loopback interface (it needs `openssl`; otherwise that one test is skipped). Sample inputs are invented; see [`tests/fixtures/README.md`](tests/fixtures/README.md), which also lists the field names that could not be verified. `python3 tools/placeholder_scan.py` checks that nothing unfinished (a to-do word, a slot such as an angle-bracket name) is left in a shipped file; `python3 tools/release.py` (after `git tag v0.1.1`) builds the release files and `SHA256SUMS` into `dist/` and publishes nothing.
+`cfn-lint` is in the requirements and the template test runs it. The webhook test starts a throwaway local HTTPS receiver on the loopback interface (it needs `openssl`; otherwise that one test is skipped). Sample inputs are invented; see [`tests/fixtures/README.md`](tests/fixtures/README.md), which also lists the field names that could not be verified. `python3 tools/placeholder_scan.py` checks that nothing unfinished (a to-do word, a slot such as an angle-bracket name) is left in a shipped file; `python3 tools/release.py` (after `git tag v0.2.0`) builds the release files and `SHA256SUMS` into `dist/` and publishes nothing.
 
 ## What it does
 
@@ -108,7 +111,7 @@ Level 0 (always on, no model): SUMMARISE for WAF logs and VPC Flow Logs; heurist
 
 ## What it does NOT do yet
 
-No Network Firewall module, no geo rules. The design lists these as version 1.2 and later.
+No geo rules, no domain-name heuristic for the Network Firewall groups (a domain rule kind exists and is built and tested, but nothing proposes one and validation refuses it), and no log-based scoring of the Network Firewall alert group (a person reads its alert log). Nothing optional is on by default.
 
 ## Where things are
 
@@ -193,13 +196,17 @@ About $20 to $30 a month with no model, plus the web ACL, logging and an ALB if 
 - **A link's widest limits (step 21).** The design lets the customer "require that the widest actions still go through mode A". I made that the default (`approval_link.wide_needs_mode_a: true`): through a link only a single watch address or a decoy path can be approved; a range, any rate limit and any NACL or firewall rule need the AWS call. The nearer reading of the safety rules.
 - **The ledger table now has a time-to-live attribute (step 21).** Link records, used markers and rate counters carry `ttl` and are removed by DynamoDB a day or an hour after they are no longer needed; no other ledger row has one.
 
+- **The Network Firewall groups: one function, one ledger, removal only (step 23).** They run inside the apply function (the design's apply and kill roles both hold the one `OwnNetworkFirewallGroupsOnly` statement; no new role), the shadow is the alert group, and an alert-group rule is not scored from the firewall's alert logs (the design's log ingest is not built for them): after the shadow period (15 minutes for an address) the rule waits for a person, who reads the alert log. Every rule line is built from fields matched again at the moment of writing (an address that parses, a port, a domain that matches the pattern, the proposal id), so no log text reaches a rule. The route is always a person and the pattern-rule caps apply. A group is rewritten from its text with a snapshot first and the update token; a hand edit between the read and the write is retried once, then the run gives up and says so. A rule in the group that the ledger does not own is never removed, except by the kill switch, which returns EVERY drop or reject rule of the drop group to alert (it is the product's own group). Roll back and the kill switch only ever remove or demote.
+- **A domain rule exists but nothing proposes one (step 23).** `nfw_domain` has its schema, its rule builder (a TLS server-name rule and an HTTP host rule) and the whole lifecycle, but there is no heuristic for it and validation refuses it ("no evidence can be checked"), because a hostname seen in a log is attacker-controlled text.
+- **Empty groups hold a comment (step 23).** A rule group's text is never empty (the service may reject it), so an empty group holds a one-line comment, which does not count against capacity.
+
 ## Known limits
 
 - Established-client immunity (3 days of ordinary traffic) shields an address from loud-address and probing rules; see the resolved list above. A flow-log opener is inferred, not proven. The breaker does not see a person wrongly put in the block set. Nothing here is tested against a real account.
 
 ## What is unproven
 
-Everything that touches a real AWS account: the template's deployment, the WAF rule JSON being accepted, log delivery formats and key layouts, flow log fields, the IAM resource ARN forms (including `global/` for CloudFront), the WAF metric names the alarm uses, the OCSF numbers, Teams' message format, and costs. Section 16 of the design lists the open checks.
+Everything that touches a real AWS account (the API Gateway door, the web ACL association of mode B, the Network Firewall rule-group calls, whose stand-in in the tests is not moto, and the NACL calls included): the template's deployment, the WAF rule JSON being accepted, log delivery formats and key layouts, flow log fields, the IAM resource ARN forms (including `global/` for CloudFront), the WAF metric names the alarm uses, the OCSF numbers, Teams' message format, and costs. Section 16 of the design lists the open checks.
 
 ## Support and responsibility
 

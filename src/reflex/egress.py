@@ -75,6 +75,8 @@ def validate(p, ctx):
         v.append("the NACL module is not installed")
     if p["kind"] in contracts.NFW_KINDS and not ctx.nfw_enabled:
         v.append("the Network Firewall module is not installed")
+    if p["kind"] in contracts.NFW_KINDS and ctx.nfw_used + (2 if p["kind"] == "nfw_domain" else 1) > ctx.nfw_capacity:
+        v.append("capacity: the two Network Firewall groups have no room for another rule")
     if p["kind"] == "nfw_domain":
         return v + ["no heuristic proposes a domain block in this version, and the evidence for one cannot be checked"]
     net = parse_network(f["address"])

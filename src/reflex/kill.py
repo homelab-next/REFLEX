@@ -68,6 +68,20 @@ def _code(e):
     return type(e).__name__[:40]
 
 
+def nfw_to_alert(aws, cfg, now):
+    """Every drop rule of the product's Network Firewall drop group joins the alert group as an alert rule, then the drop group
+    is emptied. The alert write comes first, so a failure part way leaves a rule in both groups, never in neither."""
+    from .nfw import nfw_demote, nfw_split, nfw_write
+    n = cfg.names
+    drop_text, _, _ = aws.nfw_get_group(n.nfw_drop_group)
+    lines = nfw_split(nfw_demote(drop_text))
+    if not lines:
+        return [], 0
+    k1 = nfw_write(aws, cfg, n.nfw_alert_group, lambda ls: ls + [x for x in lines if x not in ls], now, "kill")[0]
+    k2 = nfw_write(aws, cfg, n.nfw_drop_group, lambda ls: [], now, "kill-emptied")[0]
+    return [k1, k2], len(lines)
+
+
 def kill(aws: Aws, cfg: Config, now, reason="a person pulled the kill switch"):
     """The firewall steps first (every one of them makes the firewall less able to block), the halt flag last. Each step is
     tried on its own: a failure is written down and the next step still runs, so a throttled parameter store or one refused
@@ -125,6 +139,12 @@ def kill(aws: Aws, cfg: Config, now, reason="a person pulled the kill switch"):
                 out["rules_moved"] = len(movable)
         if not joined or not r:
             out["left_in_enforce"] = len(before)           # still Count rules: they cannot block
+    # the optional Network Firewall groups: every drop rule goes back to alert (from the group text alone; no ledger needed)
+    if cfg.nfw_enabled:
+        r = step("network firewall drop rules to alert", lambda: nfw_to_alert(aws, cfg, now))
+        if r:
+            out["snapshots"] += r[0]
+            out["nfw_returned"] = r[1]
     # the halt flag, last: promotion refuses until a person changes it
     if step("halt parameter written", lambda: aws.put_parameter(cfg.halt_param, "halted") or True):
         out["halted"] = 1

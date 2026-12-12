@@ -9,7 +9,7 @@ from . import apply as apply_mod
 from . import enforce
 from . import events as ev
 from . import first_seen as fs
-from . import access, agent, alerts, egress, graph, guardduty, heuristics, links, logread, sensor, validate as val
+from . import access, agent, alerts, egress, graph, guardduty, heuristics, links, logread, nfw, sensor, validate as val
 from . import connectors as conn
 from . import rulebuilder as rb
 from .aws_io import Aws
@@ -280,7 +280,7 @@ def validate(aws, cfg, now):
     wcu = (rb.RULE_WCU_ESTIMATE["watch"] + rb.RULE_WCU_ESTIMATE["decoy"] * len(existing_decoys)
            + rb.RULE_WCU_ESTIMATE["rate"] * len(existing_rates))
     summaries, ok = {}, 0
-    shared = dict(existing_decoys=existing_decoys, existing_watch=existing_watch, existing_rates=existing_rates, wcu_used=wcu, accepted=0, seen=set())
+    shared = dict(existing_decoys=existing_decoys, existing_watch=existing_watch, existing_rates=existing_rates, wcu_used=wcu, accepted=0, seen=set(), nfw_used=nfw.nfw_count_used(aws, cfg) if cfg.nfw_enabled else 0)
     for row in rows:
         p = row["proposal"]
         key = row.get("summary_key", "")
@@ -292,7 +292,7 @@ def validate(aws, cfg, now):
         ctx = val.Context(policy=policy, summary=summaries[key], never_block=list(never["Addresses"]), wcu_capacity=cfg.shadow_capacity,
                           nacl_id=cfg.nacl_id, nfw_enabled=cfg.nfw_enabled, nfw_capacity=cfg.nfw_capacity, **shared)
         verdict = val.validate_batch([p], ctx)[0]       # one ctx state for the whole run: the caps count the batch, not the proposal
-        shared["wcu_used"], shared["accepted"] = ctx.wcu_used, ctx.accepted
+        shared["wcu_used"], shared["accepted"], shared["nfw_used"] = ctx.wcu_used, ctx.accepted, ctx.nfw_used
         if verdict["ok"]:
             _write_state(aws, cfg, row, "validated", now, "validate", "passed validation")
             ok += 1
@@ -364,8 +364,9 @@ def apply_stage(aws, cfg, now):
     props = [r["proposal"] for r in rows if not check_proposal(r["proposal"]) and r["proposal"]["id"] == r["pk"] and r["proposal"]["kind"] not in MODULE_KINDS]
     results = apply_mod.apply_validated(aws, cfg, props, now) if props else []
     promo = enforce.promote(aws, cfg, policy, now)
+    net = nfw.nfw_stage(aws, cfg, now) if cfg.nfw_enabled else {}
     return {"applied": sum(1 for r in results if r["state"] == "shadow"), "results": len(results),
-            "expired": expired, "discarded": discarded, "promoted": promo["promoted"], "waiting": promo.get("waiting", 0)}
+            "expired": expired, "discarded": discarded, "promoted": promo["promoted"], "waiting": promo.get("waiting", 0), "nfw": net}
 
 
 # ---- 7. normalise: ledger and findings to OCSF events, archive, fan-out -----------------------------

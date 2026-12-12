@@ -71,7 +71,7 @@ def _field_errors(kind, f):
         if kind == "nacl_deny" and not (isinstance(f["nacl_id"], str) and NACL_ID_RE.match(f["nacl_id"])):
             e.append("nacl_id must look like acl-0123456789abcdef0")
     elif kind == "nfw_domain":
-        if not (isinstance(f["domain"], str) and DOMAIN_RE.match(f["domain"])):
+        if not (isinstance(f["domain"], str) and DOMAIN_RE.fullmatch(f["domain"])):
             e.append("domain must be a lower-case host name of at least two labels (letters, digits, hyphens; no wildcard)")
     elif kind == "header_match":
         if f["header"] not in HEADER_NAMES:

@@ -198,7 +198,7 @@ def validate_batch(proposals, ctx):
                 ctx.existing_rates.add(rate_rule_name(p["fields"]))
                 ctx.wcu_used += RULE_WCU_ESTIMATE["rate"]
             elif p["kind"] in contracts.MODULE_KINDS:
-                ctx.nfw_used += 1
+                ctx.nfw_used += 2 if p["kind"] == "nfw_domain" else 1
             else:
                 ctx.existing_watch.add(str(untrusted.parse_network(p["fields"]["address"])))
         verdicts.append({"proposal_id": pid, "ok": not reasons, "reasons": reasons})

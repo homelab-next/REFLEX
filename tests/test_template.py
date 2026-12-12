@@ -21,7 +21,7 @@ ALLOWED_TYPES = {
     "AWS::WAFv2::WebACL", "AWS::WAFv2::LoggingConfiguration", "AWS::EC2::FlowLog", "AWS::SNS::Topic",
     "AWS::SNS::Subscription", "AWS::SQS::Queue", "AWS::SQS::QueuePolicy", "AWS::Logs::LogGroup",
     "AWS::SNS::TopicPolicy", "AWS::Lambda::Permission", "AWS::CloudWatch::Alarm", "AWS::Events::Rule", "AWS::Serverless::LayerVersion", "AWS::IAM::ManagedPolicy",
-    "AWS::Serverless::Api", "AWS::WAFv2::WebACLAssociation"}   # the last two only behind ApprovalLink (mode B)
+    "AWS::Serverless::Api", "AWS::WAFv2::WebACLAssociation", "AWS::NetworkFirewall::RuleGroup"}   # the last two only behind ApprovalLink (mode B)
 
 ROLES = {k: v for k, v in R.items() if v["Type"] == "AWS::IAM::Role"}
 PEOPLE_ROLES = {"ApproverRole"}         # for people, not for a function
@@ -130,7 +130,8 @@ def test_shadow_group_holds_only_count_rules_and_the_acl_forces_count():
         assert {"NotStatement": {"Statement": {"IPSetReferenceStatement": {"Arn": {"Fn::GetAtt": ["NeverBlockIpSet", "Arn"]}}}}} in rule["Statement"]["AndStatement"]["Statements"]
 
 
-MODULE_ACTIONS = {"NormaliseRole": {"lambda:InvokeFunction"}}      # added when approval mode B is installed (it may invoke the one mint function)
+NFW_ACTIONS = {"network-firewall:DescribeRuleGroup", "network-firewall:UpdateRuleGroup"}
+MODULE_ACTIONS = {"NormaliseRole": {"lambda:InvokeFunction"}, "ApplyRole": NFW_ACTIONS, "KillRole": NFW_ACTIONS}      # added when approval mode B is installed (it may invoke the one mint function)
 
 
 @pytest.mark.parametrize("role", sorted(ROLES))
@@ -202,6 +203,7 @@ def test_apply_role_matches_design_section_8():
         assert o["Effect"] == d["Effect"]
         assert cfn.as_list(o["Action"]) == cfn.as_list(d["Action"]), d["Sid"]
         assert cfn.as_list(o["Resource"]) == cfn.as_list(d["Resource"]), d["Sid"]      # now including the enforce group and the block set
+    assert {"OwnNetworkFirewallGroupsOnly"} <= {s["Sid"] for s in cfn.role_statements(T, "ApplyRole", cfn.params_on(T)) if "Sid" in s}       # tested in test_step23_nfw
     assert seen == {"OwnWafRuleGroupsOnly", "OwnIpSetsOnly", "ReadNeverBlock", "CapacityCheck", "NeverTheCustomersObjects"}
     # beyond the design's JSON, "write access to the snapshot bucket and the ledger table": exactly these
     extras = {s["Sid"] for s in ours.values()} - seen
