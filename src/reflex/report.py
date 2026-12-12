@@ -46,12 +46,17 @@ def weekly(aws, cfg, now):
         data["fast_lane_mode"] = policy["fast_lane"]["mode"]
         parts = []
         for label, n, mw in (("blocks", fs["blocks"], fs["blocks_median_worst"]), ("would-have-blocked", fs["observed"], fs["observed_median_worst"])):
-            data[f"fast_lane_{label.replace('-', '_')}"] = str(n)
+            key = f"fast_lane_{label.replace('-', '_')}"
+            data[key] = str(n)
+            text = label
+            if label == "would-have-blocked":      # triggers and addresses are counted separately: one address can show several kinds
+                data[key + "_addresses"] = str(fs["observed_addresses"])
+                text = "would-have-blocked triggers from %d addresses (%s)" % (fs["observed_addresses"], ", ".join(f"{k} {v}" for k, v in fs["observed_by_kind"].items()) or "none")
             if mw:
-                data[f"fast_lane_{label.replace('-', '_')}_median_s"], data[f"fast_lane_{label.replace('-', '_')}_worst_s"] = str(mw[0]), str(mw[1])
-                parts.append(f"{n} {label}, request to write: median {mw[0]} s, worst {mw[1]} s")
+                data[key + "_median_s"], data[key + "_worst_s"] = str(mw[0]), str(mw[1])
+                parts.append(f"{n} {text}, request to write: median {mw[0]} s, worst {mw[1]} s")
             else:
-                parts.append(f"{n} {label}")
+                parts.append(f"{n} {text}")
         fast_text = " Fast lane (" + policy["fast_lane"]["mode"] + "): " + "; ".join(parts) + "."
     data["model_tokens_this_month"] = str(tokens)
     data["mode"] = policy["mode"]

@@ -1,0 +1,1 @@
+"""A local test lab for REFLEX: a stand-in target and WAF, a scripted harmless attacker, harmless actors, and a runner that feeds the logs through the real handlers. Nothing here reaches a network except loopback."""

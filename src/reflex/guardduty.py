@@ -62,7 +62,7 @@ def parse_finding(body):
         port = port if isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536 else None
         return {"id": fid, "type": typ, "severity": float(sev), "time": when, "instance": inst,
                 "remote_ip": remote, "direction": direction, "port": port}
-    except (KeyError, TypeError, ValueError, AttributeError):
+    except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
         return None
 
 

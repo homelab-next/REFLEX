@@ -1,8 +1,8 @@
 # Deploying REFLEX for a first test, in observe mode, into an account that already runs other things
 
-This is written for someone who does not know AWS well. It tells you what to type, what each step does and how to undo it. **REFLEX has never run in a real account.** That is the reason for this test, and the reason the test is built so that it cannot block anything and touches nothing it did not create, with one exception that is named in section 5 and undone in section 9.
+This was checked against version 0.3.1 (it described 0.1.1 before). It is written for someone who does not know AWS well. It tells you what to type, what each step does and how to undo it. **REFLEX has never run in a real account.** That is the reason for this test, and the reason the test is built so that it cannot block anything and touches nothing it did not create, with one exception that is named in section 5 and undone in section 9.
 
-How long it takes: about an hour to set up, then 7 days of watching (a few minutes a day), then half an hour to remove everything. About what it costs: REFLEX itself is about $20 to $30 a month, so about $5 to $8 for a week; the load balancer in section 5 is about $0.55 to $0.75 a day; WAF's own charges are a few dollars. Call it **$10 to $20 for the week**, on top of what your instance already costs. These are list prices as I know them and they differ by region. Read every figure as "about".
+How long it takes: about an hour to set up, then 7 days of watching (a few minutes a day), then half an hour to remove everything. About what it costs: REFLEX itself is about $20 to $30 a month, so about $5 to $8 for a week; the load balancer in section 5 is about $0.55 to $0.75 a day; WAF's own charges are a few dollars. Call it **$10 to $20 for the week** (a little more with the fast lane of section 7b), on top of what your instance already costs. These are list prices as I know them and they differ by region. Read every figure as "about".
 
 ## 1. Before you deploy anything
 
@@ -75,11 +75,11 @@ wc -l before.txt
 
 ## 2. Get REFLEX and check it
 
-Put the three release files and `SHA256SUMS` in one folder and run `sha256sum -c SHA256SUMS`. Every line must say `OK`. Then unpack the source and read `template.yaml` (it is the only thing that creates anything; the roles section says what each function may do):
+Put the four release files (`reflex-0.3.1-source.tar.gz`, `reflex-0.3.1-lambda.zip`, `reflex-0.3.1-template.yaml` and `SHA256SUMS`) in one folder and run `sha256sum -c SHA256SUMS`. Every line must say `OK`. Then unpack the source and read `template.yaml` (it is the only thing that creates anything; the roles section says what each function may do):
 
 ```
-tar xzf reflex-0.1.1-source.tar.gz
-cd reflex-0.1.1
+tar xzf reflex-0.3.1-source.tar.gz
+cd reflex-0.3.1
 ```
 
 ## 3. Deploy
@@ -273,6 +273,113 @@ aws ssm put-parameter --name "/$PREFIX/policy" --type String --overwrite --value
 **Day 3 and after.** REFLEX considers a visitor "established" once it has been seen on at least 3 earlier days. From day 4 your baseline traffic counts as established, and any counting rule that would have hit it fails its score and is discarded (removed from the shadow group; the ledger keeps the record). That is the scoring working.
 
 **Day 7.** Read the weekly report. Look at what was proposed, shadowed, scored and discarded (`aws dynamodb query ... "discarded"` and `"scored"` the same way as above, with the state changed). Do not change the mode to `enforce` on this test.
+
+## 7b. The fast lane, in observe mode (version 0.3.0 and later)
+
+The fast lane is a second, quick reaction beside the chain above: one decoy hit, a honeytoken or a High GuardDuty finding, and it would block one address within seconds. **In `observe` it blocks nothing.** It writes one ledger row per address, trigger kind and hour that says "would have blocked 203.0.113.9/32 (decoy), 4.2 seconds after the request", which is the first real measurement of REFLEX's own reaction time (`docs/timing.md`, steps 1 to 4; every figure there marked **check** is still an estimate). Do this only after sections 3 to 7 work.
+
+**What changes in the account.** `FastLane=true` creates the `$PREFIX-fast` function, a CloudWatch Logs group `aws-waf-logs-$PREFIX-fast`, two subscription filters on it and a Firehose stream that keeps the slow lane's log bucket fed. A web ACL has **one** logging destination, so the test web ACL now logs to that group instead of straight to S3; this is a change of the stack's own web ACL only. Extra cost: CloudWatch Logs and Firehose charges per gigabyte (about $0.53 per GB against about $0.25 for the S3 route, **check**): nothing at test volumes. Deploy with the strong credentials again, then put them away:
+
+```
+sam deploy --stack-name "$STACK" --resolve-s3 --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND \
+  --parameter-overrides Prefix="$PREFIX" Scope=REGIONAL CreateTestWebAcl=true UseGuardDuty=false AlertEmail="$ALERT_EMAIL" TestVpcId="$VPC_ID" FastLane=true
+```
+
+Then switch the lane on in observe mode, with a decoy and one honeytoken of your own (a path nothing on your site uses; pick your own, not this one):
+
+```
+cat > policy.json <<'JSON'
+{"version": 1, "mode": "observe", "model": "off",
+ "decoy_paths": {"confirmed": ["/.env"]},
+ "fast_lane": {"mode": "observe", "honeytokens": [{"path": "/internal/ledger-7f3a"}]}}
+JSON
+aws ssm put-parameter --name "/$PREFIX/policy" --type String --overwrite --value file://policy.json
+```
+
+**Wait for the standing rules.** The labels the lane listens for come from Count rules the apply stage writes (within 15 minutes, at the `:05` run). A decoy request sent before they exist is seen only by the slow lane. Check they exist:
+
+```
+aws wafv2 get-rule-group --scope REGIONAL --name "$PREFIX-shadow" --id "$(aws wafv2 list-rule-groups --scope REGIONAL --query "RuleGroups[?Name=='$PREFIX-shadow'].Id" --output text)" --query 'RuleGroup.Rules[].Name' --output text
+```
+
+You should see `reflex-decoy-...` and `reflex-honey-...` names. Then, from the machine whose address you allowed in section 5.2 (and **not** one on your never-block list, or the lane will rightly refuse it), ask for the decoy once:
+
+```
+curl -s -o /dev/null -w '%{http_code}\n' "http://$ALB_DNS/.env"
+```
+
+Within seconds, read the ledger for `fast_observed` rows, and the function's own log:
+
+```
+aws dynamodb query --table-name "$PREFIX-ledger" --index-name state-index \
+  --key-condition-expression 'gsi_state = :s' --expression-attribute-values '{":s":{"S":"fast_observed"}}' --query 'Items[].[pk.S,detail.S]' --output text
+aws logs tail "/aws/lambda/$PREFIX-fast" --since 10m
+```
+
+What to expect: one row, "would have blocked YOUR-ADDRESS/32 (decoy), N seconds after the request" with N roughly 2 to 15. One row is written per address, trigger kind (decoy, honeytoken, GuardDuty) and hour, so at most three per address and hour: a second request of the same kind in the same hour adds nothing (that is what bounds a flood), and a different kind from the same address adds its own row (version 0.3.0 wrote one row per address per hour, which hid the second kind; the lab found it). If no row appears, check in this order: the standing rules exist; the web ACL logs to the `aws-waf-logs-$PREFIX-fast` group (`aws wafv2 get-logging-configuration --resource-arn "$ACL_ARN"`); the group receives records (`aws logs describe-log-streams --log-group-name aws-waf-logs-$PREFIX-fast`); the subscription filter's pattern matches the label names WAF really wrote (the "check" in design section 19); and `fast_lane.mode` is `observe`. Repeat from a few addresses over a day and read the median and worst in the weekly report. Do **not** set `enforce` on this test.
+
+To switch the lane off again, set `"fast_lane": {"mode": "off"}` (or remove the section); `FastLane=true` can stay deployed, and section 9 removes it with the stack.
+
+## 7c. Collect a small, redacted sample of real log lines, to compare with REFLEX's fixtures
+
+Everything REFLEX has been tested on is invented: the sample logs in `tests/fixtures/` were written from AWS's documentation. The most valuable thing the first test can give back is a few **real** lines, so the parsers and fixtures can be checked against what AWS really writes. Collect a handful (10 to 30 lines of each kind is plenty), redact them, and compare. Do not send or publish a real line before you have read the redacted file yourself.
+
+```
+mkdir -p ~/reflex-test/sample && cd ~/reflex-test/sample
+# WAF log files (S3 route) or the Firehose-fed copy: take the two newest objects of each kind
+for KIND in WAFLogs vpcflowlogs; do
+  for K in $(aws s3api list-objects-v2 --bucket "aws-waf-logs-$PREFIX-$ACCOUNT" --prefix "AWSLogs/$ACCOUNT/$KIND/" --query 'sort_by(Contents,&LastModified)[-2:].Key' --output text); do
+    aws s3 cp "s3://aws-waf-logs-$PREFIX-$ACCOUNT/$K" - | gunzip -c | head -30 >> "raw-$KIND.txt"
+  done
+done
+# if the ALB has access logging switched on to a bucket of yours, add the same for elasticloadbalancing/ (optional)
+```
+
+Redact with a small script, which keeps every field **name** and the shape of every value, and replaces what identifies you: public addresses become documentation addresses (the same address always becomes the same replacement), your account id becomes `111122223333`, the ALB, web ACL and instance names and host names become invented ones, and the User-Agent and the query string are cut to their first 12 characters.
+
+```
+export ACCOUNT
+python3 - <<'PY'
+import ipaddress, re, itertools, os
+acct = os.environ["ACCOUNT"]
+seen, pool = {}, itertools.cycle(f"203.0.113.{i}" for i in range(1, 250))
+def ip(m):
+    s = m.group(0)
+    try:
+        a = ipaddress.ip_address(s)
+    except ValueError:
+        return s
+    if a.is_private:
+        return s                      # keep private addresses: their shape matters, and they are not yours alone
+    return seen.setdefault(s, next(pool))
+for kind in ("WAFLogs", "vpcflowlogs"):
+    t = open(f"raw-{kind}.txt").read().replace(acct, "111122223333")
+    t = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", ip, t)
+    t = re.sub(r"(i|eni|vpc|sg|subnet)-[0-9a-f]{8,17}", lambda m: m.group(1) + "-0123456789abcdef0", t)
+    t = re.sub(r'("(?:Host|host)","value":")[^"]*', r"\1www.example.com", t)
+    open(f"redacted-{kind}.txt", "w").write(t)
+PY
+```
+
+Read both `redacted-*.txt` files with your own eyes. Look for anything that still names you: a host name in a header (cookies and authorization headers are **not** logged by WAF unless you configured it, but check), a path with a customer id in it, a query string with a token. Delete those lines. Then compare with REFLEX's own reading of them (run from the unpacked source folder; this only reads the files and prints counts):
+
+```
+PYTHONPATH=src python3 - <<'PY'
+import json, collections
+from reflex.waf_summary import parse_waf_line
+from reflex.flow import parse_flow_lines
+w = open("sample/redacted-WAFLogs.txt").read().splitlines()
+ok = [parse_waf_line(l) for l in w]
+print("WAF lines", len(w), "parsed", sum(1 for r in ok if r), "unparsed", sum(1 for r in ok if not r))
+keys = collections.Counter(k for l in w for k in json.loads(l) if l.startswith("{"))
+print("WAF top-level fields seen:", sorted(keys))
+f = open("sample/redacted-vpcflowlogs.txt").read().splitlines()
+good = [r for r in parse_flow_lines(f) if r]
+print("flow lines", len(f), "parsed", len(good))
+PY
+```
+
+Compare the printed field list with the top-level fields in `tests/fixtures/waf_decoy_probe.jsonl` (`python3 -c "import json;print(sorted(json.loads(open('tests/fixtures/waf_decoy_probe.jsonl').readline())))"`) and the flow header with `docs/design.md` section 3. **Every difference is the result you came for**: a field with a different name or shape, a `labels` entry that does not look like `awswaf:ACCOUNT:rulegroup:GROUP:reflex:decoy`, a record the parser refuses. Write the differences down (the field, what the fixture has, what AWS wrote) and keep the redacted files: the fixtures and parsers are corrected from them.
 
 ## 8. How to read the events (the webhook, and the archive without one)
 

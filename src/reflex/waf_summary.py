@@ -14,7 +14,8 @@ DEFAULT_CAPS = {"addresses": 50, "paths": 50, "countries": 20, "user_agents": 20
                 "rules": 20, "decoy_hits": 50, "actors": 20,
                 "tracked_addresses": 5000, "tracked_paths": 20000, "tracked_actors": 500,
                 "actor_sequence": 200, "path_order": 8, "line_bytes": 16384,
-                "address_sequence": 60, "actor_addresses": 10, "login_rows": 50, "login_tracked": 2000}
+                "address_sequence": 60, "actor_addresses": 10, "login_rows": 50, "login_tracked": 2000,
+                "tracked_uas": 5000, "tracked_rules": 2000, "tracked_decoy": 5000}
 
 
 def iso(ms):
@@ -86,7 +87,7 @@ def parse_waf_line(line, max_bytes=16384):
                 "ja4": j4 if isinstance(j4, str) and 0 < len(j4) <= 64 else None,
                 "ja3": j3 if isinstance(j3, str) and 0 < len(j3) <= 64 else None,
                 "browserish": browserish, "oversized": len(line) > max_bytes}
-    except (ValueError, KeyError, TypeError, AttributeError):
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return None
 
 
@@ -207,15 +208,25 @@ def summarise_waf(lines, decoy_paths=(), caps=None, login_paths=()):
         else:
             overflow["paths"] += 1
         countries[r["country"]] += 1
-        if r["ua"]:
-            uas[r["ua"][:80]] += 1
+        if r["ua"]:                                  # every table that a flood could fill with distinct values is bounded (memory is the limit)
+            k = r["ua"][:80]
+            if k in uas or len(uas) < caps["tracked_uas"]:
+                uas[k] += 1
+            else:
+                overflow["user_agents"] += 1
         if r["action"] in ("BLOCK", "COUNT") or r["counted_rules"]:
-            rules[(r["rule"] if r["action"] != "ALLOW" else "", r["action"])] += 1
-            for cr in r["counted_rules"]:
-                rules[(cr, "COUNT")] += 1
+            for k in [(r["rule"] if r["action"] != "ALLOW" else "", r["action"])] + [(cr, "COUNT") for cr in r["counted_rules"]]:
+                if k in rules or len(rules) < caps["tracked_rules"]:
+                    rules[k] += 1
+                else:
+                    overflow["rules"] += 1
         if path in decoys:
-            decoy_hits[(r["ip"], path)] += 1
-            decoy_browser[(r["ip"], path)] += bool(r.get("browserish"))
+            k = (r["ip"], path)
+            if k in decoy_hits or len(decoy_hits) < caps["tracked_decoy"]:
+                decoy_hits[k] += 1
+                decoy_browser[k] += bool(r.get("browserish"))
+            else:
+                overflow["decoy_hits"] += 1
         if path in logins and (len(login_times[(r["ip"], path)]) < 2000 and (len(login_times) <= caps["login_tracked"])):
             login_times[(r["ip"], path)].append(r["ts"])
         key = r["ja4"] or r["ja3"]

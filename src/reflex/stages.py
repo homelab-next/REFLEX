@@ -77,18 +77,21 @@ def summarise_sensors(aws, cfg, since, budget, policy):
 
 
 # ---- 1. summarise ---------------------------------------------------------------
+# The four sources are read one after another inside one function with a 120 s timeout, so their time budgets share it (the lab's memory run
+# measured a flood of 700,000 lines at about 112 s of CPU on a 512 MB function when each source had its own 90 s): 45 + 15 + 20 + 20 = 100 s.
+SUMMARISE_SECONDS = {"waf": 45.0, "flow": 15.0, "access": 20.0, "sensor": 20.0}
 def summarise(aws, cfg, now):
     policy = get_policy(aws, cfg)
     since = _dt(now) - timedelta(minutes=cfg.window_minutes)
     decoys = sorted(set(policy["decoy_paths"]["suggested"]) | set(policy["decoy_paths"]["confirmed"]))
-    wb, fb = logread.Budget(), logread.Budget()
+    wb, fb = logread.Budget(max_seconds=SUMMARISE_SECONDS["waf"]), logread.Budget(max_seconds=SUMMARISE_SECONDS["flow"])
     waf = summarise_waf(_read_lines(aws, cfg, since, "/WAFLogs/", budget=wb), decoys, login_paths=policy["login_paths"])
     flow = summarise_flow(_read_lines(aws, cfg, since, "/vpcflowlogs/", budget=fb), policy, now)
-    ab, access_requests = logread.Budget(), 0
+    ab, access_requests = logread.Budget(max_seconds=SUMMARISE_SECONDS["access"]), 0
     if policy["access"]["enabled"]:
         waf["access"] = summarise_access_logs(aws, cfg, since, ab, policy)           # the join: one summary holds both views of the same requests
         access_requests = waf["access"]["totals"]["requests"]
-    sb, sensor_rows = logread.Budget(), 0
+    sb, sensor_rows = logread.Budget(max_seconds=SUMMARISE_SECONDS["sensor"]), 0
     if policy["sensors"]["enabled"]:
         ssum = summarise_sensors(aws, cfg, since, sb, policy)
         aws.put_object(cfg.work_bucket, f"summaries/sensor/{now}.json", json.dumps(ssum))
@@ -302,12 +305,13 @@ def validate(aws, cfg, now):
 
 
 # ---- 5. score: replay new proposals, then score shadow rules ----------------------------------
-MAX_RECORDS = 150000          # about 150 MB of parsed records at most
+MAX_RECORDS = 150000          # parsed records kept in memory: a record whose fields are all padded to their limits is about 3.5 KB
+SCORE_BYTES = 120 * 1024 * 1024   # so the byte budget is the tight one (the lab: 410 MB peak on padded lines with the default 300 MB, 20% headroom under 512 MB)
 
 
 def _records(aws, cfg, now):
     since = _dt(now) - timedelta(hours=cfg.lookback_hours)
-    b = logread.Budget(max_lines=MAX_RECORDS)             # parsed records are kept in memory, so the line budget is the tight one
+    b = logread.Budget(max_bytes=SCORE_BYTES, max_lines=MAX_RECORDS)       # parsed records are kept in memory, so these are the tight budgets
     recs = [parse_waf_line(x) for x in _read_lines(aws, cfg, since, "/WAFLogs/", cfg.max_log_objects, b)]
     ev_ = logread.budget_event(b, "scoring stage", now)
     if ev_:

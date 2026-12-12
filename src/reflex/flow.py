@@ -97,20 +97,20 @@ def summarise_flow(lines, policy, now_iso=None):
             if dp is not None:
                 listening.add((d["interface-id"], dp))          # something here accepted a connection on this port
         elif len(candidates) < MAX_CANDIDATES:
-            candidates.append(d)
+            if is_outbound_open(d):              # whether it is a reply from a port seen listening is decided below, when all the records have been read
+                candidates.append((d["interface-id"], d["srcport"], d["srcaddr"], d["dstaddr"], source_id(d), d["dstport"], d["start"]))   # only what is needed: a flood must not hold whole records
         else:
             overflow += 1
-    for d in candidates:
-        src, dst = parse_ip(d["srcaddr"]), parse_ip(d["dstaddr"])
-        sid = source_id(d)
-        if not (src and dst and sid) or not is_outbound_open(d, listening=listening):
+    for iface, sport, srcaddr, dstaddr, sid, dport, start_raw in candidates:
+        src, dst = parse_ip(srcaddr), parse_ip(dstaddr)
+        if not (src and dst and sid) or (iface, int(sport)) in listening:
             continue
         if not is_special_address(src):          # the machine inside has a private address
             continue
         if exclude_private and is_special_address(dst):
             continue
-        port = int(d["dstport"])
-        start = _int(d["start"], 0, 4102444800)
+        port = int(dport)
+        start = _int(start_raw, 0, 4102444800)
         if start is None:
             continue
         key = (sid, dst, port)
