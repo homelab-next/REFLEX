@@ -37,6 +37,29 @@ def matches(proposal, rec):
     return False
 
 
+def rate_hits(proposal, recs):
+    """Requests a rate-based rule would have matched: those past the limit, per key, per window.
+    The key is the address, or the TLS fingerprint the rule counts by."""
+    f = proposal["fields"]
+    win = f["window_s"] * 1000
+    counts, hit = {}, []
+    for r in sorted((x for x in recs if x["uri"].startswith(f["path_prefix"])), key=lambda x: x["ts"]):
+        key = r["ip"] if f["count_by"] == "address" else r["ja4" if f["count_by"] == "ja4_path" else "ja3"]
+        if key is None:
+            continue
+        k = (key, r["ts"] // win)
+        counts[k] = counts.get(k, 0) + 1
+        if counts[k] > f["limit"]:
+            hit.append(r)
+    return hit
+
+
+def rule_hits(proposal, recs):
+    if proposal["kind"] == "rate_limit":
+        return rate_hits(proposal, recs)
+    return [r for r in recs if matches(proposal, r)]
+
+
 def _under(path, prefixes):
     return any(path == q or path.startswith(q.rstrip("/") + "/") for q in prefixes)
 
@@ -49,7 +72,7 @@ def evaluate(proposal, records, policy, require_matches=True, since_ms=None):
     est = established_clients(all_recs, policy["scoring"]["established_days"])
     recs = [r for r in all_recs if since_ms is None or r["ts"] >= since_ms]
     sc = policy["scoring"]
-    hit = [r for r in recs if matches(proposal, r)]
+    hit = rule_hits(proposal, recs)
     clients = {r["ip"] for r in recs}
     hit_clients = {r["ip"] for r in hit}
     est_hits = [r for r in hit if r["ip"] in est]

@@ -11,7 +11,8 @@ OCSF_VERSION = "1.3.0"       # pinned; class numbers and field names are marked 
 SEVERITY = {"unknown": 0, "info": 1, "low": 2, "medium": 3, "high": 4, "critical": 5, "fatal": 6}
 CLASSES = {"detection_finding": (2004, "Detection Finding", 2, "Findings"),
            "entity_management": (3004, "Entity Management", 3, "Identity & Access Management")}
-HEURISTIC_SEVERITY = {"decoy_hit": "medium", "probing": "medium", "loud_address": "low"}
+HEURISTIC_SEVERITY = {"decoy_hit": "medium", "probing": "medium", "loud_address": "low",
+                      "path_mutation": "medium", "rotating_actor": "medium"}
 STATE_ACTIVITY = {"shadow": (1, "Create"), "scored": (3, "Update"), "discarded": (4, "Delete"),
                   "validated": (3, "Update"), "rejected": (99, "Other"),
                   "drift_stopped": (99, "Other"), "apply_failed": (99, "Other")}
@@ -32,7 +33,11 @@ def render_rule(p):
         return f'COUNT requests whose URI path is exactly "{clean_text(f["path"], 200)}" (never blocks; excludes the never-block set)'
     if p["kind"] == "watch_address":
         return f'WATCH (count only) requests from {clean_text(f["address"], 50)} (never blocks; excludes the never-block set)'
-    return f'{clean_text(p["kind"], 40)} (not buildable in this slice)'
+    if p["kind"] == "rate_limit":
+        return (f'COUNT clients that send more than {int(f["limit"])} requests per {int(f["window_s"])} s to paths starting with '
+                f'"{clean_text(f["path_prefix"], 200)}", counted by {clean_text(f["count_by"], 20)} '
+                "(never blocks; excludes the never-block set)")
+    return f'{clean_text(p["kind"], 40)} (not buildable)'
 
 
 def _reason_by(p):

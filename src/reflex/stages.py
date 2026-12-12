@@ -9,6 +9,7 @@ from . import apply as apply_mod
 from . import events as ev
 from . import first_seen as fs
 from . import heuristics, validate as val
+from . import rulebuilder as rb
 from .aws_io import Aws
 from .config import Config
 from .contracts import check_proposal, load_policy
@@ -95,6 +96,9 @@ def validate(aws, cfg, now):
     shadow = aws.query_state(cfg.ledger_table, "shadow", limit=500)
     existing_decoys = {r["proposal"]["fields"]["path"] for r in shadow if r.get("kind") == "decoy_path"}
     existing_watch = {r["proposal"]["fields"]["address"] for r in shadow if r.get("kind") == "watch_address"}
+    existing_rates = {rb.rate_rule_name(r["proposal"]["fields"]) for r in shadow if r.get("kind") == "rate_limit"}
+    wcu = (rb.RULE_WCU_ESTIMATE["watch"] + rb.RULE_WCU_ESTIMATE["decoy"] * len(existing_decoys)
+           + rb.RULE_WCU_ESTIMATE["rate"] * len(existing_rates))
     summaries, ok = {}, 0
     for row in rows:
         p = row["proposal"]
@@ -106,7 +110,7 @@ def validate(aws, cfg, now):
             continue
         ctx = val.Context(policy=policy, summary=summaries[key], never_block=list(never["Addresses"]),
                           existing_decoys=set(existing_decoys), existing_watch=set(existing_watch),
-                          wcu_used=4 + 5 * len(existing_decoys), wcu_capacity=cfg.shadow_capacity)
+                          existing_rates=set(existing_rates), wcu_used=wcu, wcu_capacity=cfg.shadow_capacity)
         verdict = val.validate_batch([p], ctx)[0]
         if verdict["ok"]:
             _write_state(aws, cfg, row, "validated", now, "validate", "passed validation")

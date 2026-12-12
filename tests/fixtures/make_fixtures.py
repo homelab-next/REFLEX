@@ -165,3 +165,32 @@ after.append(rec(T0 + 1950000, "203.0.113.50", "/.env", ua="curl/8.5.0", country
 for i in range(30):
     after.append(rec(T0 + 1800000 + i * 3000, "203.0.113.70", "/search", args="q=%d" % i, ua="python-requests/2.32", country="CN"))
 write("waf_after_shadow.jsonl", after)
+
+# ---- step 10: an automated, model-driven attacker -----------------------------------
+# One TLS fingerprint on 12 addresses with 12 user-agent strings. Every address walks the same
+# path order, each path a small edit of the one before, in a quick run with jittered gaps (a
+# word list is regular; this is not). One address also touches a decoy. The second file is the
+# same traffic with the rotation removed (one address, one user agent): "rotating actor" must stay silent.
+ORDER = ["/api/v1/users/1", "/api/v1/users/2", "/api/v1/users/3", "/api/v2/users/3", "/api/v2/users/4",
+         "/api/v2/users/5", "/api/v2/admin/5", "/api/v2/admin/6", "/api/v2/admin/7", "/api/v2/admin/8"]
+FPA = "t13d1717h2_5b57614c22b0_f2748d6cd58d"
+JA3A = "e7d705a3286e19ea42f587b344ee6865"
+
+
+def attacker(rotate):
+    r2 = random.Random(11)
+    out = honest(T0, 900000, 20)
+    for k in range(12):
+        t = T0 + 100000 + k * 30000
+        ip = "203.0.113.%d" % (130 + k) if rotate else "203.0.113.130"
+        ua = "Bot/%d.0" % k if rotate else "Bot/0.0"
+        for j, path in enumerate(ORDER):
+            t += r2.randint(300, 1200)
+            out.append(rec(t, ip, path, ua=ua, args="v=%d" % j, country="DE", ja4=FPA, ja3=JA3A))
+    out.append(rec(T0 + 500000, "203.0.113.135" if rotate else "203.0.113.130", "/.env", ua="Bot/5.0" if rotate else "Bot/0.0",
+                   country="DE", ja4=FPA, ja3=JA3A))
+    return out
+
+
+write("waf_automated_attacker.jsonl", attacker(True))
+write("waf_attacker_norotation.jsonl", attacker(False))

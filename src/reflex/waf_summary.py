@@ -12,7 +12,8 @@ from .untrusted import clean_text, parse_ip
 DEFAULT_CAPS = {"addresses": 50, "paths": 50, "countries": 20, "user_agents": 20,
                 "rules": 20, "decoy_hits": 50, "actors": 20,
                 "tracked_addresses": 5000, "tracked_paths": 20000, "tracked_actors": 500,
-                "actor_sequence": 200, "path_order": 8, "line_bytes": 16384}
+                "actor_sequence": 200, "path_order": 8, "line_bytes": 16384,
+                "address_sequence": 60, "actor_addresses": 10}
 
 
 def iso(ms):
@@ -68,6 +69,48 @@ def _mutation(seq):
     return round(mutated / pairs, 3) if pairs else 0.0
 
 
+def _path_overlap(by_ip):
+    """How alike the path sets of the actor's addresses are: the mean Jaccard of each
+    address's set with the set of paths that at least half of the addresses asked for."""
+    sets = [p for p in by_ip.values() if p]
+    if len(sets) < 2:
+        return 0.0
+    count = Counter(p for s in sets for p in s)
+    common = {p for p, n in count.items() if n * 2 >= len(sets)}
+    if not common:
+        return 0.0
+    return round(statistics.fmean(len(s & common) / len(s | common) for s in sets), 3)
+
+
+def _gap_stats(seq):
+    """Gaps between consecutive requests (ms): median, minimum and the coefficient of
+    variation. A word-list scanner is regular (low variation); a feedback-driven one is not."""
+    gaps = [b[0] - a[0] for a, b in zip(seq, seq[1:])]
+    if not gaps:
+        return {"median_gap_ms": None, "min_gap_ms": None, "gap_cv": 0.0}
+    mean = statistics.fmean(gaps)
+    cv = round(statistics.pstdev(gaps) / mean, 3) if mean > 0 else 0.0
+    return {"median_gap_ms": int(statistics.median(gaps)), "min_gap_ms": min(gaps), "gap_cv": cv}
+
+
+def common_dir(paths, share=0.8):
+    """The leading whole path segments that at least `share` of the paths agree on, or ''.
+    A stray decoy request in a long run does not hide the prefix the run shares. Fixed code on
+    cleaned strings; the result is data and VALIDATE checks it again."""
+    segs = [p.split("?", 1)[0].split("/")[1:] for p in paths if isinstance(p, str) and p.startswith("/")]
+    common, depth = [], 0
+    while segs:
+        top, n = Counter(x[depth] for x in segs if len(x) > depth and x[depth]).most_common(1)[0] if any(
+            len(x) > depth and x[depth] for x in segs) else (None, 0)
+        if top is None or n < share * len(segs):
+            break
+        common.append(top)
+        segs = [x for x in segs if len(x) > depth and x[depth] == top]
+        depth += 1
+    out = "/" + "/".join(common) if common else ""
+    return clean_text(out, 120) if len(out) > 1 else ""
+
+
 def summarise_waf(lines, decoy_paths=(), caps=None):
     caps = dict(DEFAULT_CAPS, **(caps or {}))
     decoys = set(decoy_paths)
@@ -97,7 +140,7 @@ def summarise_waf(lines, decoy_paths=(), caps=None):
                 a = None
             else:
                 a = addr[r["ip"]] = {"requests": 0, "paths": set(), "countries": Counter(),
-                                     "actions": Counter(), "first": r["ts"], "last": r["ts"]}
+                                     "actions": Counter(), "first": r["ts"], "last": r["ts"], "seq": []}
         if a is not None:
             a["requests"] += 1
             a["first"], a["last"] = min(a["first"], r["ts"]), max(a["last"], r["ts"])
@@ -105,6 +148,8 @@ def summarise_waf(lines, decoy_paths=(), caps=None):
             a["actions"][r["action"]] += 1
             if len(a["paths"]) < 500:
                 a["paths"].add(path)
+            if len(a["seq"]) < caps["address_sequence"]:
+                a["seq"].append((r["ts"], (path + "?" + r["args"])[:200]))
         if path in path_count or len(path_count) < caps["tracked_paths"]:
             path_count[path] += 1
             if len(path_clients[path]) < 2 or r["ip"] in path_clients[path]:
@@ -124,12 +169,14 @@ def summarise_waf(lines, decoy_paths=(), caps=None):
         if key:
             ac = actors.get(key)
             if ac is None and len(actors) < caps["tracked_actors"]:
-                ac = actors[key] = {"type": "ja4" if r["ja4"] else "ja3", "ips": set(), "uas": set(),
-                                    "requests": 0, "seq": []}
+                ac = actors[key] = {"type": "ja4" if r["ja4"] else "ja3", "ips": Counter(), "uas": set(),
+                                    "requests": 0, "seq": [], "by_ip": {}}
             if ac is not None:
                 ac["requests"] += 1
-                if len(ac["ips"]) < 1000:
-                    ac["ips"].add(r["ip"])
+                if len(ac["ips"]) < 1000 or r["ip"] in ac["ips"]:
+                    ac["ips"][r["ip"]] += 1
+                    if len(ac["by_ip"].setdefault(r["ip"], set())) < 20:
+                        ac["by_ip"][r["ip"]].add(path)
                 if len(ac["uas"]) < 1000:
                     ac["uas"].add(r["ua"][:80])
                 if len(ac["seq"]) < caps["actor_sequence"]:
@@ -139,7 +186,10 @@ def summarise_waf(lines, decoy_paths=(), caps=None):
 
     addr_rows = []
     for ip, a in sorted(addr.items(), key=lambda kv: (-kv[1]["requests"], kv[0]))[:caps["addresses"]]:
+        seq = sorted(a["seq"])
         addr_rows.append({
+            **_gap_stats(seq), "mutation_score": _mutation(seq), "distinct_requests": len({q for _, q in seq}),
+            "top_prefix": common_dir(a["paths"]) if len(a["paths"]) > 1 else "",
             "ip": ip, "requests": a["requests"], "distinct_paths": len(a["paths"]),
             "unique_paths": sum(1 for p in a["paths"] if path_clients.get(p) == {ip}),
             "countries": [c for c, _ in a["countries"].most_common(3)],
@@ -150,7 +200,6 @@ def summarise_waf(lines, decoy_paths=(), caps=None):
     actor_rows = []
     for key, ac in sorted(actors.items(), key=lambda kv: (-kv[1]["requests"], kv[0]))[:caps["actors"]]:
         seq = sorted(ac["seq"])
-        gaps = [b[0] - a[0] for a, b in zip(seq, seq[1:])]
         order = []
         for _, p in seq:
             base = p.split("?", 1)[0]
@@ -162,9 +211,11 @@ def summarise_waf(lines, decoy_paths=(), caps=None):
             "key": clean_text(key, 64), "key_type": ac["type"], "addresses": len(ac["ips"]),
             "user_agents": len(ac["uas"]), "requests": ac["requests"],
             "path_order": [clean_text(p, 120) for p in order],
-            "mutation_score": _mutation(seq),
-            "median_gap_ms": int(statistics.median(gaps)) if gaps else None,
-            "min_gap_ms": min(gaps) if gaps else None})
+            "mutation_score": _mutation(seq), **_gap_stats(seq),
+            "distinct_requests": len({q for _, q in seq}),
+            "top_prefix": common_dir([p for _, p in seq]),
+            "address_list": [ip for ip, _ in sorted(ac["ips"].items(), key=lambda kv: (-kv[1], kv[0]))[:caps["actor_addresses"]]],
+            "path_overlap": _path_overlap(ac["by_ip"])})
     rule_rows = [{"rule": clean_text(r, 80), "action": act, "requests": n}
                  for (r, act), n in sorted(rules.items(), key=lambda kv: (-kv[1], kv[0]))
                  if r][:caps["rules"]]

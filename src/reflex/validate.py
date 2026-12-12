@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass, field
 
 from . import contracts, untrusted
-from .rulebuilder import RULE_WCU_ESTIMATE
+from .rulebuilder import MIN_RATE_LIMIT, RULE_WCU_ESTIMATE, rate_rule_name
 from .scoring import established_clients
 
 PATH_RE = re.compile(r"^/[\x21-\x7e]{1,199}$")
@@ -19,6 +19,7 @@ class Context:
     stored_records: list = None                           # parsed records for the decoy pre-check
     existing_decoys: set = field(default_factory=set)
     existing_watch: set = field(default_factory=set)
+    existing_rates: set = field(default_factory=set)       # names of rate rules already in the shadow group
     wcu_used: int = 0
     wcu_capacity: int = 100
 
@@ -71,6 +72,25 @@ def precheck_decoy(path, records, policy):
     return None
 
 
+def _evidence_for_rate(f, p, ctx):
+    """The actor or address row named in the evidence must exist in the summary, at or above the
+    floor, and its own path prefix must be the one proposed. A fingerprint limit needs an actor row
+    of the same fingerprint type."""
+    floor = ctx.policy["thresholds"]["evidence_floor_requests"]
+    s = ctx.summary
+    for r in p["evidence"]:
+        if r["table"] == "actors":
+            for a in s["actors"]:
+                if a["key"] == r["key"] and a["requests"] >= floor and a.get("top_prefix") == f["path_prefix"]:
+                    if f["count_by"] == "address" or f["count_by"] == a["key_type"] + "_path":
+                        return True
+        elif r["table"] == "addresses" and f["count_by"] == "address":
+            for a in s["addresses"]:
+                if a["ip"] == r["key"] and a["requests"] >= floor and a.get("top_prefix") == f["path_prefix"]:
+                    return True
+    return False
+
+
 def validate_one(p, ctx):
     errs = contracts.check_proposal(p)
     if errs:
@@ -90,6 +110,21 @@ def validate_one(p, ctx):
                 v.append("already in the watch set")
             elif len(ctx.existing_watch) >= ctx.policy["caps"]["watch_addresses_total"]:
                 v.append("cap: watch set is full")
+    elif p["kind"] == "rate_limit":
+        pol = ctx.policy
+        if not PATH_RE.match(f["path_prefix"]) or f["path_prefix"] == "/":
+            v.append("path prefix must be printable, without spaces, and not the root")
+        if f["limit"] < MIN_RATE_LIMIT:
+            v.append(f"limit is below the lowest the firewall accepts ({MIN_RATE_LIMIT})")
+        if not _evidence_for_rate(f, p, ctx):
+            v.append("evidence check: no actor or address in the summary matches this prefix and key")
+        name = rate_rule_name(f) if not v else None
+        if name in ctx.existing_rates:
+            v.append("already in the shadow group")
+        elif len(ctx.existing_rates) >= pol["caps"]["shadow_rate_rules_total"]:
+            v.append("cap: shadow rate rules are at the limit")
+        if ctx.wcu_used + RULE_WCU_ESTIMATE["rate"] > ctx.wcu_capacity:
+            v.append("capacity: the rule group has no room (estimate)")
     elif p["kind"] == "decoy_path":
         path = f["path"]
         pol = ctx.policy
@@ -131,6 +166,9 @@ def validate_batch(proposals, ctx):
             if p["kind"] == "decoy_path":
                 ctx.existing_decoys.add(p["fields"]["path"])
                 ctx.wcu_used += RULE_WCU_ESTIMATE["decoy"]
+            elif p["kind"] == "rate_limit":
+                ctx.existing_rates.add(rate_rule_name(p["fields"]))
+                ctx.wcu_used += RULE_WCU_ESTIMATE["rate"]
             else:
                 ctx.existing_watch.add(str(untrusted.parse_network(p["fields"]["address"])))
         verdicts.append({"proposal_id": pid, "ok": not reasons, "reasons": reasons})

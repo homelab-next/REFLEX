@@ -63,7 +63,66 @@ def decoy_hit(summary, policy, now):
     return out
 
 
-HEURISTICS = (decoy_hit, loud_address, probing)
+def _fast_mutation(row, t):
+    """A fast, irregular run of requests that are each a small edit of the one before."""
+    return (row["requests"] >= t["mutation_min_requests"] and row["mutation_score"] >= t["mutation_min_score"]
+            and row["gap_cv"] >= t["mutation_min_gap_cv"] and row["median_gap_ms"] is not None
+            and row["median_gap_ms"] <= t["mutation_max_median_gap_ms"]
+            and row["distinct_requests"] >= t["mutation_min_requests"])
+
+
+def _rate(prefix, count_by, t):
+    return {"path_prefix": prefix, "limit": t["rate_limit_requests"], "window_s": t["rate_limit_window_s"],
+            "count_by": count_by}
+
+
+def path_mutation(summary, policy, now):
+    """Probing by feedback: each request a small edit of the last, quicker than a person, less
+    regular than a word list. Proposes the address for the watch set and a rate limit on the path
+    prefix the run shares. The summary has no answer codes, so this is the WAF-only version."""
+    t = policy["thresholds"]
+    out = []
+    for a in summary["addresses"]:
+        if _fast_mutation(a, t):
+            ev = [{"table": "addresses", "key": a["ip"]}]
+            out.append(make("watch_address", {"address": _host(a["ip"])},
+                            f"This address sent {a['requests']} requests, each a small edit of the one before, "
+                            f"at a median gap of {a['median_gap_ms']} ms (path mutation).", "path_mutation", ev, now))
+            if a.get("top_prefix"):
+                out.append(make("rate_limit", _rate(a["top_prefix"], "address", t),
+                                "Requests under one path prefix are being mutated quickly; limit them per address.",
+                                "path_mutation", ev, now))
+    for a in summary["actors"]:
+        if _fast_mutation(a, t):
+            for ip in a.get("address_list", []):
+                out.append(make("watch_address", {"address": _host(ip)},
+                                f"This address belongs to a client fingerprint that made {a['requests']} quick, mutated requests.",
+                                "path_mutation", [{"table": "addresses", "key": ip}, {"table": "actors", "key": a["key"]}], now))
+            if a.get("top_prefix"):
+                out.append(make("rate_limit", _rate(a["top_prefix"], "address", t),
+                                "Requests under one path prefix are being mutated quickly; limit them per address.",
+                                "path_mutation", [{"table": "actors", "key": a["key"]}], now))
+    return out
+
+
+def rotating_actor(summary, policy, now):
+    """One TLS fingerprint with the same path order from many addresses and many user-agent
+    strings. Proposes a rate limit counted by the fingerprint and scoped to a path prefix, never
+    a block on the fingerprint; it always waits for a person (a fingerprint is not an identity)."""
+    t = policy["thresholds"]
+    out = []
+    for a in summary["actors"]:
+        if (a["addresses"] >= t["rotation_min_addresses"] and a["user_agents"] >= t["rotation_min_user_agents"]
+                and a["requests"] >= t["rotation_min_requests"] and a.get("path_overlap", 0) >= t["rotation_min_path_overlap"]
+                and a.get("top_prefix")):
+            out.append(make("rate_limit", _rate(a["top_prefix"], a["key_type"] + "_path", t),
+                            f"One client fingerprint used {a['addresses']} addresses and {a['user_agents']} user-agent strings "
+                            "for the same paths (rotating actor); limit it by fingerprint, not by address.",
+                            "rotating_actor", [{"table": "actors", "key": a["key"]}], now))
+    return out
+
+
+HEURISTICS = (decoy_hit, loud_address, probing, path_mutation, rotating_actor)
 
 
 def propose(summary, policy, now):

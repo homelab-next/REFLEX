@@ -8,13 +8,14 @@ from .untrusted import clean_text, parse_network
 
 # ---- proposal -------------------------------------------------------------
 KINDS = ("watch_address", "rate_limit", "decoy_path", "path_match", "header_match")
-SLICE_KINDS = ("watch_address", "decoy_path")   # the only kinds the first slice builds
+SLICE_KINDS = ("watch_address", "decoy_path", "rate_limit")   # the kinds the product builds so far
 HEADER_NAMES = ("user-agent", "referer", "x-forwarded-for", "host", "origin")
 SOURCE_TYPES = ("heuristic", "model")
 EVIDENCE_TABLES = ("addresses", "paths", "decoy_hits", "actors")
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{6,63}$")
 TS_RE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$")
 MAX_REASON = 240
+COUNT_BY = ("address", "ja4_path", "ja3_path")     # the last two: a TLS fingerprint, scoped to a path prefix
 
 
 def _field_errors(kind, f):
@@ -45,8 +46,8 @@ def _field_errors(kind, f):
             e.append("limit must be an integer 1..100000")
         if f["window_s"] not in (60, 120, 300, 600):
             e.append("window_s must be 60, 120, 300 or 600")
-        if f["count_by"] not in ("address", "fingerprint_path"):
-            e.append("count_by must be address or fingerprint_path")
+        if f["count_by"] not in COUNT_BY:
+            e.append(f"count_by must be one of {COUNT_BY}")
     elif kind == "path_match":
         if not (isinstance(f["path"], str) and f["path"].startswith("/") and len(f["path"]) <= 200):
             e.append("path must start with / (max 200); no patterns")
@@ -165,8 +166,13 @@ def default_policy():
         "protected_paths": [],
         "decoy_paths": {"suggested": ["/.env", "/backup.zip", "/admin/debug"], "confirmed": []},
         "thresholds": {"loud_address_requests": 300, "probing_distinct_paths": 25,
-                       "evidence_floor_requests": 5},
-        "caps": {"proposals_per_run": 20, "shadow_decoys_total": 20, "watch_addresses_total": 1000},
+                       "evidence_floor_requests": 5,
+                       "mutation_min_requests": 8, "mutation_min_score": 0.6, "mutation_min_gap_cv": 0.15,
+                       "mutation_max_median_gap_ms": 5000,
+                       "rotation_min_addresses": 5, "rotation_min_user_agents": 5, "rotation_min_requests": 20,
+                       "rotation_min_path_overlap": 0.6, "rate_limit_requests": 30, "rate_limit_window_s": 300},
+        "caps": {"proposals_per_run": 20, "shadow_decoys_total": 20, "watch_addresses_total": 1000,
+                 "shadow_rate_rules_total": 10},
         "widest_range_v4_prefix": 32,
         "shadow": {"min_minutes_address": 15, "min_hours_pattern": 24, "min_matches": 1},
         "scoring": {"established_days": 3, "pattern_established_max_share": 0.001,

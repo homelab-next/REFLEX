@@ -11,7 +11,7 @@ from .names import Names
 
 WATCH_RULE = "reflex-watch-set"
 DECOY_PREFIX = "reflex-decoy-"
-RULE_WCU_ESTIMATE = {"watch": 4, "decoy": 5}      # approximate; WAF's CheckCapacity is the authority (check)
+RULE_WCU_ESTIMATE = {"watch": 4, "decoy": 5, "rate": 10}      # approximate; WAF's CheckCapacity is the authority (check)
 
 
 class RuleBuildError(ValueError):
@@ -50,6 +50,35 @@ def build_decoy_rule(path, never_arn, priority=0):
             "Action": {"Count": {}}, "VisibilityConfig": _vis(name)}
 
 
+RATE_PREFIX = "reflex-rate-"
+MIN_RATE_LIMIT = 10          # WAF's lowest accepted limit as I know it (check)
+FINGERPRINT_KEY = {"ja4_path": "JA4Fingerprint", "ja3_path": "JA3Fingerprint"}
+
+
+def rate_rule_name(f):
+    h = hashlib.sha256(json.dumps([f["path_prefix"], f["count_by"], f["limit"], f["window_s"]]).encode()).hexdigest()
+    return RATE_PREFIX + h[:12]
+
+
+def build_rate_rule(f, never_arn, priority=0):
+    """A rate-based rule: requests under a path prefix, counted per address or per TLS fingerprint
+    (custom aggregation key), exempting the never-block set. Count only."""
+    if f["count_by"] not in ("address", *FINGERPRINT_KEY) or f["limit"] < MIN_RATE_LIMIT:
+        raise RuleBuildError("rate limit fields are out of bounds")
+    scope = {"ByteMatchStatement": {
+        "SearchString": f["path_prefix"].encode("utf-8"), "FieldToMatch": {"UriPath": {}},
+        "TextTransformations": [{"Priority": 0, "Type": "NONE"}], "PositionalConstraint": "STARTS_WITH"}}
+    rate = {"Limit": f["limit"], "EvaluationWindowSec": f["window_s"], "ScopeDownStatement": scope}
+    if f["count_by"] == "address":
+        rate["AggregateKeyType"] = "IP"
+    else:
+        rate["AggregateKeyType"] = "CUSTOM_KEYS"
+        rate["CustomKeys"] = [{FINGERPRINT_KEY[f["count_by"]]: {"FallbackBehavior": "NO_MATCH"}}]
+    name = rate_rule_name(f)
+    return {"Name": name, "Priority": priority, "Statement": _wrap({"RateBasedStatement": rate}, never_arn),
+            "Action": {"Count": {}}, "VisibilityConfig": _vis(name)}
+
+
 def build(proposal, ctx):
     """ctx needs .never_block_arn. Returns ('rule', rule) or ('watch_add', cidr)."""
     k, f = proposal["kind"], proposal["fields"]
@@ -57,6 +86,11 @@ def build(proposal, ctx):
         if f.get("mode") != "count":
             raise RuleBuildError("only counting decoys exist in this slice")
         return "rule", build_decoy_rule(f["path"], ctx.never_block_arn)
+    if k == "rate_limit":
+        try:
+            return "rule", build_rate_rule(f, ctx.never_block_arn)
+        except KeyError as e:
+            raise RuleBuildError("rate limit fields are incomplete") from e
     if k == "watch_address":
         net = ipaddress.ip_network(f["address"], strict=True)
         if net.version != 4:
