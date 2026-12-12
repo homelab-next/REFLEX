@@ -180,7 +180,7 @@ def default_policy():
                        "mutation_max_median_gap_ms": 5000,
                        "rotation_min_addresses": 5, "rotation_min_user_agents": 5, "rotation_min_requests": 20,
                        "rotation_min_path_overlap": 0.6, "rate_limit_requests": 30, "rate_limit_window_s": 300},
-        "caps": {"proposals_per_run": 20, "shadow_decoys_total": 20, "watch_addresses_total": 1000,
+        "caps": {"proposals_per_run": 20, "shadow_decoys_total": 20, "watch_addresses_total": 1000, "watch_reserve_share": 0.2,
                  "shadow_rate_rules_total": 10,
                  "blocks_per_hour": 20, "blocks_total": 200, "pattern_rules_per_day": 2, "pattern_rules_total": 10},
         "widest_range_v4_prefix": 32,

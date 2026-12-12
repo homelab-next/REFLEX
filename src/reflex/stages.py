@@ -186,14 +186,18 @@ def guardduty_stage(aws, cfg, bodies, now):
 def validate(aws, cfg, now):
     policy = get_policy(aws, cfg)
     rows = aws.query_state(cfg.ledger_table, "proposed")
+    # decoy hits and GuardDuty first: when a cap bites, a flood of throwaway addresses must not crowd out the real signal
+    rows.sort(key=lambda r: (r["proposal"]["source"]["name"] not in val.PRIORITY_SOURCES if isinstance(r.get("proposal"), dict)
+                             and isinstance(r["proposal"].get("source"), dict) else True, r.get("updated", "")))
     never, _ = aws.get_ip_set(cfg.never_block_arn)
-    shadow = aws.query_state(cfg.ledger_table, "shadow", limit=500)
+    shadow = aws.query_state(cfg.ledger_table, "shadow", limit=policy["caps"]["watch_addresses_total"] + 500)
     existing_decoys = {r["proposal"]["fields"]["path"] for r in shadow if r.get("kind") == "decoy_path"}
     existing_watch = {r["proposal"]["fields"]["address"] for r in shadow if r.get("kind") == "watch_address"}
     existing_rates = {rb.rate_rule_name(r["proposal"]["fields"]) for r in shadow if r.get("kind") == "rate_limit"}
     wcu = (rb.RULE_WCU_ESTIMATE["watch"] + rb.RULE_WCU_ESTIMATE["decoy"] * len(existing_decoys)
            + rb.RULE_WCU_ESTIMATE["rate"] * len(existing_rates))
     summaries, ok = {}, 0
+    shared = dict(existing_decoys=existing_decoys, existing_watch=existing_watch, existing_rates=existing_rates, wcu_used=wcu, accepted=0, seen=set())
     for row in rows:
         p = row["proposal"]
         key = row.get("summary_key", "")
@@ -202,10 +206,9 @@ def validate(aws, cfg, now):
         if summaries[key] is None or check_proposal(p):
             _write_state(aws, cfg, row, "rejected", now, "validate", "no summary or schema failure")
             continue
-        ctx = val.Context(policy=policy, summary=summaries[key], never_block=list(never["Addresses"]),
-                          existing_decoys=set(existing_decoys), existing_watch=set(existing_watch),
-                          existing_rates=set(existing_rates), wcu_used=wcu, wcu_capacity=cfg.shadow_capacity)
-        verdict = val.validate_batch([p], ctx)[0]
+        ctx = val.Context(policy=policy, summary=summaries[key], never_block=list(never["Addresses"]), wcu_capacity=cfg.shadow_capacity, **shared)
+        verdict = val.validate_batch([p], ctx)[0]       # one ctx state for the whole run: the caps count the batch, not the proposal
+        shared["wcu_used"], shared["accepted"] = ctx.wcu_used, ctx.accepted
         if verdict["ok"]:
             _write_state(aws, cfg, row, "validated", now, "validate", "passed validation")
             ok += 1

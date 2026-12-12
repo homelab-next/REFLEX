@@ -22,6 +22,12 @@ class Context:
     existing_rates: set = field(default_factory=set)       # names of rate rules already in the shadow group
     wcu_used: int = 0
     wcu_capacity: int = 100
+    accepted: int = 0                                      # how many this run has accepted so far (the per-run cap spans the whole batch)
+    seen: set = field(default_factory=set)
+
+
+# Sources whose watch proposals are not throwaway: they may use the headroom the watch cap keeps back from the rest.
+PRIORITY_SOURCES = ("decoy_hit", "decoy_hit_browser", "guardduty")
 
 
 def _exempt(ctx):
@@ -111,10 +117,13 @@ def validate_one(p, ctx):
         if net is not None:
             if not _evidence_for_address(p, net, ctx):
                 v.append("evidence check: the address is not in the summary at or above the floor")
+            cap = ctx.policy["caps"]["watch_addresses_total"]
             if str(net) in ctx.existing_watch:
                 v.append("already in the watch set")
-            elif len(ctx.existing_watch) >= ctx.policy["caps"]["watch_addresses_total"]:
+            elif len(ctx.existing_watch) >= cap:
                 v.append("cap: watch set is full")
+            elif p["source"]["name"] not in PRIORITY_SOURCES and len(ctx.existing_watch) >= int(cap * (1 - ctx.policy["caps"]["watch_reserve_share"])):
+                v.append("cap: the rest of the watch set is kept as headroom for decoy hits and GuardDuty")
     elif p["kind"] == "rate_limit":
         pol = ctx.policy
         if not PATH_RE.match(f["path_prefix"]) or f["path_prefix"] == "/":
@@ -157,19 +166,20 @@ def validate_one(p, ctx):
 
 
 def validate_batch(proposals, ctx):
-    """Returns a verdict per proposal. A flood past proposals_per_run is itself reported."""
+    """Returns a verdict per proposal. The per-run cap, the watch cap and the capacity estimate are counted on `ctx`, so they hold across
+    a whole batch, and across several calls that share one ctx; a flood past proposals_per_run is itself reported."""
     cap = ctx.policy["caps"]["proposals_per_run"]
-    verdicts, accepted, seen = [], 0, set()
+    verdicts = []
     for p in proposals:
         pid = p.get("id") if isinstance(p, dict) else None
         reasons = validate_one(p, ctx) if isinstance(p, dict) else ["proposal is not an object"]
-        if not reasons and pid in seen:
+        if not reasons and pid in ctx.seen:
             reasons = ["duplicate in this run"]
-        if not reasons and accepted >= cap:
+        if not reasons and ctx.accepted >= cap:
             reasons = ["cap: proposals per run exceeded"]
         if not reasons:
-            accepted += 1
-            seen.add(pid)
+            ctx.accepted += 1
+            ctx.seen.add(pid)
             if p["kind"] == "decoy_path":
                 ctx.existing_decoys.add(p["fields"]["path"])
                 ctx.wcu_used += RULE_WCU_ESTIMATE["decoy"]

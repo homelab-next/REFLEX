@@ -168,3 +168,42 @@ def test_three_days_of_quiet_traffic_made_a_decoy_hitter_immune_and_now_does_not
     assert evaluate(_prop("loud_address"), recs, pol)["verdict"] == "fail"                    # elsewhere it still does (documented limit)
     pol["scoring"]["immunity_applies_to_decoy_hits"] = True                                   # the customer can bring it back
     assert evaluate(_prop("decoy_hit"), recs, pol)["verdict"] == "fail"
+
+
+# ---- item 9: caps hold across the whole batch; a flood of throwaway addresses cannot fill the watch set --------------
+import boto3 as _boto3
+import gzip as _gzip
+
+
+def _flood_logs(env, monkeypatch, pol, n_loud=6):
+    aws, cfg = pipe.setup(env, monkeypatch, pol)
+    lines = []
+    for i in range(n_loud):                                    # loud throwaway addresses (300 requests each)
+        lines += [_line(f"203.0.113.{10 + i}", f"/p{j % 7}", ts=1797069600000 + i * 1000 + j) for j in range(310)]
+    lines += [_line("203.0.113.99", "/.env", ts=1797069700000)] * 6      # one real decoy hit, last in the file
+    _boto3.client("s3").put_object(Bucket=cfg.log_bucket, Key=pipe.BASE + "f.log.gz", Body=_gzip.compress("\n".join(lines).encode()))
+    stages.summarise(aws, cfg, T1)
+    stages.propose(aws, cfg, T1)
+    return aws, cfg
+
+
+def _addresses(aws, cfg, state):
+    return {r["proposal"]["fields"]["address"] for r in pipe.ledger(aws, cfg, state).values() if r["kind"] == "watch_address"}
+
+
+def test_proposals_per_run_holds_across_the_batch_and_the_decoy_hit_goes_first(env, monkeypatch):
+    aws, cfg = _flood_logs(env, monkeypatch, dict(POL, caps={"proposals_per_run": 3}))
+    out = stages.validate(aws, cfg, T1)
+    assert out["validated"] == 3
+    got = _addresses(aws, cfg, "validated")
+    assert "203.0.113.99/32" in got                    # the one real signal is not crowded out by the flood
+    assert len([r for r in pipe.ledger(aws, cfg, "rejected").values() if "proposals per run" in r["detail"]]) >= 3
+
+
+def test_a_flood_of_throwaway_addresses_cannot_fill_the_watch_cap(env, monkeypatch):
+    # headroom is reserved: of a cap of 5, loud and probing addresses may fill the set only to 4 (caps.watch_reserve_share, default 0.2)
+    aws, cfg = _flood_logs(env, monkeypatch, dict(POL, caps={"watch_addresses_total": 5, "proposals_per_run": 50}))
+    stages.validate(aws, cfg, T1)
+    got = _addresses(aws, cfg, "validated")
+    assert len(got) == 4 and "203.0.113.99/32" in got                       # the decoy hit first, then three of the six throwaway addresses
+    assert sum("headroom" in r["detail"] for r in pipe.ledger(aws, cfg, "rejected").values()) == 3

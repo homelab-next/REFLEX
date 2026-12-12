@@ -185,14 +185,21 @@ class Aws:
         return int(r["Count"])
 
     def query_state(self, table, state, since=None, limit=100):
+        """Up to `limit` current-state rows in this state (oldest `updated` first), following DynamoDB's pages."""
         cond, vals = "gsi_state = :s", {":s": state}
         if since:
             cond, vals[":u"] = "gsi_state = :s AND updated >= :u", since
-        r = self.c("dynamodb").query(
-            TableName=table, IndexName="state-index", KeyConditionExpression=cond,
-            ExpressionAttributeValues=item_to_ddb(vals),
-            Limit=limit)
-        return [item_from_ddb(i) for i in r["Items"]]
+        out, start = [], None
+        while len(out) < limit:
+            kw = {"ExclusiveStartKey": start} if start else {}
+            r = self.c("dynamodb").query(
+                TableName=table, IndexName="state-index", KeyConditionExpression=cond,
+                ExpressionAttributeValues=item_to_ddb(vals), Limit=limit - len(out), **kw)
+            out += [item_from_ddb(i) for i in r["Items"]]
+            start = r.get("LastEvaluatedKey")
+            if not start:
+                break
+        return out
 
     def touch_first_seen(self, table, pk, sk, now_iso, ttl):
         self.c("dynamodb").update_item(
