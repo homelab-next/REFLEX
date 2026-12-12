@@ -388,6 +388,9 @@ EMIT_ENTITY = ("rejected", "shadow", "scored", "drift_stopped", "apply_failed", 
 FINDINGS_SECONDS = 60.0       # the normalise function's own time budget for reading finding files (its timeout is 120 s)
 
 
+RISK_EVENTS_PER_RUN = 500
+
+
 def normalise(aws, cfg, now):
     cur = "cursor/normalise.json"
     try:
@@ -417,15 +420,28 @@ def normalise(aws, cfg, now):
         except Exception:       # noqa: BLE001 - an object that is not one of ours, or damaged, is counted and skipped
             bad += 1
     left = len(keys) - done
+    # risk episode events (the optional risk function writes them under risk/events/): each is rebuilt field by field and cleaned, never passed on as stored
+    rkeys = [k for k, _ in aws.list_keys(cfg.work_bucket, "risk/events/", _dt(since), 10 ** 9)]
+    rdone = 0
+    for k in rkeys[:RISK_EVENTS_PER_RUN]:
+        rdone += 1
+        try:
+            events.append(ev.finding_risk(aws.get_json(cfg.work_bucket, k), acct, region))
+        except Exception:       # noqa: BLE001 - a risk object that is damaged or not ours is counted and skipped
+            bad += 1
+    rleft = len(rkeys) - rdone
+    left += rleft
     if left or bad:
         events.append(ev.finding_generic(alerts.alert(
             f"normalise-unread|{now[:13]}", "high", "Findings were left unread" if left else "Some finding files could not be read",
-            f"The normalise run read {done - bad} of {len(keys)} finding files in its window; {left} were left for the next run (it carries on from the last one read) "
+            f"The normalise run read {done + rdone - bad} of {len(keys) + len(rkeys)} finding files in its window; {left} were left for the next run (it carries on from the last one read) "
             f"and {bad} could not be read as findings. Nothing was dropped silently.", now, "findings_unread",
             {"read": str(done - bad), "left": str(left), "unreadable": str(bad)}), acct, region))
     next_since = now
-    if left:
+    if left - rleft:
         next_since = aws.object_time(cfg.work_bucket, keys[done - 1]) if done else since
+    if rleft:
+        next_since = min(next_since, aws.object_time(cfg.work_bucket, rkeys[rdone - 1]))
     seen, uniq = set(), []
     for e in events:
         if e["metadata"]["uid"] not in seen:

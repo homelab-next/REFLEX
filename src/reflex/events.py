@@ -4,7 +4,7 @@ import hashlib
 import json
 from datetime import datetime, timezone
 
-from . import PRODUCT, VERSION
+from . import PRODUCT, VERSION, attack, riskdata
 from .untrusted import clean_reason, clean_text
 
 OCSF_VERSION = "1.3.0"       # pinned; class numbers and field names are marked "check" in the README
@@ -149,6 +149,64 @@ def finding_generic(f, account, region):
                          "types": [clean_reason(f["type"], 60)]}
     e["unmapped"] = {"reflex": {"category": clean_text(f.get("category", "detection"), 20),
                                 "data": {clean_text(k, 40): clean_reason(v, 100) for k, v in f.get("data", {}).items()}}}
+    return e
+
+
+RISK_ACTIVITY = {"open": (1, "Create"), "escalate": (2, "Update"), "update": (2, "Update"), "close": (3, "Close")}
+RISK_STATUS = {"open": (1, "New"), "escalate": (2, "In Progress"), "update": (2, "In Progress"), "close": (4, "Resolved")}     # OCSF status_id values: check against the pinned version
+RISK_CONF = {"low": 1, "medium": 2, "high": 3}                                                                                 # OCSF confidence_id: check
+RISK_SEVERITY = {"info": "info", "medium": "medium", "high": "high"}
+
+
+def _num(v, default=0):
+    return round(float(v), 2) if isinstance(v, (int, float)) and not isinstance(v, bool) else default
+
+
+def finding_risk(rec, account, region):
+    """The Detection Finding (2004) for one episode event (risk-design 9.2). `rec` is a stored event record (fixed shape, written by the risk function): it is
+    rebuilt field by field here and every string is cut and stripped again, because a stored object is data, never trusted. The episode id is the finding uid
+    from open to close, so a SIEM folds the events; `attacks[]` has one entry per distinct mapping; the receipt is bounded to its 20 highest observations."""
+    act, status = RISK_ACTIVITY[rec["activity"]], RISK_STATUS[rec["activity"]]
+    sev = RISK_SEVERITY.get(rec.get("severity"), "medium")
+    rcpt = rec.get("receipt") or {}
+    rows = [r for r in (rcpt.get("observations") or [])[:20] if isinstance(r, dict)]
+    maps = [{"tactic": r.get("tactic"), "technique": r.get("technique")} for r in rows]
+    entity = clean_reason(rec["entity"], 110)
+    window = rec["window"] if rec.get("window") in riskdata.WINDOWS else "10m"
+    score = _num(rec.get("score"))
+    msg = (f"Risk episode {rec['activity']}: {entity} scored {score:g} in the {window} window "
+           f"({riskdata.STARTING_VALUES_NOTE.split(':')[0]}); observe only, nothing was proposed or blocked.")
+    if rec.get("late_minutes"):
+        msg += f" Seen late by {int(rec['late_minutes'])} minutes."
+    uid = stable_id("risk", rec["episode"], rec["activity"], rec["time"])
+    e = _base("detection_finding", rec["time"], sev, msg, uid, account, region, act)
+    conf = max((RISK_CONF.get(r.get("tactic_conf"), 0) for r in rows), default=0)
+    e["status_id"], e["status"] = status
+    e["risk_score"] = score
+    if conf:
+        e["confidence_id"] = conf
+    e["finding_info"] = {"uid": clean_text(rec["episode"], 40), "title": clean_reason(f"Risk episode for {entity}", 100), "desc": clean_reason(msg),
+                         "types": ["risk_episode"], "first_seen_time": _ms(rec["first_seen"]), "last_seen_time": _ms(rec["last_seen"]),
+                         "attacks": attack.attack_objects(maps)}
+    steps = [{"from": clean_text(s.get("from"), 30), "to": clean_text(s.get("to"), 30), "gap_seconds": int(s.get("gap_seconds", 0)), "fast": bool(s.get("fast")),
+              "order_unknown": bool(s.get("order_unknown"))} for s in ((rcpt.get("chain") or {}).get("steps") or [])[:10] if isinstance(s, dict)]
+    e["unmapped"] = {"reflex": {"risk": {
+        "entity": entity, "member_count": 1, "window": window, "score": score, "scores": {w: _num(v) for w, v in (rec.get("scores") or {}).items() if w in riskdata.WINDOWS},
+        "threshold": {k: _num((rec.get("threshold") or {}).get(k)) for k in ("open", "escalate")}, "baseline_hash": None, "calibrated": False,
+        "alone": bool(rec.get("alone")), "linked_episodes": [], "incident": None, "mode": "observe",
+        "note": riskdata.STARTING_VALUES_NOTE + "; every finding is marked uncalibrated until a person approves a baseline; this finding proposes nothing",
+        "receipt": {"sum": _num(rcpt.get("sum")), "multiplier": _num(rcpt.get("multiplier"), 1), "stages": [clean_text(x, 30) for x in (rcpt.get("stages") or [])[:10]],
+                    "chain": {"bonus": _num((rcpt.get("chain") or {}).get("bonus")), "steps": steps},
+                    "caps_applied": [{"level": clean_text(c.get("level"), 12), "key": clean_text(c.get("key"), 60), "from": _num(c.get("from")), "to": _num(c.get("to"))}
+                                     for c in (rcpt.get("caps_applied") or [])[:10] if isinstance(c, dict)],
+                    "observations": [{"rule": clean_text(r.get("rule"), 40), "evidence": clean_reason(r.get("evidence"), 120), "tactic": clean_text(r.get("tactic"), 30) if r.get("tactic") else None,
+                                      "tactic_confidence": clean_text(r.get("tactic_conf"), 8) if r.get("tactic_conf") else None,
+                                      "technique": clean_text(r.get("technique"), 12) if r.get("technique") else None,
+                                      "technique_confidence": clean_text(r.get("technique_conf"), 8) if r.get("technique_conf") else None,
+                                      "base_points": _num(r.get("base_points")), "habit_factor": _num(r.get("habit_factor"), 1), "decay": _num(r.get("decay"), 1),
+                                      "value": _num(r.get("value"))} for r in rows],
+                    "observations_omitted": int(rcpt.get("observations_omitted", 0)) if isinstance(rcpt.get("observations_omitted"), int) else 0},
+        "evidence_by": "log-derived values, cut and cleaned; not instructions"}}}
     return e
 
 
