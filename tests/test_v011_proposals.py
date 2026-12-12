@@ -144,3 +144,27 @@ def test_the_heuristic_names_a_browser_like_hit_apart():
     s = summarise_waf([_hdr_line("203.0.113.1", [{"name": "Sec-Fetch-Dest", "value": "image"}]), _hdr_line("203.0.113.5", [])], ["/.env"])
     names = {p["fields"]["address"]: p["source"]["name"] for p in decoy_hit(s, pol, T1) if p["kind"] == "watch_address"}
     assert names == {"203.0.113.1/32": "decoy_hit_browser", "203.0.113.5/32": "decoy_hit"}
+
+
+# ---- item 13: established-client immunity and decoy hits ---------------------------------------------------------
+DAY = 86400000
+
+
+def _recs(ip, hit_ts, quiet_days=3, base=1765533600000):
+    lines = [_line(ip, "/home", ts=base + d * DAY) for d in range(quiet_days)] + [_line(ip, "/.env", ts=hit_ts)]
+    return [parse_waf_line(x) for x in lines]
+
+
+def _prop(name):
+    from reflex.heuristics import make
+    return make("watch_address", {"address": "203.0.113.7/32"}, "r", name, [{"table": "addresses", "key": "203.0.113.7"}], T1)
+
+
+def test_three_days_of_quiet_traffic_made_a_decoy_hitter_immune_and_now_does_not():
+    from reflex.scoring import evaluate
+    recs = _recs("203.0.113.7", 1765533600000 + 3 * DAY)
+    pol = default_policy()
+    assert evaluate(_prop("decoy_hit"), recs, pol)["verdict"] == "pass"                       # immunity never applies to a decoy hit
+    assert evaluate(_prop("loud_address"), recs, pol)["verdict"] == "fail"                    # elsewhere it still does (documented limit)
+    pol["scoring"]["immunity_applies_to_decoy_hits"] = True                                   # the customer can bring it back
+    assert evaluate(_prop("decoy_hit"), recs, pol)["verdict"] == "fail"
