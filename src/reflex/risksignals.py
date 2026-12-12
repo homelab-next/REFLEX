@@ -107,15 +107,25 @@ def check_pack(doc):
     return e
 
 
+_ASCII_LOWER = {c: c + 32 for c in range(ord("A"), ord("Z") + 1)}
+
+
+def ascii_lower(s):
+    """What WAF's LOWERCASE transformation does: A to Z only. Python's own lower() also folds the Kelvin sign, the dotted capital I and more, which WAF does not, so the scorer
+    and the rule would disagree on a user agent that uses them."""
+    return s.translate(_ASCII_LOWER)
+
+
 def ua_matches(ua, token, match, case):
-    """The one test every token goes through (the scorer here, and the same constraint in the WAF rule). `ua` is hostile text: only compared, never interpreted."""
+    """The one test every token goes through (the scorer here, and the same constraint in the WAF rule). `ua` is hostile text: only compared, never interpreted. `exact` is the
+    whole value, nothing trimmed (WAF's EXACTLY); case-insensitive means ASCII lower-casing on both sides (WAF's LOWERCASE)."""
     if not isinstance(ua, str) or not ua:
         return False
-    a, b = (ua, token) if case == "sensitive" else (ua.lower(), token.lower())
+    a, b = (ua, token) if case == "sensitive" else (ascii_lower(ua), ascii_lower(token))
     if match == "word":                          # WAF's contains-word: the token at the start or end of the value, or next to a character that is not a letter, digit or underscore
         return re.search(r"(?<![A-Za-z0-9_])" + re.escape(b) + r"(?![A-Za-z0-9_])", a) is not None
     if match == "exact":
-        return a.strip() == b
+        return a == b
     if match == "starts_with":
         return a.startswith(b)
     return b in a

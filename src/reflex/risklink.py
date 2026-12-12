@@ -15,6 +15,7 @@ import hashlib
 from . import riskdata
 from .riskscore import epoch
 
+OWN_POINTS = 15                                   # what a cluster member must have earned itself before its reach can join its cluster to an instance (the "pays its own way" figure of the receipt)
 BEFORE_SECONDS, AFTER_SECONDS = 900, 600          # 600 after: a 10-minute flow record dates the behaviour at its interval's start, up to that much before the reach
 
 
@@ -40,7 +41,10 @@ def pairs(store, eps, member_of):
             ent = ev[5:] if ev.startswith("from ") else None
             if not ent:
                 continue
+            who = ent
             ent = member_of.get(ent) or (store.get_state(ent) or {}).get("cluster") or ent
+            if ent != who and sum(x["points"] for x in store.observations(who)) < OWN_POINTS:
+                continue                                # a member that has nothing of its own is a bystander the cluster only borders: it never carries the cluster's episode to an instance
             inb = eps.get(ent)
             if inb is None or inb.get("state") == "closed":
                 continue

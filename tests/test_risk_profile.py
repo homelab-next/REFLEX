@@ -430,3 +430,33 @@ def test_the_waf_rule_for_a_word_token_is_contains_word_on_the_lowered_user_agen
     bm = r["Statement"]["AndStatement"]["Statements"][0]["ByteMatchStatement"]
     assert bm["PositionalConstraint"] == "CONTAINS_WORD" and bm["SearchString"] == b"artex" and bm["TextTransformations"] == [{"Priority": 0, "Type": "LOWERCASE"}]
     assert bm["FieldToMatch"] == {"SingleHeader": {"Name": "user-agent"}}
+
+
+# ---- the scorer and the WAF rule agree on `exact` and on lower-casing (0.4.0) --------------------------------------------------------------------
+def test_exact_is_the_whole_header_value_with_nothing_trimmed_as_waf_matches_it():
+    t = {"token": "norma/0.4", "match": "exact", "case": "insensitive"}
+    assert hit(t, "norma/0.4") and hit(t, "NORMA/0.4")
+    assert not hit(t, " norma/0.4") and not hit(t, "norma/0.4 ") and not hit(t, "norma/0.4\t")
+
+
+def test_lower_casing_is_ascii_only_as_wafs_lowercase_transformation_is():
+    t = {"token": "hexstrike", "match": "contains", "case": "insensitive"}
+    assert hit(t, "HEXSTRIKE/1") and hit(t, "HexStrike")
+    assert not hit(t, "HEXSTRIKE/1")                                  # the Kelvin sign lower-cases to k in Python and not in WAF
+    assert not hit({"token": "istanbul", "match": "contains", "case": "insensitive"}, "İstanbul")
+
+
+def test_an_ai_agent_exempts_the_script_trait_whatever_order_its_lines_arrive_in():
+    ai = "QwenCode/1.0"
+    a = [waf_line(60, "203.0.113.90", "/", ua=ai), waf_line(61, "203.0.113.90", "/", ua="python-requests/2.31")]
+    from reflex import riskdetect
+    from reflex.contracts import default_policy as dp
+    pack = risksignals.shipped()
+    assert any(risksignals.ua_matches(ai, x["value"], x["match"], x["case"]) for x in pack["sections"]["ai_agents"]), "the fixture user agent must be a listed AI agent"
+
+    def rules_of(lines):
+        col = riskdetect.WafCollector(dp())
+        for ln in lines:
+            col.feed(ln)
+        return sorted(x["rule"] for x in col.observations("2026-12-12T10:10:00Z")[0])
+    assert rules_of(a) == rules_of(a[::-1]) and "script_ua" not in rules_of(a)

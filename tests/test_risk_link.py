@@ -129,3 +129,17 @@ def test_hostile_evidence_in_a_reach_row_links_nothing(rig):
     table(aws).put_observation(o)
     run(rig, callback_flows(), name="g", now="2026-12-12T10:09:00Z")
     assert all(e["incident"] is None for e in eps(aws).values())
+
+
+# ---- framing (0.4.0): a bystander is not joined to an incident through a cluster it only borders ----------------------------------------------------------
+def test_a_member_of_a_cluster_with_no_points_of_its_own_does_not_link_the_cluster_to_an_instance():
+    from reflex import riskadapter, riskdata, riskstore, risklink
+    st = riskstore.MemoryStore()
+    now = "2026-12-12T10:10:00Z"
+    inst, ent, cl = "inst:" + INST, "addr:203.0.113.70", "cl:0123456789abcdef"
+    st.put_observation(riskadapter.make_observation(inst, "reached_by_exploit", "from " + ent, "2026-12-12T10:01:00Z", "2026-12-12T10:01:30Z", now))
+    st.put_observation(riskadapter.make_observation(inst, "exploit_callback", "to 198.51.100.77:4444", "2026-12-12T10:03:00Z", "2026-12-12T10:03:00Z", now))
+    eps = {inst: {"id": "ep-" + "a" * 16, "state": "open", "linked": [], "incident": None}, cl: {"id": "ep-" + "b" * 16, "state": "open", "linked": [], "incident": None}}
+    assert risklink.pairs(st, eps, {ent: cl}) == []                                  # the bystander has nothing of its own
+    st.put_observation(riskadapter.make_observation(ent, "tool_token", "artex (word)", "2026-12-12T10:00:00Z", "2026-12-12T10:01:00Z", now))
+    assert [p[:2] for p in risklink.pairs(st, eps, {ent: cl})] == [(cl, inst)]       # one that pays its own way does

@@ -123,3 +123,20 @@ def test_a_planted_link_that_sends_fifty_browsers_to_a_decoy_opens_nothing(rig):
     lines = [waf_line(60 + i, f"198.51.100.{100 + i}", "/.env", ua=BROWSER_UA, headers=BROWSER_HEADERS) for i in range(50)]
     out = risk.risk_run(aws, cfg, sqs(cfg, [put_log(cfg, "a", "\n".join(lines) + "\n")]), NOW)
     assert out["episodes_opened"] == 0 and table(aws).open_episodes() == []
+
+
+# ---- framing: a bystander that copies a client profile is not pulled into a cluster (0.4.0) -------------------------------------------------------------------
+def test_a_bystander_with_the_same_profile_and_nothing_of_its_own_is_not_joined_to_a_cluster():
+    from reflex import riskcluster, riskdetect
+    from reflex.contracts import default_policy
+    from synth import waf_line
+    JA4 = "t13d1712h1_ab0a1bf427ad_8e6e362c5eac"
+    LBL = ("awswaf:managed:aws:core-rule-set:SizeRestrictions_Body",)
+    col = riskdetect.WafCollector(default_policy())
+    prof = dict(ua="Mozilla/5.0 (compatible; Zeta)", ja4=JA4, headers=(("x-same", "1"),))
+    for ip in ("203.0.113.91", "203.0.113.92", "203.0.113.94"):                                  # three actors that carry an attack signal of their own and share one profile
+        col.feed(waf_line(60, ip, "/a", labels=LBL, **prof))
+    col.feed(waf_line(70, "203.0.113.93", "/b", **prof))                                         # a bystander with the same profile and nothing else
+    res = riskcluster.build(col, frozenset(), frozenset())
+    members = {m for c in res["clusters"].values() for m in c["members"]}
+    assert {"203.0.113.91", "203.0.113.92", "203.0.113.94"} <= members and "203.0.113.93" not in members

@@ -294,7 +294,7 @@ class WafCollector:
             self.ja4_tools.setdefault(ja4, set()).add(self._script_family(ua) or ("browser" if browser else "other"))
         if browser and fam in SCRIPT_FAMILIES and not self._benign("ja4", ja4) and not self._benign("ua_token", ua):
             _span_t(c, "mismatch", ts, fam)
-        elif not browser and self._script_family(ua) and riskwaf.page_like(r["uri"]) and not c.ai and not self._benign("ua_token", ua) and not self._benign("ja4", ja4):
+        elif not browser and self._script_family(ua) and riskwaf.page_like(r["uri"]) and not self._benign("ua_token", ua) and not self._benign("ja4", ja4):
             _span_t(c, "script", ts)
         plat = riskwaf.platform_of(ua) if browser else None
         if plat:
@@ -439,7 +439,7 @@ class WafCollector:
         if c.mismatch:
             traits["ua_tls_mismatch"] = c.mismatch
             add("ua_tls_mismatch", f"browser agent on a {c.mismatch[2]} client", c.mismatch[:2])
-        if c.script:
+        if c.script and not c.ai:                 # a person's own AI agent exempts the script trait, whichever line came first
             traits["script_ua"] = c.script[:2]
             add("script_ua", "script agent on a page", c.script[:2])
         if len(c.platforms) >= 2:

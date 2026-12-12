@@ -60,6 +60,11 @@ def build(col, established=frozenset(), shared=frozenset(), budget=None):
         return bool(state["hit"])
     bad = {ip for ip in col.ipinfo if col._listed(ip) or col._is_proxy(ip) or ip in shared or ip in established}
     ok = {ip: v for ip, v in col.ipinfo.items() if ip not in bad}
+    def own_signal(ip):
+        """Has this address shown something of its own (an attack-tool name, a probe marker, a managed-rule label, a suspect value, a client-profile trait)? A bystander that only
+        looks like an actor (the same user agent, headers and fingerprint, or a request a small edit away) has not, and is never pulled into its cluster by looks alone."""
+        return any(c.tokens or c.probes or c.exploit or c.suspects or c.mismatch or c.script or len(c.platforms) >= 2 for (i, _), c in col.clients.items() if i == ip)
+    sig = {ip for ip in ok if own_signal(ip)} if len(ok) <= 2000 else set(ok)         # (a very wide run is not worth a quadratic scan: the other bounds apply)
     strong, medium = [], []             # (a, b, key, evidence)
     out_of_time()
     # strong: a rare JA4, five or more addresses, shared path order
@@ -95,8 +100,9 @@ def build(col, established=frozenset(), shared=frozenset(), budget=None):
     for k, addrs in sorted(by_prof.items()):
         if out_of_time():
             break
-        if len(addrs) >= 2:
-            medium += [(a, b, "prof:" + _h(*map(str, k)), "the same user agent, header set and fingerprint") for a, b in _star(addrs)]
+        signed = [x for x in addrs if x in sig]
+        if len(signed) >= 2:
+            medium += [(a, b, "prof:" + _h(*map(str, k)), "the same user agent, header set and fingerprint") for a, b in _star(signed)]
     # medium: sequence continuation, within 60 seconds, a small edit
     order = sorted((v["first"][0], ip) for ip, v in ok.items() if v["first"])
     lasts = sorted((v["last"][0], ip) for ip, v in ok.items() if v["last"])
@@ -125,7 +131,7 @@ def build(col, established=frozenset(), shared=frozenset(), budget=None):
             state["n"] += 1
             if state["n"] % 256 == 0 and out_of_time():
                 break
-            if _similar(ra, rb):
+            if a in sig and b in sig and _similar(ra, rb):
                 medium.append((min(a, b), max(a, b), "seq", f"{b}'s first request is a small edit of {a}'s last, {int(ft - lt)} seconds later"))
     partners = {}
     for a, b, k, ev in medium:

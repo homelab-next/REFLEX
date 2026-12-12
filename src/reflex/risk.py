@@ -26,6 +26,7 @@ from .aws_io import Aws
 from .config import Config
 from .contracts import load_policy
 from .events import stable_id
+from .riskscore import epoch
 from .riskstore import DynamoStore, is_redundant
 from .untrusted import LINE_ERRORS, clean_text
 from .waf_summary import summarise_waf
@@ -477,7 +478,7 @@ def risk_run(aws: Aws, cfg: Config, event, now, store=None):
         out["entities_scored"] += 1
         if res["episode"] is not None and open_eps.get(e) is None:
             opening[e] = res
-        elif res["episode"] is not None and (res["events"] or _moved(open_eps[e], res["episode"])):
+        elif res["episode"] is not None and (res["events"] or _moved(open_eps[e], res["episode"], now)):
             active[e] = res
         prev = store.get_state(e)
         st = riskepisode.state_row(e, res["results"], res["scores"], res["episode"], prev, now)
@@ -567,15 +568,15 @@ def _cluster_rows(store, cres, now, out):
     Returns ({addr entity: cluster entity}, {cluster entity: {links, bridges, wide}})."""
     member_of, info = {}, {}
     for cid, c in sorted(((cres or {}).get("clusters") or {}).items()):
-        have = {sk for sk, _ in store.counters(cid, "m#", 100)}
+        have = {sk: r for sk, r in store.counters(cid, "m#", 100)}
         info[cid] = {"links": c["links"], "wide": c["wide"], "bridges": [b["evidence"] for b in cres["bridges"] if cid in (b["from"], b["to"])]}
         for ip in c["members"]:
             ent = riskadapter._addr(ip)
             if ent is None:
                 continue
             member_of[ent] = cid
-            if "m#" + ent not in have:
-                store.put_row(cid, "m#" + ent, {"address": ent}, now)
+            if "m#" + ent not in have or have["m#" + ent].get("day") != now[:10]:          # a row is refreshed once a day, so a cluster seen for weeks keeps its members
+                store.put_row(cid, "m#" + ent, {"address": ent, "day": now[:10]}, now)
                 out["cluster_rows"] = out.get("cluster_rows", 0) + 1
         for l in c["links"][:20]:
             sk = "l#" + hashlib.sha256((l["key"] + "|" + "|".join(l["between"])).encode()).hexdigest()[:16]
@@ -613,8 +614,14 @@ def _cluster_receipt(store, cid, info, member_of):
     return {"members": len(mem), "wide": bool(mine["wide"]) or len(mem) >= riskcluster.MAX_MEMBERS, "links": links[:10], "bridges": mine["bridges"][:5], "proposable": pays}
 
 
-def _moved(old, new):
-    """Has anything but the cached scores changed? Only then is the episode row written again (a write is a cost the budget bounds)."""
+ROW_REFRESH_DAYS = 30            # an episode row lives 90 days from its last write: one that has not been written for this long is written again, hot or not
+
+
+def _moved(old, new, now=None):
+    """Has anything but the cached scores changed (or has the row gone 30 days unwritten, so its 90-day life would run out under a live episode)? Only then is the episode
+    row written again (a write is a cost the budget bounds)."""
+    if now is not None and old.get("updated") and epoch(now) - epoch(old["updated"]) >= ROW_REFRESH_DAYS * 86400:
+        return True
     return any(old.get(k) != new.get(k) for k in ("state", "severity", "quiet_since", "last_update_event", "receipt", "events"))
 
 

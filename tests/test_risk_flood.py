@@ -11,7 +11,7 @@ from test_risk_function import NOW, TABLE, policy, put_log, rig, risk_events, se
 
 def cheap(i, t=10):
     """Two ordinary observations: 50 points, enough to open a medium episode and nothing more."""
-    e = f"addr:198.51.{i // 250}.{i % 250 + 1}"
+    e = f"addr:198.51.100.{i % 250 + 1}"
     return [riskadapter.make_observation(e, "probing", "path scan", at(t), at(t + 5), NOW), riskadapter.make_observation(e, "path_mutation", "path mutation", at(t), at(t + 5), NOW)]
 
 
@@ -57,10 +57,10 @@ def test_a_higher_score_evicts_the_lowest_plain_episode_and_says_so(rig, monkeyp
     aws, cfg, called = rig
     set_policy(cfg, policy(max_open_episodes=10, opens_per_hour=100))
     go(rig, monkeypatch, [o for i in range(10) for o in cheap(i)])
-    hot = [riskadapter.make_observation("addr:198.51.99.9", r, "e" + r, at(30), at(31), NOW) for r in ("probing", "path_mutation", "login_pressure")]         # 81: above the cheap ones, below escalate
+    hot = [riskadapter.make_observation("addr:198.51.100.249", r, "e" + r, at(30), at(31), NOW) for r in ("probing", "path_mutation", "login_pressure")]         # 81: above the cheap ones, below escalate
     out = go(rig, monkeypatch, hot, at(320))
     ents = opened(aws)
-    assert "addr:198.51.99.9" in ents and out["episodes_evicted"] == 1 and len(ents) == 8
+    assert "addr:198.51.100.249" in ents and out["episodes_evicted"] == 1 and len(ents) == 8
     closed = [r for r in risk_events(aws, cfg) if r["activity"] == "close" and r.get("evicted")]
     assert len(closed) == 1 and closed[0]["severity"] == "info"
 
@@ -104,14 +104,15 @@ def test_a_flood_of_new_entities_cannot_starve_an_open_episode_or_a_known_entity
     aws, cfg, called = rig
     set_policy(cfg, policy(write_budget_per_hour=200, max_new_entities_per_run=100, opens_per_hour=100))
     known = cheap(0)
+    known_ent = loud(1, 900)[0]["entity"]
     go(rig, monkeypatch, known + loud(1, 900))                                           # one entity with an open episode, one that is only known
-    assert "addr:198.51.0.1" in opened(aws)
+    assert "addr:198.51.100.1" in opened(aws)
     for i in range(4):                                                                   # four runs of a hundred new entities each, in the same hour
         go(rig, monkeypatch, loud(100, i * 100), at(310 + i))
     used_by_new = sum(1 for r in aws.scan_table(TABLE) if r["sk"].startswith("o#loud_address"))
     assert used_by_new <= 200 * 0.25 + 1, used_by_new                                   # new entities took their share and no more
-    later = [riskadapter.make_observation("addr:198.51.0.1", "loud_address", "volume 2", at(1000), at(1010), NOW),            # the open episode's entity: a new fact
-             riskadapter.make_observation("addr:192.0.5.151", "probing", "path scan", at(1000), at(1010), NOW)]                # a known entity: a new fact
+    later = [riskadapter.make_observation("addr:198.51.100.1", "loud_address", "volume 2", at(1000), at(1010), NOW),            # the open episode's entity: a new fact
+             riskadapter.make_observation(known_ent, "probing", "path scan", at(1000), at(1010), NOW)]                # a known entity: a new fact
     out = go(rig, monkeypatch, later, at(1500))
     assert out["written"] == 2 and out["write_denied"] == 0
 
@@ -205,7 +206,7 @@ def test_when_every_client_has_shown_something_the_next_interesting_one_is_count
     col.max_clients = 20
     for i in range(20):
         col.feed(waf_line(10, f"100.0.0.{i + 1}", "/", ua="ArtEx/1.0"))
-    col.feed(waf_line(11, "100.0.1.1", "/", ua="ArtEx/1.0"))
+    col.feed(waf_line(11, "10.0.1.1", "/", ua="ArtEx/1.0"))
     assert len(col.clients) == 20 and col.stats["interesting_dropped"] == 1 and col.stats["clients_dropped"] == 1
 
 
@@ -335,3 +336,24 @@ def test_objects_not_reached_for_lack_of_time_go_back_and_only_those(rig, monkey
     monkeypatch.setattr(riskdata, "LIMITS", dict(riskdata.LIMITS, run_seconds=0))
     out = risk.risk_run(aws, cfg, _msgs(cfg, [ka, kb]), NOW)
     assert out["batchItemFailures"] == [{"itemIdentifier": "m0"}, {"itemIdentifier": "m1"}]
+
+
+# ---- retention: what a long-open episode stands on does not expire under it (0.4.0) ---------------------------------------------------------------------------
+def test_cluster_member_rows_are_refreshed_when_the_cluster_is_seen_again_on_a_later_day():
+    from reflex import riskstore
+    st = riskstore.MemoryStore()
+    cres = {"clusters": {"cl:0123456789abcdef": {"members": ["203.0.113.91", "203.0.113.92"], "links": [], "wide": False, "strong": False}}, "bridges": [], "stats": {}}
+    risk._cluster_rows(st, cres, "2026-12-12T10:00:00Z", {})
+    key = ("e#cl#0123456789abcdef", "m#addr:203.0.113.91")
+    t1 = st.rows[key]["ttl"]
+    risk._cluster_rows(st, cres, "2026-12-12T11:00:00Z", {})                      # the same day: nothing to rewrite
+    assert st.rows[key]["ttl"] == t1
+    risk._cluster_rows(st, cres, "2026-12-17T10:00:00Z", {})                      # five days on: the row's life starts again
+    assert st.rows[key]["ttl"] > t1
+
+
+def test_an_open_episode_row_is_rewritten_before_its_ninety_days_run_out():
+    old = {"state": "open", "severity": "medium", "quiet_since": None, "last_update_event": None, "receipt": {}, "events": 1, "updated": "2026-12-12T10:00:00Z"}
+    new = dict(old, updated="2027-01-05T10:00:00Z")
+    assert risk._moved(old, new, "2027-01-05T10:00:00Z") is False
+    assert risk._moved(old, dict(new, updated="2027-01-20T10:00:00Z"), "2027-01-20T10:00:00Z") is True                 # 39 days since the row was written
