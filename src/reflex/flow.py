@@ -15,8 +15,9 @@ REQUIRED = {"interface-id", "srcaddr", "dstaddr", "srcport", "dstport", "protoco
             "log-status", "flow-direction", "tcp-flags"}
 INSTANCE_RE = re.compile(r"^i-[0-9a-f]{8,17}$")
 ENI_RE = re.compile(r"^eni-[0-9a-f]{8,17}$")
-SYN = 2
+SYN, ACK = 2, 16
 MAX_ROWS = 500
+MAX_CANDIDATES = 200000
 
 
 def _int(v, lo=0, hi=2 ** 32):
@@ -60,19 +61,23 @@ def source_id(d):
 EPHEMERAL = 32768        # Linux's ephemeral ports start here (Windows' at 49152); a reply from a service leaves from below it
 
 
-def is_outbound_open(d, port=None):
-    """True only for a connection the inside machine opened: egress, TCP, accepted, the SYN flag seen,
-    a high source port and a destination port outside the ephemeral range. Replies to inbound connections
-    leave from the service port, so they match only if the service listens in the ephemeral range, which
-    is rare and is the one thing this misses. (Check: aggregated flags cannot tell a reply from an opener
-    by themselves; the ports do.) A destination port of 1024 or more (a new service on 8080, a shell on
-    4444) is accepted only when the source port is ephemeral, so a reply from such a service is not read as an opener."""
+def is_outbound_open(d, port=None, listening=frozenset()):
+    """True only for a connection the inside machine opened. The direction is decided from a real opener, not from
+    the ports alone:
+      * a SYN with no ACK is an opener, from any source port of 1024 or more (a SYN-ACK always carries ACK);
+      * a record whose flags show SYN and ACK is ambiguous (flags are the OR of a whole aggregation interval, so an
+        opener that went on to exchange data looks just like a server's reply). It counts only when the source port
+        is ephemeral (32768 or more) and the destination is not, which is how a client looks and a service does not;
+      * a record whose source port is a port this machine was SEEN accepting connections on (`listening`: the
+        interface and destination port of an accepted inbound TCP record in the same window) is a reply, never an opener.
+    Residual uncertainty: a service that listens on an ephemeral port and received no connection in the same window
+    cannot be told from a client; and flags alone never prove who spoke first (fixtures README, "check")."""
     flags, sp, dp = _int(d["tcp-flags"], 0, 255), _int(d["srcport"], 0, 65535), _int(d["dstport"], 0, 65535)
     if None in (flags, sp, dp) or d["flow-direction"] != "egress" or d["protocol"] != "6":
         return False
-    if d["action"] != "ACCEPT" or not flags & SYN or sp < 1024:
+    if d["action"] != "ACCEPT" or not flags & SYN or sp < 1024 or (d["interface-id"], sp) in listening:
         return False
-    if dp >= 1024 and not (sp >= EPHEMERAL and dp < EPHEMERAL):
+    if flags & ACK and not (sp >= EPHEMERAL and dp < EPHEMERAL):
         return False
     return port is None or dp == port
 
@@ -81,14 +86,24 @@ def summarise_flow(lines, policy, now_iso=None):
     rows, invalid, total = OrderedDict(), 0, 0
     overflow = 0
     exclude_private = policy["first_seen"]["private_ranges_excluded"]
+    listening, candidates = set(), []
     for d in parse_flow_lines(lines):
         if d is None:
             invalid += 1
             continue
         total += 1
+        if d["flow-direction"] == "ingress" and d["protocol"] == "6" and d["action"] == "ACCEPT":
+            dp = _int(d["dstport"], 0, 65535)
+            if dp is not None:
+                listening.add((d["interface-id"], dp))          # something here accepted a connection on this port
+        elif len(candidates) < MAX_CANDIDATES:
+            candidates.append(d)
+        else:
+            overflow += 1
+    for d in candidates:
         src, dst = parse_ip(d["srcaddr"]), parse_ip(d["dstaddr"])
         sid = source_id(d)
-        if not (src and dst and sid) or not is_outbound_open(d):
+        if not (src and dst and sid) or not is_outbound_open(d, listening=listening):
             continue
         if not is_special_address(src):          # the machine inside has a private address
             continue

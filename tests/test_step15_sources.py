@@ -132,7 +132,8 @@ def test_ports_above_1023_count_as_openers_only_from_an_ephemeral_source_port():
     assert [(r["port"], r["source_ip"]) for r in ok] == [(4444, "10.0.1.10")]
     assert rows_of(fl("198.51.100.90", 8080, sp=8080, flags=18)) == []                 # a reply from a service on 8080: not an opener
     assert rows_of(fl("198.51.100.90", 40000)) == []                                    # to an ephemeral port: not read as an opener
-    assert rows_of(fl("198.51.100.90", 443, sp=1100))                                    # the low-port rule is as before
+    assert rows_of(fl("198.51.100.90", 443, sp=1100, flags=2))                           # a lone SYN is an opener from any source port of 1024 or more
+    assert rows_of(fl("198.51.100.90", 443, sp=1100)) == []                              # SYN and ACK together from a non-ephemeral port is ambiguous (v0.1.1): not read as an opener
 
 
 def test_a_new_port_is_one_finding_and_a_known_port_is_silent():

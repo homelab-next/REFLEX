@@ -81,3 +81,38 @@ def test_the_unusable_share_raises_an_event_and_a_count(env, monkeypatch):
     assert out["waf_invalid_lines"] == 30 and out["waf_oversized_lines"] == 30 and out["waf_unusable_share_pct"] == 60
     alerts = [json.loads(aws.get_text(cfg.work_bucket, k)) for k, _ in aws.list_keys(cfg.work_bucket, "findings/")]
     assert any(a["type"] == "log_quality" and a["data"]["unusable"] == "60" for a in alerts)
+
+
+# ---- item 3: a reply from a service on a high port is not an outbound SSH ------------------------------
+from helpers import FIX
+from reflex.contracts import default_policy
+from reflex.flow import FLOW_FORMAT, summarise_flow
+
+_HDR = " ".join(f.strip("${}") for f in FLOW_FORMAT.split())
+
+
+def _flow(src, dst, sp, dp, flags, direction, start=1797069610):
+    return (f"2 111122223333 eni-0aaa1111bbbb2222c {src} {dst} {sp} {dp} 6 20 3000 {start} {start + 60} ACCEPT OK "
+            f"i-0abc1234567890def {direction} {flags} {src} {dst}")
+
+
+def _out(lines):
+    return [(r["destination"], r["port"]) for r in summarise_flow([_HDR, *lines], default_policy())["outbound"]]
+
+
+def test_a_syn_from_a_low_attacker_port_to_a_high_service_does_not_make_the_reply_an_outbound_ssh():
+    attack = [_flow("203.0.113.9", "10.0.1.10", 22, 8080, 2, "ingress"),            # attacker's SYN, source port 22, to our service on 8080
+              _flow("10.0.1.10", "203.0.113.9", 8080, 22, 18, "egress")]            # our SYN-ACK back: aggregated flags show SYN and ACK
+    assert _out(attack) == []
+
+
+def test_a_reply_from_a_service_in_the_ephemeral_range_is_excluded_when_the_service_was_seen_inbound():
+    lines = [_flow("203.0.113.9", "10.0.1.10", 22, 40000, 2, "ingress"), _flow("10.0.1.10", "203.0.113.9", 40000, 22, 18, "egress")]
+    assert _out(lines) == []
+    assert _out(lines[1:]) == [("203.0.113.9", 22)]          # residual: with no inbound record in the window it cannot be told apart
+
+
+def test_a_real_opener_is_still_seen():
+    assert _out([_flow("10.0.1.10", "198.51.100.77", 49152, 22, 19, "egress")]) == [("198.51.100.77", 22)]       # SYN, ACK and FIN aggregated
+    assert _out([_flow("10.0.1.10", "198.51.100.77", 8080, 22, 2, "egress")]) == [("198.51.100.77", 22)]          # a lone SYN is an opener from any source port
+    assert _out([_flow("10.0.1.10", "198.51.100.77", 8080, 22, 18, "egress")]) == []                              # SYN-ACK from a low port: a reply
