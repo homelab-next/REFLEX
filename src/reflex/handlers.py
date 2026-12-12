@@ -3,7 +3,7 @@ run one stage, return counts only (never bodies or secrets)."""
 import json
 import logging
 
-from . import approval, breaker, checks, config, connectors, enforce, kill, stages, webhook
+from . import approval, breaker, checks, config, connectors, enforce, kill, report, stages, webhook
 from .untrusted import clean_text
 from .aws_io import Aws, now_iso
 
@@ -123,3 +123,16 @@ def slack_handler(event, context=None):
 
 def teams_handler(event, context=None):
     return deliver_teams(event)
+
+
+def guardduty_handler(event, context=None):
+    """SQS-triggered: GuardDuty findings that EventBridge put in the queue. A body that does not parse is dropped and
+    counted, never retried (a poison message cannot loop); the queue's own redrive covers a failure to write."""
+    cfg = config.from_env()
+    bodies = [rec["body"] for rec in (event or {}).get("Records", [])]
+    out = stages.guardduty_stage(Aws(), cfg, bodies, now_iso())
+    log.info(json.dumps({"stage": "guardduty", **out}))
+    return out
+
+
+report_handler = _run(report.weekly)

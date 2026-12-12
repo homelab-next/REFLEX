@@ -20,7 +20,7 @@ ALLOWED_TYPES = {
     "AWS::DynamoDB::Table", "AWS::SSM::Parameter", "AWS::WAFv2::IPSet", "AWS::WAFv2::RuleGroup",
     "AWS::WAFv2::WebACL", "AWS::WAFv2::LoggingConfiguration", "AWS::EC2::FlowLog", "AWS::SNS::Topic",
     "AWS::SNS::Subscription", "AWS::SQS::Queue", "AWS::SQS::QueuePolicy", "AWS::Logs::LogGroup",
-    "AWS::SNS::TopicPolicy", "AWS::Lambda::Permission", "AWS::CloudWatch::Alarm"}
+    "AWS::SNS::TopicPolicy", "AWS::Lambda::Permission", "AWS::CloudWatch::Alarm", "AWS::Events::Rule"}
 
 ROLES = {k: v for k, v in R.items() if v["Type"] == "AWS::IAM::Role"}
 PEOPLE_ROLES = {"ApproverRole"}         # for people, not for a function
@@ -38,6 +38,8 @@ EXPECTED_ACTIONS = {
     "BreakerRole": {"s3:GetObject", "s3:ListBucket", "s3:PutObject", "ssm:GetParameter", "lambda:InvokeFunction", "logs:CreateLogStream", "logs:PutLogEvents"},
     "CheckRole": {"wafv2:GetRuleGroup", "wafv2:GetIPSet", "wafv2:ListWebACLs", "wafv2:GetWebACL", "s3:GetObject", "s3:PutObject", "dynamodb:PutItem", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
     "NormaliseRole": {"s3:GetObject", "s3:ListBucket", "s3:PutObject", "dynamodb:Query", "sns:Publish", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "GuardDutyRole": {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility", "s3:PutObject", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "ReportRole": {"s3:GetObject", "s3:ListBucket", "s3:PutObject", "dynamodb:GetItem", "dynamodb:Query", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
     "ApproveRole": {"dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "logs:CreateLogStream", "logs:PutLogEvents"},
     "ApproverRole": {"lambda:InvokeFunction", "dynamodb:GetItem", "dynamodb:Query"},
     "SlackRole": {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility", "secretsmanager:GetSecretValue", "logs:CreateLogStream", "logs:PutLogEvents"},

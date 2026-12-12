@@ -11,7 +11,7 @@ KINDS = ("watch_address", "rate_limit", "decoy_path", "path_match", "header_matc
 SLICE_KINDS = ("watch_address", "decoy_path", "rate_limit")   # the kinds the product builds so far
 HEADER_NAMES = ("user-agent", "referer", "x-forwarded-for", "host", "origin")
 SOURCE_TYPES = ("heuristic", "model")
-EVIDENCE_TABLES = ("addresses", "paths", "decoy_hits", "actors")
+EVIDENCE_TABLES = ("addresses", "paths", "decoy_hits", "actors", "login")
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{6,63}$")
 TS_RE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$")
 MAX_REASON = 240
@@ -147,8 +147,12 @@ def check_first_seen_record(r):
         return [f"first-seen keys must be pk, sk, first_seen, last_seen, count, ttl; got {sorted(r)}"]
     if not (isinstance(r["pk"], str) and 1 <= len(r["pk"]) <= 100):
         e.append("pk (source: instance id or ENI id) must be 1..100 characters")
-    if not (isinstance(r["sk"], str) and re.fullmatch(r"[0-9a-fA-F:.\/]+\|\d{1,5}", r["sk"])):
-        e.append("sk must be <destination>|<port>")
+    sk = r["sk"] if isinstance(r["sk"], str) else ""
+    if isinstance(r["pk"], str) and r["pk"].startswith("dest#"):          # who has contacted this destination
+        if not re.fullmatch(r"[A-Za-z0-9_.:#/-]{1,100}", sk):
+            e.append("sk of a destination row must be the source (or group) key")
+    elif not re.fullmatch(r"[0-9a-fA-F:.\/]+\|\d{1,5}|port#\d{1,5}|country#[A-Z]{2}", sk):
+        e.append("sk must be <destination>|<port>, port#<n> or country#<CC>")
     for k in ("first_seen", "last_seen"):
         if not (isinstance(r[k], str) and TS_RE.match(r[k])):
             e.append(f"{k} must be an ISO-8601 UTC time")
@@ -195,7 +199,14 @@ def default_policy():
                          "tokens_per_month": 1500000, "max_proposals": 5, "include_text": False},
         "first_seen": {"learning_days": 7, "port22_alerts_during_learning": True,
                        "forget_days": 90, "max_alerts_per_run": 10,
-                       "private_ranges_excluded": True},
+                       "private_ranges_excluded": True,
+                       "new_port": True, "new_country": True, "rare_destination": True, "rare_max_sources": 2,
+                       "busy_ports": [80, 443],            # for these the destination is recorded as its /24 (a /64 for IPv6)
+                       "group_by": "instance",             # or "subnet": the source is its private /24, for machines that are replaced often
+                       "groups": [],                       # [{"name": "web", "cidr": "10.0.1.0/24"}]: sources in a range share one key
+                       "known": []},                       # ["203.0.113.0/24", "198.51.100.7/32|8443"]: connections the customer knows; recorded, never alerted
+        "guardduty": {"types": ["UnauthorizedAccess:EC2/SSHBruteForce", "UnauthorizedAccess:EC2/RDPBruteForce", "Recon:EC2/Portscan"],
+                      "second_opinion_types": ["Behavior:EC2/NetworkPortUnusual", "UnauthorizedAccess:EC2/SSHBruteForce"]},
     }
 
 
@@ -204,8 +215,42 @@ _POLICY_SHAPE = {
     "proxy_list": list, "protected_paths": list, "decoy_paths": dict, "thresholds": dict,
     "caps": dict, "widest_range_v4_prefix": int, "shadow": dict, "scoring": dict,
     "expiry": dict, "first_seen": dict, "model_limits": dict, "autonomy": dict,
-    "decoy_response": str, "breaker": dict, "alerts": dict, "login_paths": list, "login": dict,
+    "decoy_response": str, "breaker": dict, "alerts": dict, "login_paths": list, "login": dict, "guardduty": dict,
 }
+
+
+GD_TYPE_RE = re.compile(r"^[A-Za-z0-9:/_.!-]{3,100}$")
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+
+
+def parse_known(entry):
+    """'cidr' or 'cidr|port' -> (network, port or None), or None if it is neither."""
+    if not isinstance(entry, str) or entry.count("|") > 1:
+        return None
+    cidr, _, port = entry.partition("|")
+    net = parse_network(cidr)
+    if net is None or (port and not (port.isdigit() and 1 <= int(port) <= 65535)):
+        return None
+    return net, (int(port) if port else None)
+
+
+def _check_first_seen_lists(fs):
+    if not isinstance(fs, dict):
+        return []
+    e = []
+    bp = fs.get("busy_ports", [])
+    if not (isinstance(bp, list) and len(bp) <= 50 and all(isinstance(x, int) and not isinstance(x, bool) and 1 <= x <= 65535 for x in bp)):
+        e.append("first_seen.busy_ports must be a list of ports")
+    if fs.get("group_by", "instance") not in ("instance", "subnet"):
+        e.append("first_seen.group_by must be instance or subnet")
+    gs = fs.get("groups", [])
+    if not (isinstance(gs, list) and len(gs) <= 100 and all(isinstance(g, dict) and set(g) == {"name", "cidr"} and isinstance(g["name"], str)
+                                                              and NAME_RE.match(g["name"]) and parse_network(g["cidr"]) is not None for g in gs)):
+        e.append('first_seen.groups must be a list of {"name": ..., "cidr": ...}')
+    kn = fs.get("known", [])
+    if not (isinstance(kn, list) and len(kn) <= 500 and all(parse_known(k) is not None for k in kn)):
+        e.append('first_seen.known entries must be "cidr" or "cidr|port"')
+    return e
 
 
 def check_policy(doc):
@@ -241,11 +286,21 @@ def check_policy(doc):
     for p in doc.get("login_paths", []) if isinstance(doc.get("login_paths"), list) else []:
         if not (isinstance(p, str) and p.startswith("/") and len(p) <= 200 and p != "/"):
             e.append("login_paths entries must be paths starting with / (not the root)")
+    e += _check_first_seen_lists(doc.get("first_seen"))
+    gd = doc.get("guardduty")
+    if isinstance(gd, dict):
+        for k, v in gd.items():
+            if k not in base["guardduty"]:
+                e.append(f"unknown key guardduty.{k}")
+            elif not (isinstance(v, list) and all(isinstance(t, str) and GD_TYPE_RE.match(t) for t in v) and len(v) <= 50):
+                e.append(f"guardduty.{k} must be a list of finding type names")
     for sect in ("thresholds", "caps", "shadow", "scoring", "expiry", "first_seen", "model_limits", "autonomy", "breaker", "alerts", "login"):
         if isinstance(doc.get(sect), dict):
             for k, v in doc[sect].items():
                 if k not in base[sect]:
                     e.append(f"unknown key {sect}.{k}")
+                elif isinstance(base[sect][k], (list, str)):
+                    continue                    # lists and strings are checked by name above
                 elif sect == "expiry":       # the customer's choice, including "never"; zero would mean at once
                     if not (v == "never" or (isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0)):
                         e.append(f"{sect}.{k} must be a positive number or \"never\"")

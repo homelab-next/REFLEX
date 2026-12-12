@@ -57,15 +57,22 @@ def source_id(d):
     return eni if ENI_RE.match(eni) else None
 
 
+EPHEMERAL = 32768        # Linux's ephemeral ports start here (Windows' at 49152); a reply from a service leaves from below it
+
+
 def is_outbound_open(d, port=None):
-    """True only for a connection the inside machine opened: egress, TCP, accepted, the
-    SYN flag seen, a high source port and a low destination port. Replies to inbound
-    connections leave from the service port and never match. (Check: aggregated flags
-    cannot tell a reply from an opener by themselves; the ports do.)"""
+    """True only for a connection the inside machine opened: egress, TCP, accepted, the SYN flag seen,
+    a high source port and a destination port outside the ephemeral range. Replies to inbound connections
+    leave from the service port, so they match only if the service listens in the ephemeral range, which
+    is rare and is the one thing this misses. (Check: aggregated flags cannot tell a reply from an opener
+    by themselves; the ports do.) A destination port of 1024 or more (a new service on 8080, a shell on
+    4444) is accepted only when the source port is ephemeral, so a reply from such a service is not read as an opener."""
     flags, sp, dp = _int(d["tcp-flags"], 0, 255), _int(d["srcport"], 0, 65535), _int(d["dstport"], 0, 65535)
     if None in (flags, sp, dp) or d["flow-direction"] != "egress" or d["protocol"] != "6":
         return False
-    if d["action"] != "ACCEPT" or not flags & SYN or sp < 1024 or (port is None and dp >= 1024):
+    if d["action"] != "ACCEPT" or not flags & SYN or sp < 1024:
+        return False
+    if dp >= 1024 and not (sp >= EPHEMERAL and dp < EPHEMERAL):
         return False
     return port is None or dp == port
 
@@ -98,7 +105,7 @@ def summarise_flow(lines, policy, now_iso=None):
         elif len(rows) >= MAX_ROWS:
             overflow += 1
         else:
-            rows[key] = {"source": sid, "destination": dst, "port": port, "count": 1, "first_ts": start}
+            rows[key] = {"source": sid, "source_ip": src, "destination": dst, "port": port, "count": 1, "first_ts": start}
     out = sorted(rows.values(), key=lambda r: (r["first_ts"], r["source"], r["destination"], r["port"]))
     for r in out:
         r["first_seen_at"] = datetime.fromtimestamp(r["first_ts"], tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

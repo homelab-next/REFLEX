@@ -79,7 +79,12 @@ def _evidence_for_rate(f, p, ctx):
     floor = ctx.policy["thresholds"]["evidence_floor_requests"]
     s = ctx.summary
     for r in p["evidence"]:
-        if r["table"] == "actors":
+        if r["table"] == "login" and f["count_by"] == "address":       # a customer-named login path, in the summary's own rows
+            if f["path_prefix"] in ctx.policy["login_paths"]:
+                for a in s.get("login", []):
+                    if r["key"] == f"{a['ip']} {a['path']}" and a["path"] == f["path_prefix"] and a["max_5min"] > ctx.policy["login"]["requests_per_5min"]:
+                        return True
+        elif r["table"] == "actors":
             for a in s["actors"]:
                 if a["key"] == r["key"] and a["requests"] >= floor and a.get("top_prefix") == f["path_prefix"]:
                     if f["count_by"] == "address" or f["count_by"] == a["key_type"] + "_path":

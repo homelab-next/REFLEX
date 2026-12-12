@@ -1,0 +1,49 @@
+{
+ "version": "0",
+ "id": "11111111-2222-3333-4444-666666666666",
+ "detail-type": "GuardDuty Finding",
+ "source": "aws.guardduty",
+ "account": "111122223333",
+ "time": "2026-12-12T10:05:00Z",
+ "region": "us-east-1",
+ "resources": [],
+ "detail": {
+  "schemaVersion": "2.0",
+  "accountId": "111122223333",
+  "region": "us-east-1",
+  "id": "11112222333344445555666677778888",
+  "type": "UnauthorizedAccess:EC2/SSHBruteForce",
+  "severity": 5,
+  "createdAt": "2026-12-12T10:00:00.000Z",
+  "updatedAt": "2026-12-12T10:04:00.000Z",
+  "title": "203.0.113.50 is performing SSH brute force attacks against i-0abc1234567890def.",
+  "description": "Invented example finding.",
+  "resource": {
+   "resourceType": "Instance",
+   "instanceDetails": {
+    "instanceId": "i-0abc1234567890def"
+   }
+  },
+  "service": {
+   "serviceName": "guardduty",
+   "count": 3,
+   "action": {
+    "actionType": "NETWORK_CONNECTION",
+    "networkConnectionAction": {
+     "connectionDirection": "INBOUND",
+     "blocked": false,
+     "remoteIpDetails": {
+      "ipAddressV4": "203.0.113.50"
+     },
+     "remotePortDetails": {
+      "port": 51000
+     },
+     "localPortDetails": {
+      "port": 22
+     },
+     "protocol": "TCP"
+    }
+   }
+  }
+ }
+}

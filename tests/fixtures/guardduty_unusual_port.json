@@ -1,0 +1,49 @@
+{
+ "version": "0",
+ "id": "11111111-2222-3333-4444-777777777777",
+ "detail-type": "GuardDuty Finding",
+ "source": "aws.guardduty",
+ "account": "111122223333",
+ "time": "2026-12-12T10:05:00Z",
+ "region": "us-east-1",
+ "resources": [],
+ "detail": {
+  "schemaVersion": "2.0",
+  "accountId": "111122223333",
+  "region": "us-east-1",
+  "id": "99998888777766665555444433332222",
+  "type": "Behavior:EC2/NetworkPortUnusual",
+  "severity": 2,
+  "createdAt": "2026-12-12T10:00:00.000Z",
+  "updatedAt": "2026-12-12T10:10:00.000Z",
+  "title": "Unusual port used by i-0abc1234567890def.",
+  "description": "Invented example finding.",
+  "resource": {
+   "resourceType": "Instance",
+   "instanceDetails": {
+    "instanceId": "i-0abc1234567890def"
+   }
+  },
+  "service": {
+   "serviceName": "guardduty",
+   "count": 3,
+   "action": {
+    "actionType": "NETWORK_CONNECTION",
+    "networkConnectionAction": {
+     "connectionDirection": "OUTBOUND",
+     "blocked": false,
+     "remoteIpDetails": {
+      "ipAddressV4": "198.51.100.90"
+     },
+     "remotePortDetails": {
+      "port": 4444
+     },
+     "localPortDetails": {
+      "port": 49152
+     },
+     "protocol": "TCP"
+    }
+   }
+  }
+ }
+}

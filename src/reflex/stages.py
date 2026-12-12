@@ -9,7 +9,7 @@ from . import apply as apply_mod
 from . import enforce
 from . import events as ev
 from . import first_seen as fs
-from . import agent, alerts, heuristics, validate as val
+from . import agent, alerts, guardduty, heuristics, validate as val
 from . import connectors as conn
 from . import rulebuilder as rb
 from .aws_io import Aws
@@ -50,7 +50,7 @@ def summarise(aws, cfg, now):
     policy = get_policy(aws, cfg)
     since = _dt(now) - timedelta(minutes=cfg.window_minutes)
     decoys = sorted(set(policy["decoy_paths"]["suggested"]) | set(policy["decoy_paths"]["confirmed"]))
-    waf = summarise_waf(_read_lines(aws, cfg, since, "/WAFLogs/"), decoys)
+    waf = summarise_waf(_read_lines(aws, cfg, since, "/WAFLogs/"), decoys, login_paths=policy["login_paths"])
     flow = summarise_flow(_read_lines(aws, cfg, since, "/vpcflowlogs/"), policy, now)
     aws.put_object(cfg.work_bucket, f"summaries/waf/{now}.json", json.dumps(waf))
     aws.put_object(cfg.work_bucket, f"summaries/flow/{now}.json", json.dumps(flow))
@@ -58,16 +58,37 @@ def summarise(aws, cfg, now):
 
 
 # ---- 2. first seen ----------------------------------------------------------------
+def _countries(aws, cfg):
+    """The customer's own address-to-country table, if they put one at config/countries.json in the work bucket."""
+    try:
+        return fs.load_country_table(aws.get_json(cfg.work_bucket, "config/countries.json"))
+    except Exception:           # no table (or an unreadable one): country detection is off
+        return None
+
+
 def first_seen(aws, cfg, now, store=None):
     policy = get_policy(aws, cfg)
     store = store or fs.DynamoStore(aws, cfg.first_seen_table)
-    n = 0
+    countries = _countries(aws, cfg) if policy["first_seen"]["new_country"] else None
+    gd = guardduty.recent(aws, cfg, now)
+    n = raised = 0
     for key, summary in _recent_summaries(aws, cfg, "flow", _dt(now) - timedelta(minutes=cfg.window_minutes)):
-        for f in fs.process(summary["outbound"], store, policy, now):
+        for f in fs.process(summary["outbound"], store, policy, now, countries):
+            f = guardduty.second_opinion(f, gd, policy) or f          # GuardDuty agrees: one step more severe
             uid = ev.stable_id("finding", f["key"])
             aws.put_object(cfg.work_bucket, f"findings/{now[:10]}/{uid}.json", json.dumps(f))
             n += 1
-    return {"findings": n}
+    # a finding from the last hour that GuardDuty has only now caught up with: rewritten under the same id, one step more severe
+    for k, _ in aws.list_keys(cfg.work_bucket, "findings/", _dt(now) - timedelta(hours=1), 200):
+        try:
+            old = aws.get_json(cfg.work_bucket, k)
+            new = guardduty.second_opinion(old, gd, policy) if isinstance(old, dict) and "data" in old and "severity" in old else None
+        except Exception:       # noqa: BLE001 - not one of ours; leave it
+            continue
+        if new:
+            aws.put_object(cfg.work_bucket, k, json.dumps(new))
+            raised += 1
+    return {"findings": n, "raised": raised}
 
 
 # ---- 3. propose (level 0: heuristics; level 1: plus one small model, if the customer turned it on) ----
@@ -102,9 +123,10 @@ def propose(aws, cfg, now, invoke=None, usage=None):
         from .model import bedrock_invoke
         invoke = lambda system, user, max_tokens: bedrock_invoke(cfg.model_id, system, user, max_tokens, region=cfg.names.region)  # noqa: E731
     usage = usage or LedgerUsage(aws, cfg)
+    gd = guardduty.recent(aws, cfg, now)
     n = 0
     for key, summary in _recent_summaries(aws, cfg, "waf", _dt(now) - timedelta(minutes=cfg.window_minutes)):
-        proposals = heuristics.propose(summary, policy, now)
+        proposals = heuristics.propose(summary, policy, now, gd)
         if level:
             extra, events = agent.propose(summary, policy, now, proposals, invoke, cfg.model_id, usage)
             have = {p["id"] for p in proposals}
@@ -118,6 +140,10 @@ def propose(aws, cfg, now, invoke=None, usage=None):
                 aws.put_item(cfg.ledger_table, dict(row, sk=f"EVENT#{now}#proposed"))
                 n += 1
     return {"proposed": n}
+
+
+def guardduty_stage(aws, cfg, bodies, now):
+    return guardduty.ingest(aws, cfg, bodies, now)
 
 
 # ---- 4. validate ------------------------------------------------------------------------

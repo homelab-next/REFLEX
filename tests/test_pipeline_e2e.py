@@ -55,7 +55,7 @@ def test_first_slice_end_to_end(pipeline):
     aws, cfg, queue = pipeline
     # ---- one cycle: summarise, first-seen, propose, validate, score(replay), apply ----
     assert stages.summarise(aws, cfg, T1)["waf_requests"] > 500
-    assert stages.first_seen(aws, cfg, T1) == {"findings": 1}
+    assert stages.first_seen(aws, cfg, T1) == {"findings": 1, "raised": 0}
     assert stages.propose(aws, cfg, T1)["proposed"] == 5
     assert stages.validate(aws, cfg, T1) == {"validated": 5, "rejected": 0}
     assert stages.score_stage(aws, cfg, T1)["cleared"] == 5
@@ -125,7 +125,7 @@ def test_second_cycle_is_quiet(pipeline):
     group, _ = aws.get_rule_group(cfg.shadow_group_arn)
     assert len(group["Rules"]) == 3
     assert len(aws.get_ip_set(cfg.watch_set_arn)[0]["Addresses"]) == 3
-    assert stages.first_seen(aws, cfg, T2) == {"findings": 0}
+    assert stages.first_seen(aws, cfg, T2) == {"findings": 0, "raised": 0}
 
 
 def test_hostile_logs_do_not_move_the_pipeline(pipeline):

@@ -62,7 +62,7 @@ def test_hostile_input():
     assert {"ip": "203.0.113.96", "path": "/.env", "requests": 1} in s["decoy_hits"]
     # the summary has no keys beyond the fixed shape
     assert set(s) == {"kind", "version", "window", "totals", "addresses", "paths", "countries",
-                      "user_agents", "rule_matches", "decoy_hits", "actors", "overflow", "note"}
+                      "user_agents", "rule_matches", "decoy_hits", "actors", "login", "overflow", "note"}
 
 
 def test_bounded_size():

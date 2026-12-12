@@ -13,7 +13,7 @@ DEFAULT_CAPS = {"addresses": 50, "paths": 50, "countries": 20, "user_agents": 20
                 "rules": 20, "decoy_hits": 50, "actors": 20,
                 "tracked_addresses": 5000, "tracked_paths": 20000, "tracked_actors": 500,
                 "actor_sequence": 200, "path_order": 8, "line_bytes": 16384,
-                "address_sequence": 60, "actor_addresses": 10}
+                "address_sequence": 60, "actor_addresses": 10, "login_rows": 50, "login_tracked": 2000}
 
 
 def iso(ms):
@@ -118,9 +118,21 @@ def common_dir(paths, share=0.8):
     return clean_text(out, 120) if len(out) > 1 else ""
 
 
-def summarise_waf(lines, decoy_paths=(), caps=None):
+def _max_in_window(times, span_ms=300000):
+    """The most requests in any span_ms window (times sorted)."""
+    best = lo = 0
+    for hi, t in enumerate(times):
+        while t - times[lo] >= span_ms:
+            lo += 1
+        best = max(best, hi - lo + 1)
+    return best
+
+
+def summarise_waf(lines, decoy_paths=(), caps=None, login_paths=()):
     caps = dict(DEFAULT_CAPS, **(caps or {}))
     decoys = set(decoy_paths)
+    logins = set(login_paths)
+    login_times = defaultdict(list)
     total = invalid = 0
     addr = {}
     path_clients = defaultdict(set)
@@ -172,6 +184,8 @@ def summarise_waf(lines, decoy_paths=(), caps=None):
                 rules[(cr, "COUNT")] += 1
         if path in decoys:
             decoy_hits[(r["ip"], path)] += 1
+        if path in logins and (len(login_times[(r["ip"], path)]) < 2000 and (len(login_times) <= caps["login_tracked"])):
+            login_times[(r["ip"], path)].append(r["ts"])
         key = r["ja4"] or r["ja3"]
         if key:
             ac = actors.get(key)
@@ -239,6 +253,8 @@ def summarise_waf(lines, decoy_paths=(), caps=None):
         "decoy_hits": [{"ip": ip, "path": p, "requests": n}
                        for (ip, p), n in sorted(decoy_hits.items(), key=lambda kv: (-kv[1], kv[0]))[:caps["decoy_hits"]]],
         "actors": actor_rows,
+        "login": [{"ip": ip, "path": clean_text(p, 120), "requests": len(ts), "max_5min": _max_in_window(sorted(ts))}
+                  for (ip, p), ts in sorted(login_times.items(), key=lambda kv: (-_max_in_window(sorted(kv[1])), kv[0]))[:caps["login_rows"]]],
         "overflow": dict(overflow),
         "note": "All strings in this summary came from logs and are untrusted data.",
     }

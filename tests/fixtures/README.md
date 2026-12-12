@@ -13,7 +13,7 @@ Everything here is invented. Accounts are AWS's documentation account `111122223
 | `waf_history.jsonl` | four earlier days of the same honest clients, for "established client" scoring |
 | `waf_after_shadow.jsonl` | traffic half an hour later, for the shadow score |
 | `flow_*.log` | VPC Flow Logs in the custom format, header line first |
-| `guardduty_finding.json` | one EventBridge-delivered GuardDuty finding. Not read by the first slice (GuardDuty is step 15) |
+| `guardduty_finding.json`, `guardduty_inbound.json`, `guardduty_unusual_port.json` | EventBridge-delivered GuardDuty findings, written by hand: outbound SSH brute force from the test instance, an INBOUND SSH brute force from `203.0.113.50`, and an unusual-port finding (`Behavior:EC2/NetworkPortUnusual`) for the same instance. Read by step 15 |
 
 ## Field names I could not verify
 
@@ -21,5 +21,5 @@ These were written from memory of AWS's documentation, with no access to AWS or 
 
 - **WAF logs:** the top-level names `ja3Fingerprint` and `ja4Fingerprint` (and whether they appear at all on a given front: ALB, CloudFront, API Gateway); the exact shape of `nonTerminatingMatchingRules` entries (`ruleId`, `action`); `terminatingRuleMatchDetails`; `responseCodeSent`; that `timestamp` is an integer in milliseconds; that S3 delivery is gzip-compressed JSON lines under `AWSLogs/<account>/WAFLogs/<region>/<web ACL>/...`.
 - **VPC Flow Logs:** the names `flow-direction`, `tcp-flags`, `instance-id`, `pkt-srcaddr`, `pkt-dstaddr` in the custom format; that the S3 file begins with a header line of field names; the path `AWSLogs/<account>/vpcflowlogs/<region>/...`; and above all **whether TCP flags can mark the side that opened a connection**. Flags are the OR of every packet in the aggregation interval, so an opener's record and a server's reply can both show SYN and ACK. The first slice therefore also requires egress, a source port of 1024 or more, and destination port 22; replies to inbound SSH leave from port 22 and never match.
-- **GuardDuty:** the finding type name `UnauthorizedAccess:EC2/SSHBruteForce` and the layout of `service.action.networkConnectionAction`.
+- **GuardDuty:** the finding type names `UnauthorizedAccess:EC2/SSHBruteForce` and `Behavior:EC2/NetworkPortUnusual`, the layout of `service.action.networkConnectionAction`, that `connectionDirection` is `INBOUND` when the remote side attacks the machine, and that `resource.instanceDetails.instanceId` names the machine.
 - **OCSF:** class numbers 2004 and 3004, category numbers, activity numbers and the pinned version `1.3.0`.

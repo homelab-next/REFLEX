@@ -70,7 +70,7 @@ def test_replies_and_inbound_raise_none(store):
 def test_after_learning_period_alert_is_not_marked(store):
     pol = default_policy()
     process([], store, pol, "2026-12-01T00:00:00Z")                    # learning starts
-    f = process(rows("flow_run1.log"), store, pol, "2026-12-12T10:15:00Z")
+    f = [x for x in process(rows("flow_run1.log"), store, pol, "2026-12-12T10:15:00Z") if x["type"] == "first_time_outbound"]
     assert len(f) == 1 and f[0]["data"]["during_learning"] == "false"
 
 

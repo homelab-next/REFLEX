@@ -1,0 +1,51 @@
+"""The weekly report (design section 14: "it is how a customer comes to trust the thing"): one scheduled
+function over the ledger. It says what was proposed, shadowed, promoted, discarded, refused and expired in
+the last 7 days (by each row's current state), how many model tokens this month used, and, for each login
+path the customer named, a suggested rate limit from the observed spread of honest clients.
+It does not scan the logs, so it does not say how many requests the rules blocked: that is in WAF's own
+metrics. It becomes one self-category event through the normal path, so every connector gets it."""
+import json
+from datetime import datetime, timedelta, timezone
+
+from . import alerts
+from .contracts import load_policy
+from .heuristics import tune_limit
+
+FMT = "%Y-%m-%dT%H:%M:%SZ"
+STATES = ("proposed", "rejected", "shadow", "scored", "waiting", "approved", "refused", "promoted", "discarded",
+          "expired", "rolled_back", "drift_stopped", "apply_failed")
+
+
+def suggestions(summary, policy):
+    n = policy["login"]["requests_per_5min"]
+    out = []
+    for path in policy["login_paths"]:
+        rows = [r for r in (summary or {}).get("login", []) if r["path"] == path and r["max_5min"] <= n]
+        if rows:
+            honest = max(r["max_5min"] for r in rows)
+            out.append(f"{path}: the busiest honest client sent {honest} in 5 minutes; a limit of {tune_limit(honest, n)} would leave it alone")
+        else:
+            out.append(f"{path}: no honest login traffic in the latest window, so no suggestion")
+    return out
+
+
+def weekly(aws, cfg, now):
+    policy = load_policy(aws.get_parameter(cfg.policy_param))
+    t = datetime.strptime(now, FMT).replace(tzinfo=timezone.utc)
+    since = (t - timedelta(days=7)).strftime(FMT)
+    counts = {s: len(aws.query_state(cfg.ledger_table, s, since=since, limit=500)) for s in STATES}
+    month = aws.get_item(cfg.ledger_table, "usage-month-" + now[:7], "TOKENS")
+    tokens = int(month["tokens"]) if month else 0
+    latest = aws.list_keys(cfg.work_bucket, "summaries/waf/", t - timedelta(days=1), 1)
+    sugg = suggestions(aws.get_json(cfg.work_bucket, latest[-1][0]) if latest else None, policy)
+    year, week, _ = t.isocalendar()
+    data = {s: str(n) for s, n in counts.items()}
+    data["model_tokens_this_month"] = str(tokens)
+    data["mode"] = policy["mode"]
+    for i, text in enumerate(sugg[:5]):
+        data[f"suggestion_{i + 1}"] = text
+    desc = (f"Last 7 days, by current state: {counts['proposed']} proposed, {counts['shadow']} in shadow, {counts['promoted']} promoted, "
+            f"{counts['discarded']} discarded, {counts['refused']} refused, {counts['waiting']} waiting for a person, {counts['expired']} expired. "
+            f"Mode {policy['mode']}. Model tokens this month: {tokens}.")
+    alerts.emit(aws, cfg, [alerts.alert(f"weekly|{year}-W{week:02d}", "info", "REFLEX weekly report", desc, now, "weekly_report", data)], now)
+    return {"report": 1, **{k: v for k, v in counts.items()}}

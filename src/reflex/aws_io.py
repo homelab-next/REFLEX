@@ -165,6 +165,12 @@ class Aws:
                                      ExpressionAttributeValues=item_to_ddb({":p": pk}))
         return [item_from_ddb(i) for i in r["Items"]]
 
+    def count_pk(self, table, pk, limit=10):
+        """How many items share this partition key, counting no more than `limit`."""
+        r = self.c("dynamodb").query(TableName=table, KeyConditionExpression="pk = :p", Select="COUNT", Limit=limit,
+                                     ExpressionAttributeValues=item_to_ddb({":p": pk}))
+        return int(r["Count"])
+
     def query_state(self, table, state, since=None, limit=100):
         cond, vals = "gsi_state = :s", {":s": state}
         if since:

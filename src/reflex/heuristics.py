@@ -122,13 +122,55 @@ def rotating_actor(summary, policy, now):
     return out
 
 
-HEURISTICS = (decoy_hit, loud_address, probing, path_mutation, rotating_actor)
+def guardduty_says_so(summary, policy, now, records=()):
+    """A GuardDuty finding of a listed type names a remote address that attacked this account (an INBOUND
+    connection), and that address also appears in the firewall logs: propose it for the watch set. The
+    summary's own row is the evidence; GuardDuty is the reason, a second opinion."""
+    listed = set(policy["guardduty"]["types"])
+    in_logs = {a["ip"] for a in summary["addresses"]}
+    out = []
+    for r in records:
+        if r["type"] in listed and r.get("direction") == "INBOUND" and r.get("remote_ip") in in_logs:
+            out.append(make("watch_address", {"address": _host(r["remote_ip"])},
+                            f"GuardDuty reported {r['type']} from this address, and it also appears in the firewall logs.",
+                            "guardduty", [{"table": "addresses", "key": r["remote_ip"]}], now))
+    return out
 
 
-def propose(summary, policy, now):
+def tune_limit(honest_max, ceiling, floor=10):
+    """A limit from the observed spread of honest clients: half as much again as the busiest honest client,
+    never below the firewall's lowest limit and never above the level that counts as pressure."""
+    return min(ceiling, max(floor, -(-int(honest_max * 3) // 2)))
+
+
+def login_pressure(summary, policy, now):
+    """Requests to a customer-named login path from one address exceed N per 5 minutes: a rate limit on that
+    path, counted per address, with the limit tuned to the busiest honest client of the same path."""
+    n = policy["login"]["requests_per_5min"]
+    rows = summary.get("login", [])
+    out = []
+    for path in policy["login_paths"]:
+        mine = [r for r in rows if r["path"] == path]
+        bad = sorted((r for r in mine if r["max_5min"] > n), key=lambda r: (-r["max_5min"], r["ip"]))
+        if not bad:
+            continue
+        honest = max([r["max_5min"] for r in mine if r["max_5min"] <= n], default=0)
+        limit = tune_limit(honest, n)
+        top = bad[0]
+        out.append(make("rate_limit", {"path_prefix": path, "limit": limit, "window_s": 300, "count_by": "address"},
+                        f"{len(bad)} address(es) sent more than {n} requests in 5 minutes to the login path; "
+                        f"the busiest honest client sent {honest}, so the limit is {limit}.",
+                        "login_pressure", [{"table": "login", "key": f"{top['ip']} {path}"}], now))
+    return out
+
+
+HEURISTICS = (decoy_hit, loud_address, probing, path_mutation, rotating_actor, login_pressure)
+
+
+def propose(summary, policy, now, guardduty=()):
     """All level-0 proposals for one summary, deduplicated by id, stable order."""
     seen, out = set(), []
-    for h in HEURISTICS:
+    for h in HEURISTICS + (lambda s, p, n: guardduty_says_so(s, p, n, guardduty),):
         for p in h(summary, policy, now):
             if p["id"] not in seen:
                 seen.add(p["id"])

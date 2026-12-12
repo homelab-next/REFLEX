@@ -82,6 +82,11 @@ Parameters:
     Default: 500
     MinValue: 1
     Description: The kill switch is pulled if the enforce group blocks more than this many requests in 5 minutes (the alarm path).
+  UseGuardDuty:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Route GuardDuty findings (through EventBridge into a queue) to REFLEX. REFLEX does not switch GuardDuty on; that is yours to do.
   RetentionDays:
     Type: Number
     Default: 90
@@ -97,6 +102,7 @@ Conditions:
   CreateTestAcl: !Equals [!Ref CreateTestWebAcl, "true"]
   HasVpc: !Not [!Equals [!Ref TestVpcId, ""]]
   HasWebhook: !Not [!Equals [!Ref WebhookSecretArn, ""]]
+  UseGD: !Equals [!Ref UseGuardDuty, "true"]
   HasEmail: !Not [!Equals [!Ref AlertEmail, ""]]
   HasSlack: !Not [!Equals [!Ref SlackSecretArn, ""]]
   HasTeams: !Not [!Equals [!Ref TeamsSecretArn, ""]]
@@ -580,6 +586,49 @@ Resources:
       TreatMissingData: notBreaching
       AlarmActions: [!Ref KillAlarmTopic]
 
+  GuardDutyDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Condition: UseGD
+    Properties:
+      QueueName: !Sub "${Prefix}-guardduty-dlq"
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+  GuardDutyQueue:
+    Type: AWS::SQS::Queue
+    Condition: UseGD
+    Properties:
+      QueueName: !Sub "${Prefix}-guardduty"
+      VisibilityTimeout: 180
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt GuardDutyDeadLetterQueue.Arn
+        maxReceiveCount: 5
+  GuardDutyRule:
+    Type: AWS::Events::Rule
+    Condition: UseGD
+    Properties:
+      Name: !Sub "${Prefix}-guardduty-findings"
+      Description: GuardDuty findings into the REFLEX queue. Findings arrive within about 5 minutes.
+      EventPattern:
+        source: [aws.guardduty]
+        detail-type: [GuardDuty Finding]
+      State: ENABLED
+      Targets:
+        - {Id: queue, Arn: !GetAtt GuardDutyQueue.Arn}
+  GuardDutyQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Condition: UseGD
+    Properties:
+      Queues: [!Ref GuardDutyQueue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: events.amazonaws.com}
+            Action: "sqs:SendMessage"
+            Resource: !GetAtt GuardDutyQueue.Arn
+            Condition: {ArnEquals: {"aws:SourceArn": !GetAtt GuardDutyRule.Arn}}
+
   # ------------------------------------------------------------------- log groups
   SummariseLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-summarise", RetentionInDays: 30}}
   FirstSeenLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-first-seen", RetentionInDays: 30}}
@@ -592,6 +641,8 @@ Resources:
   BreakerLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-breaker", RetentionInDays: 30}}
   CheckLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-check", RetentionInDays: 30}}
   DeliverLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-deliver", RetentionInDays: 30}}
+  GuardDutyLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-guardduty", RetentionInDays: 30}}
+  ReportLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-report", RetentionInDays: 30}}
   ApproveLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-approve", RetentionInDays: 30}}
   SlackLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-slack", RetentionInDays: 30}}
   TeamsLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-teams", RetentionInDays: 30}}
@@ -624,7 +675,7 @@ Resources:
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              - {Sid: ReadFlowSummaries, Effect: Allow, Action: "s3:GetObject", Resource: !Sub "${WorkBucket.Arn}/summaries/flow/*"}
+              - {Sid: ReadFlowSummariesFindingsGuardDutyAndTheCountryTable, Effect: Allow, Action: "s3:GetObject", Resource: [!Sub "${WorkBucket.Arn}/summaries/flow/*", !Sub "${WorkBucket.Arn}/findings/*", !Sub "${WorkBucket.Arn}/guardduty/*", !Sub "${WorkBucket.Arn}/config/*"]}
               - {Sid: ListWork, Effect: Allow, Action: "s3:ListBucket", Resource: !GetAtt WorkBucket.Arn}
               - {Sid: WriteFindings, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/findings/*"}
               - {Sid: FirstSeenTable, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem"], Resource: !GetAtt FirstSeenTable.Arn}
@@ -642,7 +693,7 @@ Resources:
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              - {Sid: ReadWafSummaries, Effect: Allow, Action: "s3:GetObject", Resource: !Sub "${WorkBucket.Arn}/summaries/waf/*"}
+              - {Sid: ReadWafSummariesAndGuardDuty, Effect: Allow, Action: "s3:GetObject", Resource: [!Sub "${WorkBucket.Arn}/summaries/waf/*", !Sub "${WorkBucket.Arn}/guardduty/*"]}
               - {Sid: ListWork, Effect: Allow, Action: "s3:ListBucket", Resource: !GetAtt WorkBucket.Arn}
               - {Sid: WriteProposalsAndTokenCounts, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem"], Resource: !GetAtt LedgerTable.Arn}
               - {Sid: WriteModelAlerts, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/findings/*"}
@@ -950,6 +1001,40 @@ Resources:
               - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
               - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${TeamsLogs.Arn}:*"}
 
+  GuardDutyRole:
+    Type: AWS::IAM::Role
+    Condition: UseGD
+    Properties:
+      RoleName: !Sub "${Prefix}-guardduty"
+      AssumeRolePolicyDocument: {Version: "2012-10-17", Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}]}
+      Policies:
+        - PolicyName: guardduty
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Sid: OwnQueue, Effect: Allow, Action: ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility"], Resource: !GetAtt GuardDutyQueue.Arn}
+              - {Sid: WriteRecordsAndFindings, Effect: Allow, Action: "s3:PutObject", Resource: [!Sub "${WorkBucket.Arn}/guardduty/*", !Sub "${WorkBucket.Arn}/findings/*"]}
+              - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
+              - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${GuardDutyLogs.Arn}:*"}
+
+  ReportRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Prefix}-report"
+      AssumeRolePolicyDocument: {Version: "2012-10-17", Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}]}
+      Policies:
+        - PolicyName: report
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Sid: ReadLatestSummary, Effect: Allow, Action: "s3:GetObject", Resource: !Sub "${WorkBucket.Arn}/summaries/waf/*"}
+              - {Sid: ListWork, Effect: Allow, Action: "s3:ListBucket", Resource: !GetAtt WorkBucket.Arn}
+              - {Sid: WriteTheReport, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/findings/*"}
+              - {Sid: ReadTheLedger, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:Query"], Resource: [!GetAtt LedgerTable.Arn, !Sub "${LedgerTable.Arn}/index/state-index"]}
+              - {Sid: ReadPolicy, Effect: Allow, Action: "ssm:GetParameter", Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy"}
+              - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
+              - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${ReportLogs.Arn}:*"}
+
   SummariseFunction:
     Type: AWS::Serverless::Function
     Properties:
@@ -1154,6 +1239,35 @@ Resources:
             Queue: !GetAtt TeamsQueue.Arn
             BatchSize: 10
             FunctionResponseTypes: [ReportBatchItemFailures]
+
+  GuardDutyFunction:
+    Type: AWS::Serverless::Function
+    Condition: UseGD
+    Properties:
+      FunctionName: !Sub "${Prefix}-guardduty"
+      Handler: reflex.handlers.guardduty_handler
+      Role: !GetAtt GuardDutyRole.Arn
+      LoggingConfig: {LogGroup: !Ref GuardDutyLogs}
+      Events:
+        Queue:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt GuardDutyQueue.Arn
+            BatchSize: 10
+
+  ReportFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${Prefix}-report"
+      Handler: reflex.handlers.report_handler
+      Role: !GetAtt ReportRole.Arn
+      LoggingConfig: {LogGroup: !Ref ReportLogs}
+      Events:
+        Timer:
+          Type: Schedule
+          Properties:
+            Schedule: "cron(0 8 ? * MON *)"
+            Description: !Sub "${Prefix} report_handler (the weekly report: what was proposed, promoted, discarded, and what a login-path limit could be)"
 
 Outputs:
   ApproverRoleArn:
