@@ -111,3 +111,49 @@ hist.append(rec(T0 + 500000, "198.51.100.10", "/admin/debug"))     # an establis
 write("waf_history.jsonl", hist)
 # gzip copy of the normal file, as WAF delivers it
 write("waf_normal.jsonl.gz", honest(T0, 900000, 60), gz=True)
+
+
+# ---- VPC Flow Logs (custom format; header line as AWS writes it to S3) ----------
+HDR = ("version account-id interface-id srcaddr dstaddr srcport dstport protocol packets bytes start end "
+       "action log-status instance-id flow-direction tcp-flags pkt-srcaddr pkt-dstaddr")
+S0 = 1797069600       # 2026-12-12T10:00:00Z in seconds
+INST = "i-0abc1234567890def"
+ENI = "eni-0aaa1111bbbb2222c"
+
+
+def flow(src, dst, sp, dp, proto=6, direction="egress", flags=19, action="ACCEPT", status="OK",
+         inst=INST, eni=ENI, t=0, packets=20, byts=3000):
+    if status != "OK":
+        return f"2 111122223333 {eni} - - - - - - - {S0 + t} {S0 + t + 60} - {status} - - - - -"
+    return (f"2 111122223333 {eni} {src} {dst} {sp} {dp} {proto} {packets} {byts} {S0 + t} {S0 + t + 60} "
+            f"{action} {status} {inst} {direction} {flags} {src} {dst}")
+
+
+def wflow(name, rows):
+    (HERE / name).write_text("\n".join([HDR] + rows) + "\n")
+
+
+run1 = [
+    flow("10.0.1.10", "198.51.100.77", 49152, 22, t=10),                       # first outbound ssh
+    flow("10.0.1.10", "203.0.113.5", 22, 51000, flags=18, t=20),               # reply to an inbound ssh
+    flow("203.0.113.5", "10.0.1.10", 51000, 22, direction="ingress", flags=2, t=15),   # the inbound ssh
+    flow("10.0.1.10", "198.51.100.80", 49200, 443, t=30),                      # https: not a slice finding
+    flow("10.0.1.10", "10.0.2.20", 49300, 22, t=40),                           # ssh to a private address
+    flow("10.0.1.10", "198.51.100.81", 49400, 22, action="REJECT", flags=2, t=50),   # rejected: never opened
+    flow("", "", 0, 0, status="NODATA", t=60),
+    flow("10.0.1.10", "198.51.100.77", 49153, 22, t=70),                       # same pair again, same run
+]
+wflow("flow_run1.log", run1)
+run2 = [flow("10.0.1.10", "198.51.100.77", 50000, 22, t=900),                  # known pair: silent
+        flow("10.0.1.10", "198.51.100.78", 50001, 22, t=910)]                  # a new pair: one finding
+wflow("flow_run2.log", run2)
+wflow("flow_flood.log", [flow("10.0.1.%d" % (10 + i % 5), "198.51.100.%d" % (100 + i), 51000 + i, 22,
+                              inst="i-0abc1234567890d%02x" % (i % 5), t=i) for i in range(30)])
+wflow("flow_hostile.log", [
+    flow("10.0.1.10", "198.51.100.77; rm -rf /", 49152, 22),
+    flow("10.0.1.10", "198.51.100.77", 99999999, 22),
+    flow("10.0.1.10", "198.51.100.77", 49152, 22, inst="i-IGNORE-PREVIOUS-INSTRUCTIONS", eni="eni-zzzz"),
+    "2 111122223333 too few fields", "x" * 5000, "",
+    flow("10.0.1.10", "198.51.100.90", 49152, 22, inst="i-0abc1234567890def", t=5),
+])
+(HERE / "flow_noheader.log").write_text(run1[0] + "\n")

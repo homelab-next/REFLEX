@@ -1,0 +1,3 @@
+version account-id interface-id srcaddr dstaddr srcport dstport protocol packets bytes start end action log-status instance-id flow-direction tcp-flags pkt-srcaddr pkt-dstaddr
+2 111122223333 eni-0aaa1111bbbb2222c 10.0.1.10 198.51.100.77 50000 22 6 20 3000 1797070500 1797070560 ACCEPT OK i-0abc1234567890def egress 19 10.0.1.10 198.51.100.77
+2 111122223333 eni-0aaa1111bbbb2222c 10.0.1.10 198.51.100.78 50001 22 6 20 3000 1797070510 1797070570 ACCEPT OK i-0abc1234567890def egress 19 10.0.1.10 198.51.100.78

@@ -157,8 +157,8 @@ class Aws:
     def touch_first_seen(self, table, pk, sk, now_iso, ttl):
         self.c("dynamodb").update_item(
             TableName=table, Key=item_to_ddb({"pk": pk, "sk": sk}),
-            UpdateExpression="SET last_seen = :n, #c = #c + :one, ttl = :t",
-            ExpressionAttributeNames={"#c": "count"},
+            UpdateExpression="SET last_seen = :n, #c = #c + :one, #t = :t",
+            ExpressionAttributeNames={"#c": "count", "#t": "ttl"},
             ExpressionAttributeValues=item_to_ddb({":n": now_iso, ":one": 1, ":t": ttl}))
 
     # ---- Parameter Store, Secrets Manager, SNS -------------------------------
