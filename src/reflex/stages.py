@@ -133,6 +133,9 @@ def propose(aws, cfg, now, invoke=None, usage=None):
             proposals += [p for p in extra if p["id"] not in have]       # the model adds; it never removes
             alerts.emit(aws, cfg, events, now)
         for p in proposals:
+            p = _generation(aws, cfg, p, key)
+            if p is None:
+                continue
             row = {"pk": p["id"], "sk": "STATE", "state": "proposed", "kind": p["kind"], "proposal": p,
                    "actor": {"type": p["source"]["type"], "name": p["source"]["name"]}, "updated": now,
                    "summary_key": key, "detail": p["reason"]}
@@ -140,6 +143,27 @@ def propose(aws, cfg, now, invoke=None, usage=None):
                 aws.put_item(cfg.ledger_table, dict(row, sk=f"EVENT#{now}#proposed"))
                 n += 1
     return {"proposed": n}
+
+
+# A proposal's id is the hash of what it proposes, plus a generation suffix. The first time the id is
+# "p-<hash>"; once that row has ended (rejected, expired, discarded, refused, rolled back, failed) the same
+# thing, seen in a LATER window, is proposed again as "p-<hash>-g1", "-g2" and so on. A new generation is a
+# new id, so an approval (which quotes the hash of one proposal) is single-use per generation.
+TERMINAL = ("rejected", "discarded", "expired", "rolled_back", "refused", "apply_failed")
+MAX_GENERATIONS = 200
+
+
+def _generation(aws, cfg, p, summary_key):
+    """The proposal under the id of its live generation, or None if one is live or was judged on this very summary."""
+    base = p["id"]
+    for g in range(MAX_GENERATIONS):
+        pid = base if g == 0 else f"{base}-g{g}"
+        row = aws.get_item(cfg.ledger_table, pid, "STATE")
+        if row is None:
+            return p if g == 0 else dict(p, id=pid)
+        if row.get("state") not in TERMINAL or row.get("summary_key") == summary_key:
+            return None
+    return None
 
 
 def guardduty_stage(aws, cfg, bodies, now):
