@@ -81,11 +81,9 @@ def test_the_shipped_template_sizes_the_shadow_group_for_the_shipped_rules_and_s
     txt = open("template.yaml").read()
     import re
     default = int(re.search(r"ShadowCapacity:\n    Type: Number\n    Default: (\d+)", txt).group(1))
-    shipped, with_tokens = standing.wcu_needed(default_policy()["caps"])
-    assert shipped <= default <= 1500, (shipped, default)
-    assert with_tokens > default                       # the customer's attack-tool tokens are extra: the parameter's text says so
+    sh, _ = standing.wcu_needed(default_policy()["caps"])
+    assert sh["shipped"] <= default <= 1500, (sh, default)
     assert "attack-tool" in txt.split("ShadowCapacity:")[1].split("EnforceCapacity:")[0]
-    assert with_tokens < 1500 or with_tokens >= 1500
 
 
 def test_the_v031_decoy_and_honeytoken_rules_had_the_same_flaw_at_twenty_entries(env, monkeypatch):
@@ -95,3 +93,36 @@ def test_the_v031_decoy_and_honeytoken_rules_had_the_same_flaw_at_twenty_entries
     aws, cfg = _setup(env, monkeypatch, p)
     out = standing.standing_stage(aws, cfg, load_policy(json.dumps(p)), NOW)
     assert sum(x.startswith(rb.DECOY_PREFIX) for x in _names(aws, cfg)) == 19 and out["standing_nofit"] == 1 and out["standing_problem"] == 0
+
+
+# ---- both groups and the web ACL (0.4.1) ---------------------------------------------------------------------------------------------------------------
+def _template_default(name):
+    import re
+    return int(re.search(name + r":\n    Type: Number\n    Default: (\d+)", open("template.yaml").read()).group(1))
+
+
+def test_everything_shipped_and_allowed_fits_both_groups_as_the_template_sizes_them():
+    caps = default_policy()["caps"]
+    shadow, enforce = standing.wcu_needed(caps)                       # the shipped rules, and what the customer's allowed tokens add
+    assert shadow["shipped"] <= _template_default("ShadowCapacity") and shadow["with_tokens"] <= _template_default("ShadowCapacity")
+    assert enforce["shipped"] <= _template_default("EnforceCapacity") and enforce["with_tokens"] <= _template_default("EnforceCapacity")
+
+
+def test_the_two_groups_leave_a_stated_room_in_the_web_acl_of_1500():
+    total = _template_default("ShadowCapacity") + _template_default("EnforceCapacity")
+    assert total <= 1500                                              # inside the included capacity: no extra request charge from REFLEX's own groups
+    left = 1500 - total
+    readme = open("README.md").read()
+    assert f"{total} WCU" in readme and f"{left} WCU" in readme
+    txt = open("template.yaml").read()
+    assert f"{left}" in txt.split("EnforceCapacity:")[1].split("PolicyDocument:")[0]
+
+
+def test_a_promotion_that_does_not_fit_the_enforce_group_is_a_finding_not_only_a_ledger_state(env, monkeypatch):
+    from reflex import enforce
+    aws, cfg = _setup(env, monkeypatch, _policy(0, decoys=0, honey=0))
+    monkeypatch.setattr(aws, "check_capacity", lambda scope, rules: 10 ** 6)
+    seen = []
+    monkeypatch.setattr(enforce.alerts, "emit", lambda a, c, items, now: seen.extend(items))
+    enforce._capacity_alert(aws, cfg, ValueError("capacity: rules need 900, the group has 100"), NOW)
+    assert seen and seen[0]["type"] == "enforce_capacity"

@@ -284,6 +284,13 @@ def _fail(aws, cfg, items, now, state, detail):
         ap.write_state(aws, cfg, r, state, now, "promote", detail)
 
 
+def _capacity_alert(aws, cfg, err, now):
+    """The enforce group cannot take a rule: a finding (not only the ledger state), because capacity is fixed at creation and a person must replace the stack to change it."""
+    alerts.emit(aws, cfg, [alerts.alert(f"enforce-capacity|{now[:13]}", "high", "The enforce rule group has no room for a rule",
+                                        f"{str(err)[:200]}. Capacity is fixed when the group is created: a rule that was approved did not take effect. Make the stack again with a larger EnforceCapacity, or remove a rule you no longer need.",
+                                        now, "enforce_capacity")], now)
+
+
 def _execute(aws, cfg, policy, addr, decoy, rate, now):
     names, never = cfg.names, cfg.never_block_arn
     block_rule = rb.build_block_rule(cfg.block_set_arn, never)
@@ -310,6 +317,8 @@ def _execute(aws, cfg, policy, addr, decoy, rate, now):
         return 0
     except ValueError as e:
         _fail(aws, cfg, items, now, "apply_failed", str(e))
+        if "capacity" in str(e):
+            _capacity_alert(aws, cfg, e, now)
         return 0
     snap_b = before_b = after_b = None
     if addr:

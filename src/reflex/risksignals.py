@@ -18,7 +18,7 @@ CONF = ("low", "medium", "high")
 WORD_RE = re.compile(r"[A-Za-z0-9_]+")
 MAX_TOKEN = 60
 MIN_TOKEN = 4
-MAX_CUSTOMER_TOKENS = 20                       # one WAF rule each in the shadow group, so the count is small
+MAX_CUSTOMER_TOKENS = 10                       # one WAF rule each in the shadow group, so the count is small
 DATE_RE = re.compile(r"^\d{4}-\d\d-\d\d$")
 # ordinary words (browser, platform and runtime names): never a token, whatever the match kind (design 4.0)
 ORDINARY = frozenset({"mozilla", "chrome", "chromium", "safari", "firefox", "edge", "opera", "windows", "linux", "macintosh", "android", "iphone", "ipad",

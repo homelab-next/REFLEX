@@ -19,20 +19,24 @@ Parameters:
     Description: CLOUDFRONT only in us-east-1. One install per scope.
   ShadowCapacity:
     Type: Number
-    Default: 600
+    Default: 650
     MinValue: 10
     MaxValue: 1500
     Description: >-
-      WCU of the shadow rule group; FIXED when it is created (WAF cannot change it). 600 holds what the product ships: the watch rule, 20 decoys, 20 honeytokens, the site-wide rate rule and
-      10 rate-rule proposals, by the capacity table in the AWS documentation (an estimate: WAF's CheckCapacity is the authority). Each attack-tool token you write in the policy
-      is EXTRA, about 15 to 23 WCU (a contains or contains-word match costs about 10, each text transformation 10 more; an exact match with no transformation 5): 20 tokens need about 480 more.
-      The group counts against your web ACL's 1500 WCU. If it is made too small, the product writes the decoys and honeytokens first and the rest as they fit, and sends an alert for what did not.
+      WCU of the shadow rule group; FIXED when it is created (WAF cannot change it). 650 holds the most the product writes by its default limits, by the capacity table in the AWS
+      documentation (an estimate: WAF's CheckCapacity is the authority): the watch rule, 20 decoys, 20 honeytokens, the site-wide rate rule, 5 rate-rule proposals (about 400 without the
+      tokens) and up to 10 attack-tool tokens of yours (about 23 each at the dearest: a contains or contains-word match costs about 10, each text transformation 10 more).
+      It counts against the web ACL's 1500 WCU even while empty. If it is made too small, the decoys and honeytokens are written first, the rest as they fit, and an alert names what did not.
   EnforceCapacity:
     Type: Number
-    Default: 100
+    Default: 550
     MinValue: 10
     MaxValue: 1500
-    Description: WCU of the enforce rule group; fixed when it is created.
+    Description: >-
+      WCU of the enforce rule group; FIXED when it is created. 550 holds the block rule, an answering decoy for each of 20 decoys, the site-wide rate rule, 5 promoted rate rules and 10
+      attack-tool tokens as blocks (about 530 at the dearest, an estimate). The two groups together reserve 1200 WCU of a web ACL's 1500 included, empty or not, leaving 300 WCU
+      for your own rules and AWS managed rule groups (the AWS core rule set alone is 700): past 1500 a web ACL is charged $0.20 per million requests for each further 500 WCU, up to 5000 (check the current price). To keep room, lower both parameters
+      if you will use few decoys and no tokens (the shadow group needs about 400 and the enforce group 300 without tokens). A rule that does not fit raises an alert.
   PolicyDocument:
     Type: String
     Default: '{"version":1,"mode":"observe","model":"off"}'

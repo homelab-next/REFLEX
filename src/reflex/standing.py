@@ -34,17 +34,21 @@ def _rank(rule):
 
 
 def wcu_needed(policy_caps, max_tokens=risksignals.MAX_CUSTOMER_TOKENS, honeytokens=20):
-    """The capacity the SHIPPED rules and the ALLOWED customer rules can need together, by `rulebuilder.estimate_wcu` (CHECK: an estimate): the watch rule, the decoys up to the
-    cap, the honeytokens, the site-wide rate rule, the rate-rule proposals up to the cap at the dearest kind (a fingerprint key), and the customer's attack-tool tokens at their dearest
-    form. Returns (shipped, with the customer's tokens). The template's ShadowCapacity is sized from the first; a group made smaller keeps what fits, in the order above."""
+    """What the SHIPPED rules and the ALLOWED customer rules can need, by `rulebuilder.estimate_wcu` (CHECK: an estimate), for each group, as
+    ({"shipped", "with_tokens"} for the shadow group, the same for the enforce group). Shadow: the watch rule, the decoys up to the cap, the honeytokens, the site-wide rate rule, the rate-rule
+    proposals up to the cap at the dearest kind (a fingerprint key) and the customer's attack-tool tokens at their dearest form. Enforce: the block rule, an answering decoy for each decoy,
+    the site-wide rate rule as a block, each promoted rate rule and each token as a block. The template sizes each group from these; a group made smaller keeps what fits, in the order above."""
     never = "arn:never"
-    decoy = rb.estimate_wcu(rb.build_decoy_rule("/x", never))
-    honey = rb.estimate_wcu(rb.build_honeytoken_rule({"path": "/honey-path"}, never))
-    rate = rb.estimate_wcu(rb.build_inline_rate_rule("/x", 100, 60, never))
+    e = rb.estimate_wcu
+    decoy, answer = e(rb.build_decoy_rule("/x", never)), e(rb.build_answer_decoy_rule("/x", never))
+    honey = e(rb.build_honeytoken_rule({"path": "/honey-path"}, never))
+    rate = e(rb.build_inline_rate_rule("/x", 100, 60, never))
     fp = rb.rate_wcu({"path_prefix": "/x", "count_by": "ja4_path", "limit": 100, "window_s": 60})
-    tok = max(rb.estimate_wcu(rb.build_tool_token_rule({"token": "toolname", "match": m, "case": c}, never)) for m in ("exact", "starts_with", "contains", "word") for c in ("sensitive", "insensitive"))
-    shipped = rb.RULE_WCU_ESTIMATE["watch"] + decoy * policy_caps["shadow_decoys_total"] + honey * honeytokens + rate + fp * policy_caps["shadow_rate_rules_total"]
-    return shipped, shipped + tok * max_tokens
+    tok = max(e(rb.build_tool_token_rule({"token": "toolname", "match": m, "case": c}, never)) for m in ("exact", "starts_with", "contains", "word") for c in ("sensitive", "insensitive"))
+    rates = policy_caps["shadow_rate_rules_total"]
+    sh = rb.RULE_WCU_ESTIMATE["watch"] + decoy * policy_caps["shadow_decoys_total"] + honey * honeytokens + rate + fp * rates
+    en = e(rb.build_block_rule("arn:set", never)) + answer * policy_caps["shadow_decoys_total"] + rate + fp * rates
+    return {"shipped": sh, "with_tokens": sh + tok * max_tokens}, {"shipped": en, "with_tokens": en + tok * max_tokens}
 
 
 def fit_in_order(aws, cfg, group, kept, add):
@@ -142,7 +146,7 @@ def standing_stage(aws: Aws, cfg: Config, policy, now):
                 events.append(alerts.alert(
                     f"standing-capacity|{name}|{now[:13]}", "high", "Some standing rules do not fit in the rule group",
                     f"{name} has capacity {group.get('Capacity')} and {len(nofit)} standing rules were left out ({', '.join(r['Name'] for r in nofit[:5])}), after the decoys and honeytokens "
-                    f"(written first). Capacity is fixed when a group is created: make a new stack with a larger ShadowCapacity (design: {wcu_needed_text()}). The rest of the rules were written.", now, "standing_capacity",
+                    f"(written first). Capacity is fixed when a group is created: make the stack again with a larger ShadowCapacity or EnforceCapacity (design: {wcu_needed_text()}). The rest of the rules were written.", now, "standing_capacity",
                     {"group": name, "left_out": str(len(nofit))}))
         if not add and not drop:
             continue
@@ -168,5 +172,5 @@ def standing_stage(aws: Aws, cfg: Config, policy, now):
 
 def wcu_needed_text():
     from .contracts import default_policy
-    a, b = wcu_needed(default_policy()["caps"])
-    return f"about {a} for the shipped rules and {b} with 20 attack-tool tokens"
+    sh, en = wcu_needed(default_policy()["caps"])
+    return f"shadow group about {sh['with_tokens']}, enforce group about {en['with_tokens']}, with the most attack-tool tokens allowed"

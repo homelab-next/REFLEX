@@ -1,8 +1,8 @@
 # Deploying REFLEX for a first test, in observe mode, into an account that already runs other things
 
-This was checked against version 0.3.1 (it described 0.1.1 before). It is written for someone who does not know AWS well. It tells you what to type, what each step does and how to undo it. **REFLEX has never run in a real account.** That is the reason for this test, and the reason the test is built so that it cannot block anything and touches nothing it did not create, with one exception that is named in section 5 and undone in section 9.
+This is the guide for version 0.4.1, checked name by name against `template.yaml` of that release (parameters, outputs, policy keys). It described 0.3.1 before. It is written for someone who does not know AWS well. It tells you what to type, what each step does and how to undo it. **REFLEX has never run in a real account.** That is the reason for this test, and the reason the test is built so that it cannot block anything and touches nothing it did not create, with one exception that is named in section 5 and undone in section 9.
 
-How long it takes: about an hour to set up, then 7 days of watching (a few minutes a day), then half an hour to remove everything. About what it costs: REFLEX itself is about $20 to $30 a month, so about $5 to $8 for a week; the load balancer in section 5 is about $0.55 to $0.75 a day; WAF's own charges are a few dollars. Call it **$10 to $20 for the week** (a little more with the fast lane of section 7b), on top of what your instance already costs. These are list prices as I know them and they differ by region. Read every figure as "about".
+How long it takes: about an hour to set up, then 7 days of watching (a few minutes a day), then half an hour to remove everything. About what it costs: REFLEX itself is about $20 to $30 a month (the risk scorer and the fast lane add a little, see section 3.2), so about $5 to $8 for a week; the load balancer in section 5 is about $0.55 to $0.75 a day; WAF's own charges are a few dollars. Call it **$10 to $20 for the week** (a little more with the fast lane of section 7b), on top of what your instance already costs. These are list prices as I know them and they differ by region. Read every figure as "about".
 
 ## 1. Before you deploy anything
 
@@ -75,27 +75,41 @@ wc -l before.txt
 
 ## 2. Get REFLEX and check it
 
-Put the four release files (`reflex-0.3.1-source.tar.gz`, `reflex-0.3.1-lambda.zip`, `reflex-0.3.1-template.yaml` and `SHA256SUMS`) in one folder and run `sha256sum -c SHA256SUMS`. Every line must say `OK`. Then unpack the source and read `template.yaml` (it is the only thing that creates anything; the roles section says what each function may do):
+Put the four release files (`reflex-0.4.1-source.tar.gz`, `reflex-0.4.1-lambda.zip`, `reflex-0.4.1-template.yaml` and `SHA256SUMS`) in one folder and run `sha256sum -c SHA256SUMS`. Every line must say `OK`. Then unpack the source and read `template.yaml` (it is the only thing that creates anything; the roles section says what each function may do):
 
 ```
-tar xzf reflex-0.3.1-source.tar.gz
-cd reflex-0.3.1
+tar xzf reflex-0.4.1-source.tar.gz
+cd reflex-0.4.1
 ```
 
 ## 3. Deploy
+
+**3.1 Set the rule group capacity now: it cannot be changed later.** AWS WAF fixes a rule group's capacity (WCU) when the group is created. To change it you must make the stack again, and the groups lose their rules. REFLEX has two groups, and both count against the web ACL's capacity (1500 WCU included) **even while empty**:
+
+| parameter | default | holds (an estimate, **check** against WAF's own CheckCapacity) |
+|---|---|---|
+| `ShadowCapacity` | 650 | the watch rule, 20 decoys, 20 honeytokens, the site-wide rate rule, 5 rate proposals, and up to 10 of your attack-tool tokens (about 400 without tokens) |
+| `EnforceCapacity` | 550 | the block rule, an answering rule for each of 20 decoys, the site-wide rate rule, 5 promoted rate rules and 10 tokens as blocks (about 300 without tokens) |
+
+The two defaults reserve **1200 of the web ACL's 1500 WCU, leaving 300** for your own rules and AWS managed rule groups (the AWS core rule set alone is 700). Past 1500, a web ACL is charged $0.20 per million requests for each further 500 WCU, up to 5000 (**check** the current price). For this test the test web ACL holds only REFLEX's groups, so the defaults fit. If you will attach REFLEX's groups to an ACL that already holds managed rule groups, work out the room first, and if you use no tokens and few decoys, set the two lower (400 and 300). If a group is too small, REFLEX writes decoys and honeytokens first, then the rest as they fit, and sends an alert (`standing_capacity`, or `enforce_capacity` for a promotion) naming what did not fit; nothing is lost silently.
+
+**3.2 Turn on the risk scorer and the fast lane now, in observe.** Both are off by default and cost a little (the risk scorer: a function, a table and a queue, a few dollars a month at test volumes; the fast lane: CloudWatch Logs and Firehose per gigabyte, **check**). Neither can block anything in the policy below. Turning them on in the first deploy means the core signals run from the first request.
 
 ```
 read -r -p "Email for alerts (or press Enter for none): " ALERT_EMAIL
 sam build
 sam deploy --stack-name "$STACK" --resolve-s3 --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND \
-  --parameter-overrides Prefix="$PREFIX" Scope=REGIONAL CreateTestWebAcl=true UseGuardDuty=false AlertEmail="$ALERT_EMAIL"
+  --parameter-overrides Prefix="$PREFIX" Scope=REGIONAL CreateTestWebAcl=true UseGuardDuty=false AlertEmail="$ALERT_EMAIL" \
+  ShadowCapacity=650 EnforceCapacity=550 Risk=true FastLane=true
 ```
 
 What the parameters mean here:
 
-- `CreateTestWebAcl=true` makes a **new** web ACL named `$PREFIX-test` that already contains REFLEX's two rule groups, with both forced to Count, and with its logs going to REFLEX's own bucket. It is attached to nothing yet. This is why you do not need to edit any of your existing web ACLs.
+- `CreateTestWebAcl=true` makes a **new** web ACL named `$PREFIX-test` that already contains REFLEX's two rule groups, with both forced to Count, and with its logs going to REFLEX's own bucket (to the fast lane's log group once `FastLane=true`). It is attached to nothing yet. This is why you do not need to edit any of your existing web ACLs.
 - `UseGuardDuty=false` for the first test. If GuardDuty is already switched on in the account, `true` is harmless (REFLEX adds a rule that copies findings into a queue). Do not switch GuardDuty on just for this.
-- The policy stays at its default, `{"version":1,"mode":"observe","model":"off"}`: **observe** means REFLEX proposes and counts and cannot block, and **off** means no AI model is used.
+- `Risk=true` creates the `risk` function, its table and its queue. It does nothing until the policy says `risk.mode: observe` (3.3). It **observes only**: it proposes nothing and blocks nothing in this version.
+- `FastLane=true` creates the `$PREFIX-fast` function, its log group, subscription filters and a Firehose stream. It acts only if the policy says `fast_lane.mode`, below in `observe`.
+- The policy starts at its default, `{"version":1,"mode":"observe","model":"off"}`: **observe** means REFLEX proposes and counts and cannot block, and **off** means no AI model is used. Section 3.3 adds to it.
 
 `sam deploy` shows a list of changes and asks you to confirm. Read it: every name starts with `rfx-test`, or is the stack's own bookkeeping. If you gave an email address, AWS sends a confirmation link. Click it.
 
@@ -109,11 +123,33 @@ aws lambda invoke --function-name "$PREFIX-heartbeat" --cli-binary-format raw-in
 
 The first must print `CREATE_COMPLETE`, the second must show `"mode":"observe"`, and the third writes the first heartbeat (the next run of the whole chain starts within 15 minutes).
 
+**3.3 The policy for this test: risk in observe, the fast lane in observe, one decoy, one honeytoken, tool tokens on count, and the asset map.** Replace the `ASSET`, instance id and paths with your own (a honeytoken path nothing on your site uses; do not copy this one):
+
+```
+read -r -p "Instance id of your HTTP server (starts with i-): " INSTANCE_ID
+cat > policy.json <<JSON
+{"version": 1, "mode": "observe", "model": "off",
+ "decoy_paths": {"confirmed": ["/.env"]},
+ "fast_lane": {"mode": "observe", "honeytokens": [{"path": "/internal/ledger-7f3a"}]},
+ "inline": {"tool_tokens": [{"token": "mytool", "match": "word", "case": "insensitive", "action": "count", "source": "mine", "observed": "$(date +%F)"}]},
+ "risk": {"mode": "observe",
+          "assets": [{"name": "test-site", "path_prefixes": ["/"], "instances": ["$INSTANCE_ID"]}]}}
+JSON
+aws ssm put-parameter --name "/$PREFIX/policy" --type String --overwrite --value file://policy.json
+```
+
+What each part does and where to read it:
+
+- **The asset map** (`risk.assets`) tells the scorer which instance a request reached, so an inbound attacker and the instance it reached can be joined into one incident. Without it the inbound side and the instance side are scored separately. Up to 50 entries, each with a name, hosts or path prefixes, and instances.
+- **Tool tokens** (`inline.tool_tokens`, at most 10, `match` of `exact`, `starts_with`, `contains` or `word`, `action` of `off`, `count` or `block`) are YOUR attack-tool names. On `count`, a matching request is counted by a WAF rule and scored; it is never blocked. Keep `count` for the whole test. `block` only works while the risk scorer is on and is stopped by REFLEX's brake if it would catch an established client. The shipped tool list is scored from the logs and is not written as WAF rules.
+- **The risk scorer** writes findings to the same destinations as everything else (section 8): look for events whose type starts with `risk`. Its state is in the `$PREFIX-risk` table; its function log is `/aws/lambda/$PREFIX-risk`.
+- **Every score, threshold and time is uncalibrated.** They are starting values no real traffic has tuned. Read a risk finding as "this looked like X, for these stated reasons", not as a verdict. Section 10 says what to collect to calibrate them.
+
 **Put your strong keys away now** (section 1.2). From here on, use a role that can only do what the next sections need, or the `$PREFIX-approver` role for REFLEX's own functions.
 
 ## 4. VPC Flow Logs, for the first-time-outbound-connection findings
 
-Flow logs record which machine opened a connection to where; REFLEX uses them to notice a machine connecting somewhere new (SSH first). They are optional, and they cost a little (a delivery charge per gigabyte, about a dollar or two for a small VPC).
+Flow logs record which machine opened a connection to where; REFLEX uses them to notice a machine connecting somewhere new (SSH first). They are optional for the older findings but **the risk scorer's instance-side signals (a callback, bulk egress, a new destination) read them, so keep them on.** They cost a little: a delivery charge per gigabyte, about a dollar or two for a small VPC at 10-minute aggregation. **One-minute aggregation is recommended and is what the stack sets** (`MaxAggregationInterval: 60`): it dates a callback to the minute, so the instance-side alert comes about 6 minutes sooner, at the price of more records, up to roughly several times the bytes (**check**; measure it in section 10).
 
 Find the VPC of your instance, then give it to the stack. This **adds** a flow log; it changes nothing in the VPC:
 
@@ -122,7 +158,8 @@ read -r -p "Instance id of your HTTP server (starts with i-): " INSTANCE_ID
 VPC_ID=$(aws ec2 describe-instances --instance-ids "$INSTANCE_ID" --query 'Reservations[0].Instances[0].VpcId' --output text)
 echo "$VPC_ID"
 sam deploy --stack-name "$STACK" --resolve-s3 --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND \
-  --parameter-overrides Prefix="$PREFIX" Scope=REGIONAL CreateTestWebAcl=true UseGuardDuty=false AlertEmail="$ALERT_EMAIL" TestVpcId="$VPC_ID"
+  --parameter-overrides Prefix="$PREFIX" Scope=REGIONAL CreateTestWebAcl=true UseGuardDuty=false AlertEmail="$ALERT_EMAIL" TestVpcId="$VPC_ID" \
+  ShadowCapacity=650 EnforceCapacity=550 Risk=true FastLane=true
 ```
 
 (Use your strong credentials for this deploy, then put them away again.) The stack asks for a particular **custom format** that includes the direction of each flow and the TCP flags, and delivers into REFLEX's log bucket. A flow log that uses AWS's default format would not work, which is why REFLEX makes its own. If the VPC already has flow logs for another purpose, yours is an extra one and does not disturb it. The flow log covers **the whole VPC**, including your other workloads; section 7 explains what that means for the first week.
@@ -144,13 +181,17 @@ Remove that one in section 9 with `aws ec2 delete-flow-logs`.
 
 **This section makes one change to something that already exists:** one inbound rule on your instance's security group, saying "accept the app port from the ALB's security group". It is the narrowest rule that works, and section 9 removes it. Everything else in this section is new and named with your prefix. If your instance already accepts traffic from the whole subnet on its app port, skip step 4 and note that you skipped it.
 
+**5.0 What this section builds, in two stages.** *Stage one:* the ALB admits only your own address, so you can see your own traffic arrive in the logs and in REFLEX before anyone else can. No attacker can reach it in this stage, so **it proves the plumbing and nothing about attacks.** *Stage two (5.7):* after you have seen your own traffic arrive, you open the ALB to the internet so that real scanners find it. Do stage two only on a machine that is a honeypot: it holds nothing of value, it is reachable **only from the ALB** (no other inbound rule, no public address of its own), and it has **no outbound route it does not need** (no route to the internet if the service does not need one, and a security group that allows outbound only to what it must reach). The risk scorer's instance-side findings (callbacks, bulk egress) need the instance's outbound traffic to be visible, and a locked-down outbound route is also what keeps a compromised honeypot from hurting anything else.
+
 **5.1 The facts.**
 
 ```
-read -r -p "The port your service listens on (for example 80 or 8080): " APP_PORT
+read -r -p "The port your service listens on (an ordinary web port such as 80 or 8080, or 8787 for a container that publishes its service there): " APP_PORT
 INSTANCE_SG=$(aws ec2 describe-instances --instance-ids "$INSTANCE_ID" --query 'Reservations[0].Instances[0].SecurityGroups[0].GroupId' --output text)
 aws ec2 describe-subnets --filters "Name=vpc-id,Values=$VPC_ID" --query 'Subnets[].[SubnetId,AvailabilityZone,MapPublicIpOnLaunch]' --output table
 ```
+
+**A container target.** If the service is a container on this instance that publishes port 8787 (or any other port) on the instance, nothing changes: the target group's port is the published port on the instance (`APP_PORT=8787`) and the health check path must be one the container answers with a 200 (set `--health-check-path` in 5.3 if `/` does not). The ALB's own listener stays on 80 or 443; only the instance's security group rule in 5.4 uses `APP_PORT`. With a container, the instance-side signals describe the instance's network, not the container's.
 
 An internet-facing ALB needs two **public** subnets in **different** availability zones (the table shows the zones; a public subnet is one whose route table sends 0.0.0.0/0 to an internet gateway; `MapPublicIpOnLaunch` of True is a good hint). Choose two:
 
@@ -181,7 +222,7 @@ aws elbv2 register-targets --target-group-arn "$TG" --targets "Id=$INSTANCE_ID"
 aws ec2 authorize-security-group-ingress --group-id "$INSTANCE_SG" --protocol tcp --port "$APP_PORT" --source-group "$ALB_SG"
 ```
 
-**5.5 The load balancer and its listener.**
+**5.5 The load balancer and its listener (plain HTTP, stage one).**
 
 ```
 ALB=$(aws elbv2 create-load-balancer --name "$PREFIX-alb" --subnets "$SUBNET_A" "$SUBNET_B" --security-groups "$ALB_SG" \
@@ -192,7 +233,7 @@ ALB_DNS=$(aws elbv2 describe-load-balancers --load-balancer-arns "$ALB" --query 
 curl -i "http://$ALB_DNS/"
 ```
 
-You should see your service's page. If you get a 502 or 504, the instance's security group or the health check path is the usual cause: `aws elbv2 describe-target-health --target-group-arn "$TG"` says which. This test uses plain HTTP, so **do not send real passwords or personal data through it**.
+You should see your service's page. If you get a 502 or 504, the instance's security group or the health check path is the usual cause: `aws elbv2 describe-target-health --target-group-arn "$TG"` says which. This stage uses plain HTTP, so **do not send real passwords or personal data through it**. Plain HTTP has a cost for REFLEX too: **the TLS fingerprints (JA3 and JA4) exist only for requests that arrive over TLS**, so without section 5.8 the fingerprint signals (a script's client fingerprint, a rare fingerprint from many addresses, clustering of rotating addresses by fingerprint) have nothing to read, and REFLEX is left with user agents, paths, headers and behaviour.
 
 **5.6 Attach the test web ACL to the new ALB (only).** WAF and the ALB must be in the same region.
 
@@ -203,6 +244,26 @@ aws wafv2 get-web-acl-for-resource --resource-arn "$ALB" --query WebACL.Name --o
 ```
 
 The last line must print `rfx-test-test`. REFLEX never does this step itself: it has no permission to associate or edit any web ACL. The test ACL forces both of REFLEX's rule groups to Count, so nothing can be blocked whatever the policy says.
+
+**5.7 Stage two: open the ALB to the internet.** Do this only when (a) your own traffic from section 6 has appeared in the WAF log objects, in REFLEX's findings or summary, and in the risk function's log, (b) the instance is the honeypot described in 5.0, and (c) you are watching the billing alarm of section 1.1. Then:
+
+```
+aws ec2 authorize-security-group-ingress --group-id "$ALB_SG" --protocol tcp --port 80 --cidr 0.0.0.0/0
+aws ec2 revoke-security-group-ingress --group-id "$ALB_SG" --protocol tcp --port 80 --cidr "$MYIP/32"
+```
+
+The instance's own security group still admits `APP_PORT` only from `$ALB_SG`, so the instance is reachable only through the ALB, where WAF counts. Check that the instance has no public address and no other inbound rule (`aws ec2 describe-security-groups --group-ids "$INSTANCE_SG"`), and that its outbound rules and route table allow only what the service needs. The test web ACL forces both REFLEX groups to Count, so **opening the ALB lets scanners in; REFLEX still blocks nothing.** Expect traffic within minutes (mostly scanners looking for common paths) and read section 7. To close it again, authorise your own address and revoke `0.0.0.0/0` the same way.
+
+**5.8 An HTTPS listener (needs a domain).** An ACM certificate needs a domain name you control. Request one in the ALB's region, validate it by DNS, point a name at `$ALB_DNS`, then add a second listener (and open port 443 on `$ALB_SG` the same way as 5.7):
+
+```
+read -r -p "ACM certificate ARN: " CERT_ARN
+aws ec2 authorize-security-group-ingress --group-id "$ALB_SG" --protocol tcp --port 443 --cidr "$MYIP/32"
+aws elbv2 create-listener --load-balancer-arn "$ALB" --protocol HTTPS --port 443 --certificates "CertificateArn=$CERT_ARN" \
+  --ssl-policy ELBSecurityPolicy-TLS13-1-2-2021-06 --default-actions "Type=forward,TargetGroupArn=$TG"
+```
+
+(Policy name **check** against the current list for your region.) With HTTPS, WAF logs carry JA3 and JA4 for each request, and REFLEX's fingerprint signals work. Without it, as 5.5 says, they do not. Do stage two on the HTTPS listener if you can, and do not send real passwords on port 80.
 
 ### Attaching REFLEX's rule groups to a web ACL by hand (for later, to your own ACL)
 
@@ -276,16 +337,16 @@ aws ssm put-parameter --name "/$PREFIX/policy" --type String --overwrite --value
 
 ## 7b. The fast lane, in observe mode (version 0.3.0 and later)
 
-The fast lane is a second, quick reaction beside the chain above: one decoy hit, a honeytoken or a High GuardDuty finding, and it would block one address within seconds. **In `observe` it blocks nothing.** It writes one ledger row per address, trigger kind and hour that says "would have blocked 203.0.113.9/32 (decoy), 4.2 seconds after the request", which is the first real measurement of REFLEX's own reaction time (`docs/timing.md`, steps 1 to 4; every figure there marked **check** is still an estimate). Do this only after sections 3 to 7 work.
+The fast lane is a second, quick reaction beside the chain above: one decoy hit, a honeytoken or a High GuardDuty finding, and it would block one address within seconds. **In `observe` it blocks nothing.** It writes one ledger row per address, trigger kind and hour that says "would have blocked 203.0.113.9/32 (decoy), 4.2 seconds after the request", which is the first real measurement of REFLEX's own reaction time (`docs/timing.md`, steps 1 to 4; every figure there marked **check** is still an estimate). Section 3 already deployed it with `FastLane=true` and put `fast_lane.mode: observe` in the policy (3.3), so the first two steps below are done; do the checks after sections 3 to 7 work. A `put-parameter` of a policy REPLACES the whole policy: when you write one later (sections 7 and 7b show smaller ones), include the risk, asset and tool-token parts of 3.3 again.
 
-**What changes in the account.** `FastLane=true` creates the `$PREFIX-fast` function, a CloudWatch Logs group `aws-waf-logs-$PREFIX-fast`, two subscription filters on it and a Firehose stream that keeps the slow lane's log bucket fed. A web ACL has **one** logging destination, so the test web ACL now logs to that group instead of straight to S3; this is a change of the stack's own web ACL only. Extra cost: CloudWatch Logs and Firehose charges per gigabyte (about $0.53 per GB against about $0.25 for the S3 route, **check**): nothing at test volumes. Deploy with the strong credentials again, then put them away:
+**What changes in the account.** `FastLane=true` creates the `$PREFIX-fast` function, a CloudWatch Logs group `aws-waf-logs-$PREFIX-fast`, two subscription filters on it and a Firehose stream that keeps the slow lane's log bucket fed. A web ACL has **one** logging destination, so the test web ACL now logs to that group instead of straight to S3; this is a change of the stack's own web ACL only. Extra cost: CloudWatch Logs and Firehose charges per gigabyte (about $0.53 per GB against about $0.25 for the S3 route, **check**): nothing at test volumes. If you did not pass `FastLane=true` in section 3, deploy with the strong credentials again, then put them away:
 
 ```
 sam deploy --stack-name "$STACK" --resolve-s3 --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND \
-  --parameter-overrides Prefix="$PREFIX" Scope=REGIONAL CreateTestWebAcl=true UseGuardDuty=false AlertEmail="$ALERT_EMAIL" TestVpcId="$VPC_ID" FastLane=true
+  --parameter-overrides Prefix="$PREFIX" Scope=REGIONAL CreateTestWebAcl=true UseGuardDuty=false AlertEmail="$ALERT_EMAIL" TestVpcId="$VPC_ID" ShadowCapacity=650 EnforceCapacity=550 Risk=true FastLane=true
 ```
 
-Then switch the lane on in observe mode, with a decoy and one honeytoken of your own (a path nothing on your site uses; pick your own, not this one):
+The policy of 3.3 already switches the lane on in observe mode, with a decoy and one honeytoken of your own; if you are starting from a smaller policy, write (a path nothing on your site uses; pick your own, not this one):
 
 ```
 cat > policy.json <<'JSON'
@@ -460,3 +521,16 @@ diff before.txt after.txt && echo "identical to before"
 ```
 
 The one difference you can expect is the billing-alarm topic from section 1.1, if you made it in the same region. Anything else in the diff, look at before you go on.
+
+## 10. After a week: what to collect to calibrate
+
+Every number in REFLEX's risk scorer (points, thresholds, windows, caps, the brake) and every cost figure in this guide is a starting estimate. After a week of real traffic, collect these, with no personal data (addresses of your own, people and secrets removed or replaced first):
+
+1. **Real log bytes per request**, to replace the cost estimates. For each log source, take the object count and total size over the week from the log bucket (`aws s3 ls --recursive --summarize s3://aws-waf-logs-$PREFIX-$ACCOUNT/AWSLogs/`, then separate WAF, flow and ALB prefixes) and divide by the request or flow-record count from the same week (the WAF metric `AllowedRequests` plus `CountedRequests`, summed). Write down bytes per request for WAF, bytes per flow record at 1-minute aggregation, and the same for ALB access logs if on. Compare with the guide's cost lines and with `docs/risk-design.md` section 10.3.
+2. **Alert times:** from the weekly report and the findings, the time from a request to its finding for each of the three routes (fast lane, slow lane, risk scorer); the median and the worst.
+3. **What the risk scorer said:** every risk finding with its points and reasons, the episodes that opened, and for each whether it was a real scanner, your own testing, or noise; and which of your own requests scored anything at all.
+4. **Capacity:** `aws wafv2 get-rule-group` for both groups: the capacity set, and the capacity the rules actually used (`aws wafv2 check-capacity` for the rule set) against the estimates in 3.1. Note any `standing_capacity` or `enforce_capacity` alert.
+5. **The scorer's own limits:** the run statistics in the risk function's log (`/aws/lambda/$PREFIX-risk`): objects read, lines dropped, `collector_clients_dropped`, `episodes_evicted`, run seconds against the timeout, and the age of the oldest queued message.
+6. **TLS fingerprints:** whether JA3 and JA4 appeared in the WAF logs at all (they should with 5.8, and not without it).
+
+Send the numbers, not the logs. Anything you cannot measure, mark "check" and say why.

@@ -205,7 +205,7 @@ def default_policy():
                        "feedback_min_errors": 5, "feedback_min_followups": 4, "feedback_min_share": 0.6, "feedback_similarity": 0.6, "feedback_max_gap_s": 10,
                        "failed_logins_per_address": 10, "stuffing_min_addresses": 8, "stuffing_min_failures": 40, "stuffing_max_per_address": 5},
         "caps": {"proposals_per_run": 20, "shadow_decoys_total": 20, "watch_addresses_total": 1000, "watch_reserve_share": 0.2,
-                 "shadow_rate_rules_total": 10,
+                 "shadow_rate_rules_total": 5,
                  "blocks_per_hour": 20, "blocks_total": 200, "pattern_rules_per_day": 2, "pattern_rules_total": 10},
         "widest_range_v4_prefix": 32,
         "shadow": {"min_minutes_address": 15, "min_hours_pattern": 24, "min_matches": 1},
