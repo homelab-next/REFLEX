@@ -1,0 +1,355 @@
+# Deploying REFLEX for a first test, in observe mode, into an account that already runs other things
+
+This is written for someone who does not know AWS well. It tells you what to type, what each step does and how to undo it. **REFLEX has never run in a real account.** That is the reason for this test, and the reason the test is built so that it cannot block anything and touches nothing it did not create, with one exception that is named in section 5 and undone in section 9.
+
+How long it takes: about an hour to set up, then 7 days of watching (a few minutes a day), then half an hour to remove everything. About what it costs: REFLEX itself is about $20 to $30 a month, so about $5 to $8 for a week; the load balancer in section 5 is about $0.55 to $0.75 a day; WAF's own charges are a few dollars. Call it **$10 to $20 for the week**, on top of what your instance already costs. These are list prices as I know them and they differ by region. Read every figure as "about".
+
+## 1. Before you deploy anything
+
+**1.1 A billing alarm, first.** If something is left running by mistake, this is what tells you. AWS only keeps the bill estimate in `us-east-1`. In the console: Billing and Cost Management, Billing preferences, tick "Receive CloudWatch billing alerts". Then, in a terminal:
+
+```
+read -r -p "Your email address: " ME
+TOPIC=$(aws sns create-topic --region us-east-1 --name billing-alarm --query TopicArn --output text)
+aws sns subscribe --region us-east-1 --topic-arn "$TOPIC" --protocol email --notification-endpoint "$ME"
+aws cloudwatch put-metric-alarm --region us-east-1 --alarm-name bill-over-50-usd \
+  --namespace AWS/Billing --metric-name EstimatedCharges --dimensions Name=Currency,Value=USD \
+  --statistic Maximum --period 21600 --evaluation-periods 1 --threshold 50 \
+  --comparison-operator GreaterThanThreshold --alarm-actions "$TOPIC"
+```
+
+Click the confirmation link AWS emails you. Pick a threshold that is a bit above what the account costs now (50 dollars here is only an example). The alarm counts the whole account.
+
+**1.2 Credentials: use the strong ones once.** Deploying creates IAM roles, so it needs administrator-level rights. Use them only for the deploy (section 3) and the clean-up (section 9). Everything in between, including approving a proposal, uses the narrow role REFLEX creates, `$PREFIX-approver`. Do not leave the strong keys in your shell afterwards: close the terminal, or run `unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN`.
+
+**1.3 Tools.** The AWS CLI v2, the AWS SAM CLI, and either Python 3.13 or Docker. Check:
+
+```
+aws --version
+sam --version
+python3 --version
+aws sts get-caller-identity
+```
+
+The last line must print the account you mean to use. If it is the wrong account, stop.
+
+**1.4 Pick the region and a name prefix.** WAF in front of an ALB lives in the ALB's region, so use the region your instance is in. The prefix puts a recognisable name on everything REFLEX makes; `rfx-test` is used below (the README uses `example-fw`).
+
+```
+export AWS_REGION=us-east-1
+export PREFIX=rfx-test
+export STACK=reflex-test
+ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+echo "$ACCOUNT"
+```
+
+**1.5 Check the account has room for REFLEX's functions.** REFLEX reserves one concurrent execution for each of its functions (about 15) so that none can run away. **That comes out of the account's shared pool, which your other functions also use.** AWS insists that at least 10 stay unreserved.
+
+```
+aws lambda get-account-settings --query AccountLimit.[ConcurrentExecutions,UnreservedConcurrentExecutions]
+```
+
+The second number must be at least 30. If it is not, ask for an increase (Service Quotas, Lambda, "Concurrent executions") before you go on.
+
+**1.6 Take a "before" picture**, so that at the end you can prove nothing else changed:
+
+```
+mkdir -p ~/reflex-test && cd ~/reflex-test
+snap() {
+  {
+    aws wafv2 list-web-acls --scope REGIONAL --query 'WebACLs[].Name' --output text
+    aws wafv2 list-rule-groups --scope REGIONAL --query 'RuleGroups[].Name' --output text
+    aws wafv2 list-ip-sets --scope REGIONAL --query 'IPSets[].Name' --output text
+    aws s3api list-buckets --query 'Buckets[].Name' --output text
+    aws lambda list-functions --query 'Functions[].FunctionName' --output text
+    aws iam list-roles --query 'Roles[].RoleName' --output text
+    aws ec2 describe-security-groups --query 'SecurityGroups[].[GroupId,GroupName]' --output text
+    aws elbv2 describe-load-balancers --query 'LoadBalancers[].LoadBalancerName' --output text
+    aws sns list-topics --query 'Topics[].TopicArn' --output text
+    aws sqs list-queues --output text
+  } | tr '\t' '\n' | sort
+}
+snap > before.txt
+wc -l before.txt
+```
+
+## 2. Get REFLEX and check it
+
+Put the three release files and `SHA256SUMS` in one folder and run `sha256sum -c SHA256SUMS`. Every line must say `OK`. Then unpack the source and read `template.yaml` (it is the only thing that creates anything; the roles section says what each function may do):
+
+```
+tar xzf reflex-0.1.0-source.tar.gz
+cd reflex-0.1.0
+```
+
+## 3. Deploy
+
+```
+read -r -p "Email for alerts (or press Enter for none): " ALERT_EMAIL
+sam build
+sam deploy --stack-name "$STACK" --resolve-s3 --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND \
+  --parameter-overrides Prefix="$PREFIX" Scope=REGIONAL CreateTestWebAcl=true UseGuardDuty=false AlertEmail="$ALERT_EMAIL"
+```
+
+What the parameters mean here:
+
+- `CreateTestWebAcl=true` makes a **new** web ACL named `$PREFIX-test` that already contains REFLEX's two rule groups, with both forced to Count, and with its logs going to REFLEX's own bucket. It is attached to nothing yet. This is why you do not need to edit any of your existing web ACLs.
+- `UseGuardDuty=false` for the first test. If GuardDuty is already switched on in the account, `true` is harmless (REFLEX adds a rule that copies findings into a queue). Do not switch GuardDuty on just for this.
+- The policy stays at its default, `{"version":1,"mode":"observe","model":"off"}`: **observe** means REFLEX proposes and counts and cannot block, and **off** means no AI model is used.
+
+`sam deploy` shows a list of changes and asks you to confirm. Read it: every name starts with `rfx-test`, or is the stack's own bookkeeping. If you gave an email address, AWS sends a confirmation link. Click it.
+
+**Check it.**
+
+```
+aws cloudformation describe-stacks --stack-name "$STACK" --query 'Stacks[0].StackStatus' --output text
+aws ssm get-parameter --name "/$PREFIX/policy" --query Parameter.Value --output text
+aws lambda invoke --function-name "$PREFIX-heartbeat" --cli-binary-format raw-in-base64-out --payload '{"task":"heartbeat"}' out.json && cat out.json
+```
+
+The first must print `CREATE_COMPLETE`, the second must show `"mode":"observe"`, and the third writes the first heartbeat (the next run of the whole chain starts within 15 minutes).
+
+**Put your strong keys away now** (section 1.2). From here on, use a role that can only do what the next sections need, or the `$PREFIX-approver` role for REFLEX's own functions.
+
+## 4. VPC Flow Logs, for the first-time-outbound-connection findings
+
+Flow logs record which machine opened a connection to where; REFLEX uses them to notice a machine connecting somewhere new (SSH first). They are optional, and they cost a little (a delivery charge per gigabyte, about a dollar or two for a small VPC).
+
+Find the VPC of your instance, then give it to the stack. This **adds** a flow log; it changes nothing in the VPC:
+
+```
+read -r -p "Instance id of your HTTP server (starts with i-): " INSTANCE_ID
+VPC_ID=$(aws ec2 describe-instances --instance-ids "$INSTANCE_ID" --query 'Reservations[0].Instances[0].VpcId' --output text)
+echo "$VPC_ID"
+sam deploy --stack-name "$STACK" --resolve-s3 --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND \
+  --parameter-overrides Prefix="$PREFIX" Scope=REGIONAL CreateTestWebAcl=true UseGuardDuty=false AlertEmail="$ALERT_EMAIL" TestVpcId="$VPC_ID"
+```
+
+(Use your strong credentials for this deploy, then put them away again.) The stack asks for a particular **custom format** that includes the direction of each flow and the TCP flags, and delivers into REFLEX's log bucket. A flow log that uses AWS's default format would not work, which is why REFLEX makes its own. If the VPC already has flow logs for another purpose, yours is an extra one and does not disturb it. The flow log covers **the whole VPC**, including your other workloads; section 7 explains what that means for the first week.
+
+If you would rather make the flow log by hand, with the same format:
+
+```
+aws ec2 create-flow-logs --resource-type VPC --resource-ids "$VPC_ID" --traffic-type ALL \
+  --log-destination-type s3 --log-destination "arn:aws:s3:::aws-waf-logs-$PREFIX-$ACCOUNT" \
+  --max-aggregation-interval 60 \
+  --log-format '${version} ${account-id} ${interface-id} ${srcaddr} ${dstaddr} ${srcport} ${dstport} ${protocol} ${packets} ${bytes} ${start} ${end} ${action} ${log-status} ${instance-id} ${flow-direction} ${tcp-flags} ${pkt-srcaddr} ${pkt-dstaddr}'
+```
+
+Remove that one in section 9 with `aws ec2 delete-flow-logs`.
+
+## 5. Something for WAF to protect: an ALB in front of your HTTP service
+
+**AWS WAF attaches only to a fixed set of fronts: CloudFront, an Application Load Balancer (ALB), API Gateway, and a few other managed services (AppSync, Cognito user pools, App Runner). It does not attach to an EC2 instance directly.** If your HTTP service runs on an EC2 instance, put an ALB in front of it for the test. The ALB is the one thing here that costs by the hour (about $0.0225 an hour, so about $16 a month or about 55 cents a day, plus a few cents of traffic charges), so remove it as soon as the test ends.
+
+**This section makes one change to something that already exists:** one inbound rule on your instance's security group, saying "accept the app port from the ALB's security group". It is the narrowest rule that works, and section 9 removes it. Everything else in this section is new and named with your prefix. If your instance already accepts traffic from the whole subnet on its app port, skip step 4 and note that you skipped it.
+
+**5.1 The facts.**
+
+```
+read -r -p "The port your service listens on (for example 80 or 8080): " APP_PORT
+INSTANCE_SG=$(aws ec2 describe-instances --instance-ids "$INSTANCE_ID" --query 'Reservations[0].Instances[0].SecurityGroups[0].GroupId' --output text)
+aws ec2 describe-subnets --filters "Name=vpc-id,Values=$VPC_ID" --query 'Subnets[].[SubnetId,AvailabilityZone,MapPublicIpOnLaunch]' --output table
+```
+
+An internet-facing ALB needs two **public** subnets in **different** availability zones (the table shows the zones; a public subnet is one whose route table sends 0.0.0.0/0 to an internet gateway; `MapPublicIpOnLaunch` of True is a good hint). Choose two:
+
+```
+read -r -p "First public subnet id: " SUBNET_A
+read -r -p "Second public subnet id, in a different zone: " SUBNET_B
+```
+
+**5.2 A security group for the ALB that admits only you.** The test site should be reachable from your address, not the world. The traffic script in section 6 runs from a machine you choose; use that machine's public address (and yours, if different):
+
+```
+MYIP=$(curl -s https://checkip.amazonaws.com)
+ALB_SG=$(aws ec2 create-security-group --group-name "$PREFIX-alb" --description "REFLEX test ALB" --vpc-id "$VPC_ID" --query GroupId --output text)
+aws ec2 authorize-security-group-ingress --group-id "$ALB_SG" --protocol tcp --port 80 --cidr "$MYIP/32"
+```
+
+**5.3 The target group, with your instance in it.**
+
+```
+TG=$(aws elbv2 create-target-group --name "$PREFIX-tg" --protocol HTTP --port "$APP_PORT" --vpc-id "$VPC_ID" --target-type instance \
+  --health-check-path / --query 'TargetGroups[0].TargetGroupArn' --output text)
+aws elbv2 register-targets --target-group-arn "$TG" --targets "Id=$INSTANCE_ID"
+```
+
+**5.4 The one change to an existing thing.**
+
+```
+aws ec2 authorize-security-group-ingress --group-id "$INSTANCE_SG" --protocol tcp --port "$APP_PORT" --source-group "$ALB_SG"
+```
+
+**5.5 The load balancer and its listener.**
+
+```
+ALB=$(aws elbv2 create-load-balancer --name "$PREFIX-alb" --subnets "$SUBNET_A" "$SUBNET_B" --security-groups "$ALB_SG" \
+  --scheme internet-facing --type application --query 'LoadBalancers[0].LoadBalancerArn' --output text)
+aws elbv2 create-listener --load-balancer-arn "$ALB" --protocol HTTP --port 80 --default-actions "Type=forward,TargetGroupArn=$TG"
+aws elbv2 wait load-balancer-available --load-balancer-arns "$ALB"
+ALB_DNS=$(aws elbv2 describe-load-balancers --load-balancer-arns "$ALB" --query 'LoadBalancers[0].DNSName' --output text)
+curl -i "http://$ALB_DNS/"
+```
+
+You should see your service's page. If you get a 502 or 504, the instance's security group or the health check path is the usual cause: `aws elbv2 describe-target-health --target-group-arn "$TG"` says which. This test uses plain HTTP, so **do not send real passwords or personal data through it**.
+
+**5.6 Attach the test web ACL to the new ALB (only).** WAF and the ALB must be in the same region.
+
+```
+ACL_ARN=$(aws wafv2 list-web-acls --scope REGIONAL --query "WebACLs[?Name=='$PREFIX-test'].ARN" --output text)
+aws wafv2 associate-web-acl --web-acl-arn "$ACL_ARN" --resource-arn "$ALB"
+aws wafv2 get-web-acl-for-resource --resource-arn "$ALB" --query WebACL.Name --output text
+```
+
+The last line must print `rfx-test-test`. REFLEX never does this step itself: it has no permission to associate or edit any web ACL. The test ACL forces both of REFLEX's rule groups to Count, so nothing can be blocked whatever the policy says.
+
+### Attaching REFLEX's rule groups to a web ACL by hand (for later, to your own ACL)
+
+You do not need this for the test. When you later want REFLEX in front of an ACL you already have: open the WAF console, Web ACLs, choose the ACL and the region, Rules, Add rules, Add my own rules and rule groups, Rule group. Choose `$PREFIX-shadow`, name the rule `reflex-shadow-group`, **tick "Override rule group action to Count"**, and place it after your own rules. Do the same with `$PREFIX-enforce`, named `reflex-enforce-group`, **with the Count override ticked**; untick it only on the day you set the policy mode to `enforce`. Then turn on logging for that ACL with the bucket `aws-waf-logs-$PREFIX-$ACCOUNT` as the destination (an ACL has one logging destination, so if it already logs elsewhere you must choose). REFLEX looks every 15 minutes at whether both groups are referenced and says so if not.
+
+## 6. A known-good baseline: browse the site like a normal visitor
+
+REFLEX judges a rule by asking "would this have hit ordinary visitors?". With no ordinary visitors in the logs it has nothing to judge against. `tools/normal_traffic.py` browses your site slowly, like a person, so there is something to judge against. It does nothing but GET a fixed list of ordinary pages, never faster than one request per 5 seconds, and it will not run unless you give the site's address and tell it you own it. Run it from the machine whose address you allowed in section 5.2:
+
+```
+python3 tools/normal_traffic.py --url "http://$ALB_DNS" --i-own-this-target --minutes 480 --max-requests 6000
+```
+
+To stop it at once from another terminal in the same folder: `touch normal_traffic.stop` (remove the file before the next run). Run it for a few hours a day for the first days. Your pages will not all exist (the list is generic); an error page is still ordinary traffic. **Do not put this machine's address on the never-block list**: the list exempts an address from every rule, and then it could not serve as a baseline. REFLEX is in `observe` mode, so it cannot block it anyway.
+
+## 7. What to watch in the first 7 days
+
+**Every 15 minutes** the chain runs: summarise the logs, look for new outbound connections, propose, validate, replay, write counting rules, score, make events. Nothing is promoted in `observe` mode, ever.
+
+**Day 0, after an hour.** Look at the logs REFLEX writes about itself and the ledger (its record of every proposal):
+
+```
+aws logs tail "/aws/lambda/$PREFIX-summarise" --since 1h
+aws dynamodb query --table-name "$PREFIX-ledger" --index-name state-index \
+  --key-condition-expression 'gsi_state = :s' --expression-attribute-values '{":s":{"S":"shadow"}}' --query 'Items[].[pk.S,kind.S,detail.S]' --output text
+```
+
+With only ordinary traffic you should see few or no proposals. That is the correct answer. In the console, CloudWatch, Alarms, nothing should be in the ALARM state; the "no run in 30 minutes" alarm can be in ALARM for the first half hour.
+
+**Make it do something, harmlessly.** Tell REFLEX that `/.env` is a decoy (nothing in a real site asks for it), then ask for it once:
+
+```
+cat > policy.json <<'JSON'
+{"version": 1, "mode": "observe", "model": "off",
+ "decoy_paths": {"confirmed": ["/.env"]}}
+JSON
+aws ssm put-parameter --name "/$PREFIX/policy" --type String --overwrite --value file://policy.json
+curl -s -o /dev/null -w '%{http_code}\n' "http://$ALB_DNS/.env"
+```
+
+(A later `sam deploy` resets the policy to the default unless you pass the same `PolicyDocument`; the default is `observe`, which is the safe direction.) Within two or three cycles the request appears as a **decoy hit**, the address goes into the watch set (counting only), and a counting rule appears in the shadow group:
+
+```
+aws wafv2 get-rule-group --scope REGIONAL --name "$PREFIX-shadow" --id "$(aws wafv2 list-rule-groups --scope REGIONAL --query "RuleGroups[?Name=='$PREFIX-shadow'].Id" --output text)" --query 'RuleGroup.Rules[].Name' --output text
+```
+
+**The learning period (7 days) and your own known connections.** REFLEX keeps a table of who has connected out to where. For the first 7 days it only learns and says nothing, **except for SSH (port 22), which it reports from the first day**. Because flow logs cover the whole VPC, **every outbound connection your other workloads normally make will look like a first-time connection**, and after day 7 any destination the table has not yet seen alerts. That is the table working, not an attack. To see what it has learned:
+
+```
+aws dynamodb scan --table-name "$PREFIX-first-seen" --query 'Items[?starts_with(sk.S, `port#`)==`false`].[pk.S,sk.S]' --output text | head -50
+```
+
+For each connection you recognise (a package mirror, a payment API, your own backup job), mark it **known** in the policy so it stays silent. An entry is `"cidr"` (any port) or `"cidr|port"`:
+
+```
+cat > policy.json <<'JSON'
+{"version": 1, "mode": "observe", "model": "off",
+ "decoy_paths": {"confirmed": ["/.env"]},
+ "first_seen": {"known": ["203.0.113.0/24", "198.51.100.7/32|8443"]}}
+JSON
+aws ssm put-parameter --name "/$PREFIX/policy" --type String --overwrite --value file://policy.json
+```
+
+(Those two addresses are examples from a range set aside for documentation. Use your real ones.) A finding about SSH that you recognise gets the same treatment. One that you do not recognise is the thing REFLEX exists for: look at that instance.
+
+**Where you hear things.** Email (if you gave an address) gets alerts of High severity and above, every approval request and every kill-switch event, plus a heartbeat each day at about 06:30 UTC and a weekly report on Monday at about 08:00 UTC. Everything REFLEX knows, including the quiet events, is also written to the archive bucket (next section). In `observe` mode nothing waits for approval.
+
+**Day 3 and after.** REFLEX considers a visitor "established" once it has been seen on at least 3 earlier days. From day 4 your baseline traffic counts as established, and any counting rule that would have hit it fails its score and is discarded (removed from the shadow group; the ledger keeps the record). That is the scoring working.
+
+**Day 7.** Read the weekly report. Look at what was proposed, shadowed, scored and discarded (`aws dynamodb query ... "discarded"` and `"scored"` the same way as above, with the state changed). Do not change the mode to `enforce` on this test.
+
+## 8. How to read the events (the webhook, and the archive without one)
+
+Every event is one line of JSON in a small pinned profile of OCSF (a vendor-neutral security event format). REFLEX writes all of them to the archive bucket whether or not you configure a webhook, which is the easiest way to look at them during the test (a webhook needs a public HTTPS address that AWS can reach, which your laptop is not):
+
+```
+aws s3 ls "s3://$PREFIX-archive-$ACCOUNT/events/" --recursive | tail
+aws s3 cp "s3://$PREFIX-archive-$ACCOUNT/events/2026/12/12/20261212T102500Z.jsonl" - | head -3 | python3 -m json.tool
+```
+
+(Use a name from the listing.) The fields to read:
+
+- `class_name`: **Detection Finding** (2004) means REFLEX noticed something; **Entity Management** (3004) means a rule or address was proposed, shadowed, scored, discarded and so on.
+- `severity` and `severity_id` (0 to 6; 4 is High).
+- `message`: one cleaned sentence. Every string that came from a log has been cut, stripped of links and control characters, and is data, not instructions.
+- `finding_info.title`, `finding_info.types` (which heuristic).
+- `unmapped.reflex`: `kind` and `rule_text` (the rule **as fixed code renders it**, never as a model described it), `state`, `reason` and `reason_by` (`heuristic:...`, or `model:... (model-written)`), `score` (the verdict and the four proxies), `hash_before` and `hash_after` of the firewall object that changed, and `actor`.
+- `metadata.uid`: stable for the same event, so a repeat can be recognised; `cloud.account.uid` and `cloud.region`.
+
+When you later set `WebhookSecretArn`, each event arrives as one HTTPS POST with the headers `X-Reflex-Timestamp` and `X-Reflex-Signature` (`v1=` and the hex HMAC-SHA256 of `timestamp + "." + body`, keyed with the secret you stored). To check one on the receiving side:
+
+```
+python3 - <<'PY'
+import hashlib, hmac
+secret, timestamp, body = b"the-secret-you-stored", b"1797069600", b'{"the":"body"}'
+print("v1=" + hmac.new(secret, timestamp + b"." + body, hashlib.sha256).hexdigest())
+PY
+```
+
+and compare with the header, rejecting a timestamp that is old.
+
+## 9. Remove everything
+
+Do these in this order. Use your strong credentials again.
+
+```
+# 1. detach and delete the things you made by hand in section 5
+aws wafv2 disassociate-web-acl --resource-arn "$ALB"
+LISTENER=$(aws elbv2 describe-listeners --load-balancer-arn "$ALB" --query 'Listeners[0].ListenerArn' --output text)
+aws elbv2 delete-listener --listener-arn "$LISTENER"
+aws elbv2 delete-load-balancer --load-balancer-arn "$ALB"
+aws elbv2 wait load-balancers-deleted --load-balancer-arns "$ALB"
+aws elbv2 delete-target-group --target-group-arn "$TG"
+aws ec2 revoke-security-group-ingress --group-id "$INSTANCE_SG" --protocol tcp --port "$APP_PORT" --source-group "$ALB_SG"
+aws ec2 delete-security-group --group-id "$ALB_SG"
+```
+
+If `delete-security-group` says the group is in use, wait a few minutes (the ALB's network interfaces take a little while to go) and run it again.
+
+```
+# 2. empty REFLEX's four buckets. Two of them keep old versions, so those go too.
+empty_bucket() {
+  B="$1"
+  aws s3 rm "s3://$B" --recursive --quiet
+  for KIND in Versions DeleteMarkers; do
+    while : ; do
+      KEYS=$(aws s3api list-object-versions --bucket "$B" --max-items 500 --query "{Objects: $KIND[].{Key:Key,VersionId:VersionId}}" --output json)
+      case "$KEYS" in *'"Key"'*) ;; *) break ;; esac
+      aws s3api delete-objects --bucket "$B" --delete "$KEYS" --output text > /dev/null
+    done
+  done
+}
+for B in "aws-waf-logs-$PREFIX-$ACCOUNT" "$PREFIX-work-$ACCOUNT" "$PREFIX-snapshots-$ACCOUNT" "$PREFIX-archive-$ACCOUNT"; do empty_bucket "$B"; done
+```
+
+```
+# 3. delete the stack (this removes the test web ACL, both rule groups, the IP sets, the functions, roles, queues, tables, alarms and the flow log if the stack made it)
+sam delete --stack-name "$STACK"
+```
+
+If the stack deletion stops on a rule group, a web ACL that is not the test one still refers to it: remove that reference first (CloudFormation will not delete a rule group that is in use, which is better than a silent gap). If you made the flow log by hand: `aws ec2 delete-flow-logs --flow-log-ids "$(aws ec2 describe-flow-logs --filter Name=log-destination,Values=arn:aws:s3:::aws-waf-logs-$PREFIX-$ACCOUNT --query 'FlowLogs[].FlowLogId' --output text)"`.
+
+Finally, prove nothing else changed:
+
+```
+snap > after.txt
+diff before.txt after.txt && echo "identical to before"
+```
+
+The one difference you can expect is the billing-alarm topic from section 1.1, if you made it in the same region. Anything else in the diff, look at before you go on.
