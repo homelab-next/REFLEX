@@ -1,8 +1,11 @@
 """The repository holds invented data only: AWS's documentation account id, the reserved
 example address ranges (plus private ranges inside a VPC), no emails, no home paths."""
+import io
 import ipaddress
 import re
 import subprocess
+import tarfile
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -13,31 +16,55 @@ OK_NETS = [ipaddress.ip_network(n) for n in ("203.0.113.0/24", "198.51.100.0/24"
 
 def files():
     for p in ROOT.rglob("*"):
-        if p.is_file() and not (set(p.relative_to(ROOT).parts) & SKIP_DIRS) and p.suffix not in (".gz", ".pyc"):
+        if p.is_file() and not (set(p.relative_to(ROOT).parts) & SKIP_DIRS) and p.suffix != ".pyc":
             yield p
+
+
+def texts(name, data):
+    """(name, text) pairs. A release archive is opened and its members are read: its raw bytes are compressed, so they hide
+    real text and now and then spell an address by chance."""
+    if name.endswith(".zip"):
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            members = [(n, z.read(n)) for n in z.namelist() if not n.endswith("/")]
+    elif name.endswith((".tar.gz", ".tgz")):
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as t:
+            members = [(m.name, t.extractfile(m).read()) for m in t.getmembers() if m.isfile()]
+    else:
+        yield name, data.decode("utf-8", errors="replace")
+        return
+    for n, d in members:
+        for inner, text in texts(n, d):
+            yield f"{name}!{inner}", text
+
+
+def test_an_archive_is_read_by_its_members_not_its_raw_bytes():
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("a/b.txt", "someone" + "@" + "corp.test " * 50)
+    got = list(texts("x.zip", buf.getvalue()))
+    assert [n for n, _ in got] == ["x.zip!a/b.txt"] and "corp.test" in got[0][1]
 
 
 def test_no_real_looking_account_ids_addresses_emails_or_paths():
     bad = []
-    for p in files():
-        if p.name == "test_hygiene.py":
+    for name, text in (t for p in files() for t in texts(p.name, p.read_bytes())):
+        if name.endswith("test_hygiene.py"):
             continue
-        text = p.read_text(errors="replace")
         for m in re.finditer(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.]*\d)", text):
             try:
                 ip = ipaddress.ip_address(m.group(0))
             except ValueError:
                 continue
             if not any(ip in n for n in OK_NETS):
-                bad.append((p.name, m.group(0)))
+                bad.append((name, m.group(0)))
         for m in re.finditer(r"(?<![\w.-])\d{12}(?![\w.-])", text):
             if m.group(0) != "111122223333":
-                bad.append((p.name, m.group(0)))
+                bad.append((name, m.group(0)))
         for m in re.finditer(r"[\w.+-]+@[\w-]+\.[\w.-]+", text):
             if not m.group(0).split("@")[1].endswith("example.com"):
-                bad.append((p.name, m.group(0)))
+                bad.append((name, m.group(0)))
         if re.search(r"/home/\w+|/Users/\w+|C:\\Users", text):
-            bad.append((p.name, "a home path"))
+            bad.append((name, "a home path"))
     assert bad == [], bad
 
 
