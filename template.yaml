@@ -126,11 +126,33 @@ Parameters:
     Description: >-
       The first of the 8 rule numbers per direction (ingress and egress each) that REFLEX may use in NaclId, so 10 means 10 to 17. Pick a range none of your
       entries uses and that sits BELOW your allow entries (the lowest number is evaluated first). An entry of yours in the range is never changed or removed: its slot is skipped.
+  ApprovalLinkEnabled:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      OPT-IN, OFF BY DEFAULT. APPROVAL MODE B: "true" creates ONE public HTTPS address (API Gateway) so that an alert email can carry a signed link that
+      approves or refuses one proposal. THAT IS AN INBOUND DOOR: with the default "false" nothing in this stack listens for a connection from outside.
+      Needs ApprovalLinkSecretArn, and the policy must also say approval_link.enabled. Read the threat model in docs/design.md (section 6) first.
+  ApprovalLinkSecretArn:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+)?$"
+    Description: >-
+      Approval mode B only. ARN of a Secrets Manager secret holding {"key": "<at least 32 random characters>"}, the key that signs every link. You rotate it
+      (put a new value); rotating it makes every outstanding link useless at once. Only the two link functions can read it.
   RetentionDays:
     Type: Number
     Default: 90
     MinValue: 1
     Description: Days to keep logs, work files and the archive.
+
+Rules:
+  ApprovalLinkNeedsASecret:
+    RuleCondition: !Equals [!Ref ApprovalLinkEnabled, "true"]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref ApprovalLinkSecretArn, ""]]
+        AssertDescription: ApprovalLinkEnabled needs ApprovalLinkSecretArn (the key that signs the links).
 
 Mappings:
   ScopeMap:
@@ -152,6 +174,7 @@ Conditions:
   HasAlarmName: !Not [!Equals [!Ref AlarmWebAclName, ""]]
   HasAlarmAcl: !Or [!Condition CreateTestAcl, !Condition HasAlarmName]
   HasNacl: !Not [!Equals [!Ref NaclId, ""]]
+  ApprovalLink: !And [!Equals [!Ref ApprovalLinkEnabled, "true"], !Not [!Equals [!Ref ApprovalLinkSecretArn, ""]]]
 
 Globals:
   Function:
@@ -185,6 +208,7 @@ Globals:
         HALT_PARAM: !Sub "/${Prefix}/halt"
         NACL_ID: !Ref NaclId
         NACL_FIRST_RULE: !Ref NaclReservedStart
+        LINK_SECRET_ARN: !Ref ApprovalLinkSecretArn
 
 Resources:
   # ---------------------------------------------------------------- buckets
@@ -320,6 +344,7 @@ Resources:
             - {AttributeName: gsi_state, KeyType: HASH}
             - {AttributeName: updated, KeyType: RANGE}
           Projection: {ProjectionType: ALL}
+      TimeToLiveSpecification: {AttributeName: ttl, Enabled: true}      # only the approval-link rows carry one; everything else is kept
       PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
       SSESpecification: {SSEEnabled: true}
   FirstSeenTable:
@@ -766,6 +791,8 @@ Resources:
   ReportLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-report", RetentionInDays: 30}}
   HeartbeatLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-heartbeat", RetentionInDays: 30}}
   NaclLogs: {Type: AWS::Logs::LogGroup, Condition: HasNacl, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-nacl", RetentionInDays: 30}}
+  LinkLogs: {Type: AWS::Logs::LogGroup, Condition: ApprovalLink, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-link", RetentionInDays: 30}}
+  LinkMintLogs: {Type: AWS::Logs::LogGroup, Condition: ApprovalLink, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-link-mint", RetentionInDays: 30}}
   ApproveLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-approve", RetentionInDays: 30}}
   SlackLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-slack", RetentionInDays: 30}}
   TeamsLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-teams", RetentionInDays: 30}}
@@ -1046,6 +1073,10 @@ Resources:
               - {Sid: WriteArchive, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${ArchiveBucket.Arn}/events/*"}
               - {Sid: ReadLedger, Effect: Allow, Action: "dynamodb:Query", Resource: !Sub "${LedgerTable.Arn}/index/state-index"}
               - {Sid: FanOut, Effect: Allow, Action: "sns:Publish", Resource: [!Ref EventsTopic, !Ref AlertsTopic]}
+              - !If
+                - ApprovalLink
+                - {Sid: MintApprovalLinks, Effect: Allow, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-link-mint"}
+                - !Ref AWS::NoValue
               - {Sid: ReadPolicy, Effect: Allow, Action: "ssm:GetParameter", Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy"}
               - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
               - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${NormaliseLogs.Arn}:*"}
@@ -1109,6 +1140,44 @@ Resources:
                 Resource: "*"
               - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
               - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${NaclLogs.Arn}:*"}
+
+  # APPROVAL MODE B (opt-in, ApprovalLinkEnabled). Two roles: the DOOR (reached from the internet through API Gateway) and the MINT (invoked only by
+  # the normalise function). Neither can touch a firewall object, the model, the policy or the other's work; both may read only the one signing secret.
+  LinkRole:
+    Type: AWS::IAM::Role
+    Condition: ApprovalLink
+    Properties:
+      RoleName: !Sub "${Prefix}-link"
+      AssumeRolePolicyDocument: {Version: "2012-10-17", Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}]}
+      Policies:
+        - PolicyName: link
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Sid: LedgerReadWrite, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem"], Resource: !GetAtt LedgerTable.Arn}
+              - {Sid: OwnSigningSecret, Effect: Allow, Action: "secretsmanager:GetSecretValue", Resource: !Ref ApprovalLinkSecretArn}
+              - {Sid: ReadPolicyAndHaltFlag, Effect: Allow, Action: "ssm:GetParameter", Resource: [!Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy", !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/halt"]}
+              - {Sid: WriteEvents, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/findings/*"}
+              - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
+              - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${LinkLogs.Arn}:*"}
+
+  LinkMintRole:
+    Type: AWS::IAM::Role
+    Condition: ApprovalLink
+    Properties:
+      RoleName: !Sub "${Prefix}-link-mint"
+      AssumeRolePolicyDocument: {Version: "2012-10-17", Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}]}
+      Policies:
+        - PolicyName: linkmint
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Sid: LedgerReadWrite, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem"], Resource: !GetAtt LedgerTable.Arn}
+              - {Sid: OwnSigningSecret, Effect: Allow, Action: "secretsmanager:GetSecretValue", Resource: !Ref ApprovalLinkSecretArn}
+              - {Sid: ReadPolicyAndHaltFlag, Effect: Allow, Action: "ssm:GetParameter", Resource: [!Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy", !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/halt"]}
+              - {Sid: WriteEvents, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/findings/*"}
+              - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
+              - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${LinkMintLogs.Arn}:*"}
 
   ApproveRole:
     Type: AWS::IAM::Role
@@ -1369,6 +1438,9 @@ Resources:
       Handler: reflex.handlers.normalise_handler
       Role: !GetAtt NormaliseRole.Arn
       LoggingConfig: {LogGroup: !Ref NormaliseLogs}
+      Environment:
+        Variables:
+          LINK_MINT_FUNCTION: !If [ApprovalLink, !Sub "${Prefix}-link-mint", ""]
       Events:
         Timer:
           Type: Schedule
@@ -1449,6 +1521,71 @@ Resources:
           Properties:
             Schedule: "cron(8/15 * * * ? *)"
             Description: !Sub "${Prefix} nacl_handler (the optional NACL module: writes only approved deny entries, removes expired ones, and none while halted)"
+
+  # ---- approval mode B: the one inbound door, opt-in. GET /a/{token} shows a page; POST /a/{token} decides. Nothing else is routed.
+  LinkApi:
+    Type: AWS::Serverless::Api
+    Condition: ApprovalLink
+    Properties:
+      StageName: prod
+      EndpointConfiguration: {Type: REGIONAL}
+      MethodSettings:
+        - {HttpMethod: "*", ResourcePath: "/*", ThrottlingRateLimit: 5, ThrottlingBurstLimit: 10, MetricsEnabled: true}
+
+  LinkWebAcl:
+    Type: AWS::WAFv2::WebACL
+    Condition: ApprovalLink
+    Properties:
+      Name: !Sub "${Prefix}-link"
+      Scope: REGIONAL
+      Description: The web ACL of the approval link, with a strict rate limit per client address. It protects only the approval API.
+      DefaultAction: {Allow: {}}
+      VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: !Sub "${Prefix}-link"}
+      Rules:
+        - Name: per-address-rate-limit
+          Priority: 0
+          Action: {Block: {}}
+          VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: !Sub "${Prefix}-link-rate"}
+          Statement:
+            RateBasedStatement: {Limit: 100, AggregateKeyType: IP, EvaluationWindowSec: 300}
+
+  LinkWebAclAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
+    Condition: ApprovalLink
+    Properties:
+      ResourceArn: !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}::/restapis/${LinkApi}/stages/${LinkApi.Stage}"
+      WebACLArn: !GetAtt LinkWebAcl.Arn
+
+  LinkFunction:
+    Type: AWS::Serverless::Function
+    Condition: ApprovalLink
+    Properties:
+      FunctionName: !Sub "${Prefix}-link"
+      Handler: reflex.handlers.link_handler
+      Role: !GetAtt LinkRole.Arn
+      Timeout: 30
+      LoggingConfig: {LogGroup: !Ref LinkLogs}
+      Events:
+        Show:
+          Type: Api
+          Properties: {RestApiId: !Ref LinkApi, Path: "/a/{token}", Method: GET}
+        Decide:
+          Type: Api
+          Properties: {RestApiId: !Ref LinkApi, Path: "/a/{token}", Method: POST}
+
+  LinkMintFunction:
+    Type: AWS::Serverless::Function
+    Condition: ApprovalLink
+    Properties:
+      FunctionName: !Sub "${Prefix}-link-mint"
+      Handler: reflex.handlers.link_mint_handler
+      Role: !GetAtt LinkMintRole.Arn
+      Timeout: 30
+      LoggingConfig: {LogGroup: !Ref LinkMintLogs}
+      Environment:
+        Variables:
+          LINK_BASE_URL: !Sub "https://${LinkApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/prod"
+      # no Events: only the normalise function may invoke it
 
   ApproveFunction:
     Type: AWS::Serverless::Function
@@ -1767,6 +1904,38 @@ Resources:
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref AlertsTopic]
+  LinkErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: ApprovalLink
+    Properties:
+      AlarmName: !Sub "${Prefix}-link-errors"
+      AlarmDescription: A REFLEX function run failed.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref LinkFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  LinkMintErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: ApprovalLink
+    Properties:
+      AlarmName: !Sub "${Prefix}-link-mint-errors"
+      AlarmDescription: A REFLEX function run failed.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref LinkMintFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
   ApproveErrorsAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
@@ -2043,3 +2212,7 @@ Outputs:
     Description: Fill this list with addresses that must never be touched.
   ArchiveBucketName:
     Value: !Ref ArchiveBucket
+  ApprovalLinkBaseUrl:
+    Condition: ApprovalLink
+    Value: !Sub "https://${LinkApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/prod"
+    Description: The one public address of approval mode B (an inbound door). Links look like this address followed by /a/ and a token.

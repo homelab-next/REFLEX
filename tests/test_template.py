@@ -20,7 +20,8 @@ ALLOWED_TYPES = {
     "AWS::DynamoDB::Table", "AWS::SSM::Parameter", "AWS::WAFv2::IPSet", "AWS::WAFv2::RuleGroup",
     "AWS::WAFv2::WebACL", "AWS::WAFv2::LoggingConfiguration", "AWS::EC2::FlowLog", "AWS::SNS::Topic",
     "AWS::SNS::Subscription", "AWS::SQS::Queue", "AWS::SQS::QueuePolicy", "AWS::Logs::LogGroup",
-    "AWS::SNS::TopicPolicy", "AWS::Lambda::Permission", "AWS::CloudWatch::Alarm", "AWS::Events::Rule", "AWS::Serverless::LayerVersion", "AWS::IAM::ManagedPolicy"}
+    "AWS::SNS::TopicPolicy", "AWS::Lambda::Permission", "AWS::CloudWatch::Alarm", "AWS::Events::Rule", "AWS::Serverless::LayerVersion", "AWS::IAM::ManagedPolicy",
+    "AWS::Serverless::Api", "AWS::WAFv2::WebACLAssociation"}   # the last two only behind ApprovalLink (mode B)
 
 ROLES = {k: v for k, v in R.items() if v["Type"] == "AWS::IAM::Role"}
 PEOPLE_ROLES = {"ApproverRole"}         # for people, not for a function
@@ -42,6 +43,8 @@ EXPECTED_ACTIONS = {
     "ReportRole": {"s3:GetObject", "s3:ListBucket", "s3:PutObject", "dynamodb:GetItem", "dynamodb:Query", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
     "HeartbeatRole": {"s3:ListBucket", "s3:PutObject", "s3:GetObject", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
     "NaclRole": {"ec2:CreateNetworkAclEntry", "ec2:DeleteNetworkAclEntry", "ec2:DescribeNetworkAcls", "wafv2:GetIPSet", "s3:PutObject", "s3:GetObject", "ssm:GetParameter", "dynamodb:PutItem", "dynamodb:Query", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "LinkRole": {"dynamodb:GetItem", "dynamodb:PutItem", "secretsmanager:GetSecretValue", "ssm:GetParameter", "s3:PutObject", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "LinkMintRole": {"dynamodb:GetItem", "dynamodb:PutItem", "secretsmanager:GetSecretValue", "ssm:GetParameter", "s3:PutObject", "logs:CreateLogStream", "logs:PutLogEvents"},
     "ApproveRole": {"dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "logs:CreateLogStream", "logs:PutLogEvents"},
     "ApproverRole": {"lambda:InvokeFunction", "dynamodb:GetItem", "dynamodb:Query"},
     "SlackRole": {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility", "secretsmanager:GetSecretValue", "logs:CreateLogStream", "logs:PutLogEvents"},
@@ -90,8 +93,12 @@ def test_every_resource_type_is_one_the_design_names():
 
 def test_the_template_creates_nothing_that_can_block_and_changes_no_network():
     # the enforce group and block set exist, but start empty: no Block action anywhere in the template
-    for n in walk(T["Resources"]):
-        assert "Block" not in n, "a Block action"
+    for k, v in R.items():
+        if k == "LinkWebAcl":                 # the approval door's own ACL (mode B, opt-in) blocks only its own abusers; it guards the door, not traffic
+            assert v["Condition"] == "ApprovalLink"
+            continue
+        for n in walk(v):
+            assert "Block" not in n, "a Block action"
     text = json.dumps(T["Resources"])
     for forbidden in ("Captcha", "Challenge"):
         assert forbidden not in text, forbidden
@@ -123,6 +130,9 @@ def test_shadow_group_holds_only_count_rules_and_the_acl_forces_count():
         assert {"NotStatement": {"Statement": {"IPSetReferenceStatement": {"Arn": {"Fn::GetAtt": ["NeverBlockIpSet", "Arn"]}}}}} in rule["Statement"]["AndStatement"]["Statements"]
 
 
+MODULE_ACTIONS = {"NormaliseRole": {"lambda:InvokeFunction"}}      # added when approval mode B is installed (it may invoke the one mint function)
+
+
 @pytest.mark.parametrize("role", sorted(ROLES))
 def test_each_role_has_exactly_its_actions(role):
     got = set()
@@ -130,6 +140,15 @@ def test_each_role_has_exactly_its_actions(role):
         if st["Effect"] == "Allow":
             got |= set(cfn.as_list(st["Action"]))
     assert got == EXPECTED_ACTIONS[role]
+
+
+@pytest.mark.parametrize("role", sorted(ROLES))
+def test_each_role_with_the_optional_modules_installed(role):
+    got = set()
+    for st in cfn.role_statements(T, role, cfn.params_on(T)):
+        if st["Effect"] == "Allow":
+            got |= set(cfn.as_list(st["Action"]))
+    assert got == EXPECTED_ACTIONS[role] | MODULE_ACTIONS.get(role, set())
 
 
 def test_no_wildcard_actions_and_no_star_resource_on_a_write():
@@ -315,6 +334,7 @@ def test_no_role_can_read_another_roles_secret_or_the_model():
 
 
 def test_functions_have_their_own_role_and_no_inbound_door():
+    """With the defaults nothing in the stack listens for a connection from outside; the one door (approval mode B) exists only behind its condition."""
     fns = {k: v for k, v in R.items() if v["Type"] == "AWS::Serverless::Function"}
     roles = [v["Properties"]["Role"]["Fn::GetAtt"][0] for v in fns.values()]
     assert len(roles) == len(set(roles)) == len(ROLES) - len(PEOPLE_ROLES)      # one role per function; the people's role has none
@@ -324,9 +344,16 @@ def test_functions_have_their_own_role_and_no_inbound_door():
         assert callable(getattr(handlers, v["Properties"]["Handler"].split(".")[-1])), k
         assert "FunctionUrlConfig" not in v["Properties"]
         for ev in v["Properties"].get("Events", {}).values():
-            assert ev["Type"] in ("Schedule", "SQS")        # nothing listens for outside connections
+            if ev["Type"] == "Api":
+                assert k == "LinkFunction" and v["Condition"] == "ApprovalLink"        # the one door, and only when it is switched on
+                assert ev["Properties"]["Path"] == "/a/{token}" and ev["Properties"]["Method"] in ("GET", "POST")
+            else:
+                assert ev["Type"] in ("Schedule", "SQS")
     assert T["Globals"]["Function"]["ReservedConcurrentExecutions"] == 1
-    assert not [n for n in walk(T) if "AWS::ApiGateway" in json.dumps(n)]
+    door = {k for k, v in R.items() if "ApiGateway" in v["Type"] or v["Type"] in ("AWS::Serverless::Api", "AWS::WAFv2::WebACLAssociation")}
+    assert door == {"LinkApi", "LinkWebAclAssociation"} and all(R[k]["Condition"] == "ApprovalLink" for k in door)
+    assert T["Parameters"]["ApprovalLinkEnabled"]["Default"] == "false" and T["Parameters"]["ApprovalLinkSecretArn"]["Default"] == ""
+    assert not cfn.condition("ApprovalLink", T, cfn.defaults(T)) and cfn.condition("ApprovalLink", T, cfn.params_on(T))
 
 
 def test_buckets_are_locked_down():
@@ -357,5 +384,5 @@ def test_no_secret_value_in_the_template():
 
 def test_the_rule_group_is_not_wired_to_a_customer_acl_by_the_agent():
     # the template creates only a test ACL (optional); the Outputs tell the customer to attach by hand
-    assert {k for k, v in R.items() if v["Type"] == "AWS::WAFv2::WebACL"} == {"TestWebAcl"}
+    assert {k for k, v in R.items() if v["Type"] == "AWS::WAFv2::WebACL"} == {"TestWebAcl", "LinkWebAcl"}      # the second is mode B's own, behind its condition
     assert "by hand" in T["Outputs"]["ShadowRuleGroupArn"]["Description"]

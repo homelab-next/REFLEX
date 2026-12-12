@@ -459,7 +459,7 @@ The agent can send a request for approval outward with no difficulty. The hard p
 
 **Mode B in detail, with its weaknesses.**
 
-- The token is random, single-use, stored only as a hash, and expires (default 1 hour). The link also carries a signature made with a key in Secrets Manager.
+- The token is random, single-use, stored as a record bound to the proposal's hash, and expires (built in 0.2.0: default 15 minutes, at most 60; the first draft said 1 hour). The link also carries a signature made with a key in Secrets Manager, which the customer rotates.
 - **Opening the link must never approve.** Email scanners and chat previews open links automatically. So the first request (GET) only shows a page: the rule as fixed code renders it, its score, an Approve button and a Refuse button. Only the second request (POST) from that page acts.
 - The page shows the **code-rendered rule**, never the model's description of it, so a persuasive reason cannot hide what the rule does.
 - The address has its own WAF web ACL with a strict rate limit, and returns the same answer for a wrong token as for an expired one.
@@ -467,6 +467,24 @@ The agent can send a request for approval outward with no difficulty. The hard p
 - **What remains true whatever is done:** the link is a bearer token. Anyone who obtains it within the hour can approve that one proposal. It cannot be made as strong as mode A without adding a sign-in step (AWS's Cognito or the customer's single sign-on), which is a later option and is most of the work of mode A again.
 
 **Recommendation.** Ship mode A in version 1. Add mode B as an opt-in in version 1.1 with the warnings above on the install page. Treat C as B with one more party involved.
+
+### Approval mode B: threat model (built in 0.2.0)
+
+Mode B is the one inbound door, so it is reviewed on its own. It is **off by default twice over**: the template creates nothing unless `ApprovalLinkEnabled=true` and a signing secret is named, and even then the policy must say `approval_link.enabled`. What it can do is a strict subset of mode A: it calls the same decision function (`decide_one`), so it can only release one proposal that is waiting, with the exact content hash, and a release by itself blocks nothing (the promotion code, its caps, the lists and the mode still decide).
+
+| Threat | What stops it | What remains |
+|---|---|---|
+| **A forwarded or leaked email forwards the power** (the link is a bearer token) | the link works once, expires in 15 minutes (a customer setting, at most 60), is bound to the proposal's hash, is refused while the kill switch is pulled, and goes only into the plain-text alert to people, never into the event sent to the SIEM. The widest actions (any range, a rate limit, a NACL or firewall rule) still need mode A (`wide_needs_mode_a`, on by default) | anyone who holds the link inside its minutes can approve that one proposal. It cannot be made as strong as mode A without a sign-in step, and CloudTrail cannot name the person who clicked |
+| **A mail scanner or chat preview opens the link** | a GET only shows the rule as fixed code renders it, its score and two buttons; only a POST of that form decides | none |
+| **Guessing or forging a link** | 128 random bits of id plus an HMAC-SHA256 signature of the id; the signature is checked first, in constant time, before any record is read; a wrong signature, unknown id, expired link, used link and changed or no-longer-waiting proposal all get the same page. A leaked signing key alone approves nothing, because a valid link also needs a record that only the separate mint function writes | a leaked key plus write access to the ledger |
+| **Replay** | the "used" marker is one conditional write, so two POSTs race and one loses; a used, expired or changed link is refused | none |
+| **Cross-site tricks** (clickjacking, forged form, script in a page) | no cookies and no sign-in, so a forged request has no ambient authority and still needs the token and the hash; the page is built only from fixed words and escaped, code-rendered fields; `frame-ancestors 'none'`, `default-src 'none'`, `no-store`, `no-referrer` | a browser extension or proxy that sees the URL |
+| **The token in logs and history** | no function logs a URL or a body (only a status); the API has no access log or execution log switched on by the template; the page sets `no-referrer` | browser history and any proxy on the person's side |
+| **Flooding and cost** | API Gateway throttle (5 a second, burst 10), a WAF rate rule per address on the stage, a per-minute counter in the function (30 by default; past it the answer is 429), and one copy of the function at a time | a flood is bounded and is itself reported |
+| **Silence** | every use and every refused use is an outbound event with a short fixed code (`viewed`, `approved`, `bad_signature`, `expired`, `used`, `halted`, `rate_limited` and the rest), the caller's address and the request id, never the text of the request. A decision is High, so people see every approval by link; a refusal goes to the SIEM | one event per refused request, so a flood fills the SIEM at the throttle's rate |
+| **A bad key or secret** | a missing or malformed secret closes the door and writes a High event | none |
+
+The two link roles (the door, and the mint that only the normalise function may invoke) read only the one signing secret, have no firewall, model, EC2 or policy permission, and cannot invoke the approve function. The door has `GetItem` and `PutItem` on the ledger and no `Query`: it can never list the waiting proposals.
 
 ### The kill switch
 
@@ -541,6 +559,8 @@ The principle: **one role per function, and the function that talks to the model
 | **apply** | read and update **only the product's own rule groups and IP sets**; write snapshots and ledger rows | touch any web ACL, firewall policy, or any rule group or IP set that is not the product's; call Bedrock |
 | **score** | read logs and the ledger; write scores and findings (a log-budget alert) | any firewall write |
 | **kill** | update the same named resources as apply; write the mode | everything else |
+| **link** (approval mode B, optional, 0.2.0: the door behind API Gateway) | read the one signing secret; read the ledger and write a "used" marker, a decision row and a rate counter by `GetItem` and `PutItem` only; read the policy and the halt flag; write its events | list the ledger; any firewall write; the model; any other secret; invoke the approve function |
+| **link-mint** (optional, 0.2.0: invoked only by the normalise function) | read the one signing secret; read the ledger and write one link record by `GetItem` and `PutItem`; read the policy and the halt flag; write its events | everything else; it has no web address and no timer |
 | **approve** | mark one proposal approved or refused | be invoked by any of the product's own roles |
 | **deliver** (one per connector) | take from its own queue; read its own secret | read any other secret; any firewall action |
 | **approver** (a role for people) | invoke approve and kill; read the ledger | nothing in the product needs more |
@@ -622,6 +642,25 @@ Plus write access to the snapshot bucket, `findings/` in the work bucket, the le
 - **`DescribeNetworkAcls` has to be `*`**: Describe calls cannot be limited to one ACL. It is a read.
 - **Why this is weaker than WAF.** A WAF write names the product's own rule group or IP set by ARN, so nothing else can be changed. Here the unit IAM can name is the whole ACL: the same permission could delete a customer's entry in that ACL. What stops it is code (the module deletes only an entry the ledger records and that still matches exactly, and creates only in a free reserved number) and the rule that nothing is written without a person's approval. The customer who wants a stronger fence names an ACL that holds nothing but REFLEX's entries, or leaves the module off.
 - **Never automatic.** The module reads only `approved` ledger rows whose approval has not lapsed, only in `enforce` mode, never while the halt flag says `halted`; while halted it removes its own entries.
+
+### The link roles' permissions (approval mode B, optional, 0.2.0)
+
+```json
+{ "Version": "2012-10-17", "Statement": [
+  { "Sid": "OwnSigningSecret", "Effect": "Allow",
+    "Action": "secretsmanager:GetSecretValue",
+    "Resource": "arn:aws:secretsmanager:us-east-1:111122223333:secret:example-fw/link-AbCdEf" },
+  { "Sid": "ReadPolicyAndHaltFlag", "Effect": "Allow",
+    "Action": "ssm:GetParameter",
+    "Resource": [
+      "arn:aws:ssm:us-east-1:111122223333:parameter/example-fw/policy",
+      "arn:aws:ssm:us-east-1:111122223333:parameter/example-fw/halt" ] },
+  { "Sid": "NeverInvokeApprove", "Effect": "Deny",
+    "Action": "lambda:InvokeFunction",
+    "Resource": "arn:aws:lambda:us-east-1:111122223333:function:example-fw-approve" } ] }
+```
+
+The same three statements are in both link roles. Plus, by exact names: `GetItem` and `PutItem` on the ledger table (nothing else on it), `s3:PutObject` on `findings/` in the work bucket, its own log group. The normalise role gains one `lambda:InvokeFunction` on the mint function and only when mode B is installed.
 
 ### Who connects the product's rule groups to the customer's web ACL
 

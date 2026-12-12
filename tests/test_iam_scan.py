@@ -112,7 +112,8 @@ def functions():
 
 
 def granted(role_id):
-    return {a for st in cfn.role_statements(T, role_id) if st["Effect"] == "Allow" for a in cfn.as_list(st["Action"])}
+    """What the role may do with every optional module installed: the code of a function may reach a module call, which the role then needs."""
+    return {a for st in cfn.role_statements(T, role_id, cfn.params_on(T)) if st["Effect"] == "Allow" for a in cfn.as_list(st["Action"])}
 
 
 def test_every_function_has_a_handler_and_a_role_the_scan_can_read():

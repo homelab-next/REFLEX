@@ -42,8 +42,8 @@ def subject(event):
     return "".join(c for c in s if 32 <= ord(c) < 127).strip() or "REFLEX alert"
 
 
-def alert_text(event, prefix="example-fw"):
-    """The plain-text body. For an approval request it includes the exact commands."""
+def alert_text(event, prefix="example-fw", link=None, link_minutes=15):
+    """The plain-text body. For an approval request it includes the exact commands, and the signed link if approval mode B made one."""
     r = reflex(event)
     cloud = event.get("cloud") or {}
     lines = [f"REFLEX {clean_text(event.get('severity'), 12)}: {clean_reason((event.get('finding_info') or {}).get('title') or event.get('message'), 120)}",
@@ -66,6 +66,9 @@ def alert_text(event, prefix="example-fw"):
                       "--cli-binary-format raw-in-base64-out --payload '{\"action\":\"list\"}' response.json"]
         else:
             lines.append("This rule waits for a person; the ids were not in the expected form, so no command is given. List the waiting proposals with the approve function.")
+        if link:
+            lines += ["", f"Or, in a browser (approval mode B; the link works once and expires in about {int(link_minutes)} minutes; ANYONE who has this message can use it, so do not forward it). "
+                      "Opening it only shows the rule and two buttons; nothing is decided until you press one:", clean_text(link, 300)]
     return "\n".join(lines)
 
 

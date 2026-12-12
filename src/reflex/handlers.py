@@ -3,7 +3,7 @@ run one stage, return counts only (never bodies or secrets)."""
 import json
 import logging
 
-from . import approval, breaker, checks, config, connectors, enforce, heartbeat, kill, nacl, report, siem, stages, webhook
+from . import approval, breaker, checks, config, connectors, enforce, heartbeat, kill, links, nacl, report, siem, stages, webhook
 from .untrusted import clean_text
 from .aws_io import Aws, now_iso
 
@@ -198,4 +198,18 @@ def heartbeat_handler(event=None, context=None):
     """Two schedules, one function: {"task": "heartbeat"} daily, anything else is the log watchdog."""
     out = heartbeat.run(Aws(), config.from_env(), now_iso(), event)
     log.info(json.dumps({"stage": "heartbeat", **out}))
+    return out
+
+
+def link_handler(event=None, context=None):
+    """Approval mode B (optional, behind API Gateway): the signed link. GET shows, POST decides, once. Every refusal is the same page."""
+    out = links.handle(Aws(), config.from_env(), event, now_iso())
+    log.info(json.dumps({"stage": "link", "status": out["statusCode"]}))
+    return out
+
+
+def link_mint_handler(event=None, context=None):
+    """Invoked only by the normalise function: makes one link for one waiting proposal id. Reads everything else from the ledger."""
+    out = links.mint(Aws(), config.from_env(), event, now_iso())
+    log.info(json.dumps({"stage": "link_mint", "ok": int(bool(out.get("ok")))}))
     return out

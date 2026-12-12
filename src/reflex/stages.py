@@ -9,7 +9,7 @@ from . import apply as apply_mod
 from . import enforce
 from . import events as ev
 from . import first_seen as fs
-from . import access, agent, alerts, egress, graph, guardduty, heuristics, logread, sensor, validate as val
+from . import access, agent, alerts, egress, graph, guardduty, heuristics, links, logread, sensor, validate as val
 from . import connectors as conn
 from . import rulebuilder as rb
 from .aws_io import Aws
@@ -431,15 +431,15 @@ def tell_people(aws, cfg, events, now):
                     _send(aws, cfg, capev, True)
             else:
                 sent += 1
-        _send(aws, cfg, e, mark)
+        _send(aws, cfg, e, mark, links.link_for(aws, cfg, e) if mark else None, policy["approval_link"]["expiry_minutes"])
         n += mark
     aws.put_object(cfg.work_bucket, ckey, json.dumps({"count": sent}))
     return n
 
 
-def _send(aws, cfg, event, mark):
+def _send(aws, cfg, event, mark, link=None, link_minutes=15):
     if cfg.topic_arn:
         attrs = {"alert": {"DataType": "String", "StringValue": "yes"}} if mark else {"alert": {"DataType": "String", "StringValue": "no"}}
         aws.publish(cfg.topic_arn, ev.to_json(event), attributes=attrs)
     if mark and cfg.alert_topic_arn:
-        aws.publish(cfg.alert_topic_arn, conn.alert_text(event, cfg.names.prefix), subject=conn.subject(event))
+        aws.publish(cfg.alert_topic_arn, conn.alert_text(event, cfg.names.prefix, link, link_minutes), subject=conn.subject(event))

@@ -62,6 +62,14 @@ def decide(aws, cfg, event, now):
         return _err("the call must be a JSON object")
     if event.get("action") == "list":
         return {"ok": True, "waiting": pending(aws, cfg)}
+    return decide_one(aws, cfg, event, now)
+
+
+def decide_one(aws, cfg, event, now):
+    """One decision on one waiting proposal: the part of `decide` that the signed link (mode B) shares, so a link can approve
+    only what mode A could. It lists nothing."""
+    if not isinstance(event, dict):
+        return _err("the call must be a JSON object")
     decision, pid, chash = event.get("decision"), event.get("proposal_id"), event.get("content_hash")
     if decision not in DECISIONS:
         return _err('decision must be "approve" or "refuse"')
