@@ -221,3 +221,58 @@ def test_the_function_says_when_the_collector_gave_something_up(rig, monkeypatch
     flood = [json.loads(aws.get_text(cfg.work_bucket, k)) for k, _ in aws.list_keys(cfg.work_bucket, "findings/")]
     assert [f for f in flood if f["type"] == "risk_collector_full"]
     assert any(e["entity"] == "addr:203.0.113.10" for e in opened(aws).values())
+
+
+# ---- crash safety: the alert is written before the episode is saved --------------------------------------------------------------------
+def test_a_failed_event_write_saves_no_episode_and_the_retry_sends_it(rig, monkeypatch):
+    aws, cfg, called = rig
+    set_policy(cfg, policy())
+    real = type(aws).put_object
+    calls = {"n": 0}
+
+    def flaky(self, bucket, key, body, *a, **k):
+        if key.startswith("risk/events/") and calls["n"] == 0:
+            calls["n"] += 1
+            raise RuntimeError("the event write failed")
+        return real(self, bucket, key, body, *a, **k)
+    monkeypatch.setattr(type(aws), "put_object", flaky)
+    keys = [put_log(cfg, "a", "x")]
+    monkeypatch.setattr(risk, "observations_from_logs", lambda *a, **k: (decoy(), 0))
+    with pytest.raises(RuntimeError):
+        risk.risk_run(aws, cfg, sqs(cfg, keys), NOW)
+    assert table(aws).open_episodes() == [] and risk_events(aws, cfg) == []              # the episode was not saved without its alert
+    out = risk.risk_run(aws, cfg, sqs(cfg, keys), at(310))
+    assert out["episodes_opened"] == 1 and len(risk_events(aws, cfg)) == 1 and len(opened(aws)) == 1
+
+
+def test_a_crash_after_the_alert_and_before_the_row_repeats_the_alert_and_never_loses_it(rig, monkeypatch):
+    aws, cfg, called = rig
+    set_policy(cfg, policy())
+    st = table(aws)
+    real = type(st).put_episode
+    boom = {"n": 0}
+
+    def crash(self, ep, now):
+        if boom["n"] == 0:
+            boom["n"] += 1
+            raise RuntimeError("crash after the alert")
+        return real(self, ep, now)
+    monkeypatch.setattr(type(st), "put_episode", crash)
+    monkeypatch.setattr(risk, "observations_from_logs", lambda *a, **k: (decoy(), 0))
+    keys = [put_log(cfg, "a", "x")]
+    with pytest.raises(RuntimeError):
+        risk.risk_run(aws, cfg, sqs(cfg, keys), NOW)
+    assert len(risk_events(aws, cfg)) == 1 and opened(aws) == {}
+    risk.risk_run(aws, cfg, sqs(cfg, keys), at(310))
+    assert len(opened(aws)) == 1 and len(risk_events(aws, cfg)) >= 1                       # at least once: the alert is there, and the episode too
+
+
+def test_the_same_run_twice_writes_the_same_event_object_once(rig, monkeypatch):
+    aws, cfg, called = rig
+    set_policy(cfg, policy())
+    monkeypatch.setattr(risk, "observations_from_logs", lambda *a, **k: (decoy(), 0))
+    keys = [put_log(cfg, "a", "x")]
+    risk.risk_run(aws, cfg, sqs(cfg, keys), NOW)
+    n = len(risk_events(aws, cfg))
+    risk.risk_run(aws, cfg, sqs(cfg, keys), NOW)
+    assert len(risk_events(aws, cfg)) == n == 1

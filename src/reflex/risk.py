@@ -427,6 +427,7 @@ def risk_run(aws: Aws, cfg: Config, event, now, store=None):
         touched |= set(open_eps)
     else:
         touched |= {e for e in open_eps if e in by_entity}
+        touched |= set(by_entity)                 # every entity this batch named, written or folded: a retry after a crash finds its observations already stored and must still score them
     events, opening, active = [], {}, {}
 
     def score(e, ep, link=None):
@@ -467,7 +468,7 @@ def risk_run(aws: Aws, cfg: Config, event, now, store=None):
                 active[ent] = res
             eps[ent] = res["episode"]
     for res in active.values():
-        _persist(store, res, now, events)
+        _persist(aws, cfg, store, res, now, events)
     cands, by_ent = [], {}
     for e, r in opening.items():
         rcpt = r["results"][r["fired"] or "10m"]["receipt"]["observations"]
@@ -489,6 +490,7 @@ def risk_run(aws: Aws, cfg: Config, event, now, store=None):
             old = open_eps[k["victim"]]
             closed = dict(old, state="closed", severity="info", updated=now, events=old["events"] + 1)
             rec = riskepisode.evict_record(closed, now, th)
+            _emit(aws, cfg, rec, now)                      # the event first, then the row: a crash between them repeats the alert, never loses it
             store.put_episode(closed, now)
             store.put_episode_event(closed["id"], f"{now}#close", {"activity": "close", "score": rec["score"]}, now)
             events.append(rec)
@@ -496,7 +498,7 @@ def risk_run(aws: Aws, cfg: Config, event, now, store=None):
             if vs:
                 store.put_state(k["victim"], dict(vs, episode=None), now)
             out["episodes_evicted"] += 1
-        _persist(store, by_ent[k["entity"]], now, events)
+        _persist(aws, cfg, store, by_ent[k["entity"]], now, events)
         out["episodes_opened"] += 1
     for rule, ents in sorted(plan["flooded"].items()):
         out["episodes_flooded"] += len(ents)
@@ -514,8 +516,6 @@ def risk_run(aws: Aws, cfg: Config, event, now, store=None):
             "Deception and heavy observations are kept first. The slow lane still reads every log. Starting values, uncalibrated.", now, "risk_flood",
             {"new_entities_dropped": str(out["new_entities_dropped"]), "observations_denied": str(out["write_denied"]), "episodes_dropped": str(dropped),
              "objects_stale": str(out["objects_stale"])})], now)
-    for rec in events:
-        aws.put_object(cfg.work_bucket, f"risk/events/{now[:10]}/{stable_id('risk', rec['episode'], rec['activity'], rec['time'])}.json", json.dumps(rec, sort_keys=True))
     out["events"] = len(events)
     if events and cfg.normalise_function:
         try:
@@ -587,8 +587,18 @@ def _moved(old, new):
     return any(old.get(k) != new.get(k) for k in ("state", "severity", "quiet_since", "last_update_event", "receipt", "events"))
 
 
-def _persist(store, res, now, events):
+def _emit(aws, cfg, rec, now):
+    """The event object, under a name that is the same for the same event (the same episode, activity and time): writing it twice is writing it once."""
+    aws.put_object(cfg.work_bucket, f"risk/events/{now[:10]}/{stable_id('risk', rec['episode'], rec['activity'], rec['time'])}.json", json.dumps(rec, sort_keys=True))
+
+
+def _persist(aws, cfg, store, res, now, events):
+    """Crash-safe order (0.4.0): the events go out FIRST, then the episode row and its event rows. A crash after the events and before the row makes the retry open the
+    episode again (a repeated alert, with a later time), never a lost one; a crash before the events changes nothing. The event object's name is stable, so a replay of the
+    same event overwrites it."""
     ep = res["episode"]
+    for rec in res["events"]:
+        _emit(aws, cfg, rec, now)
     store.put_episode(ep, now)
     for rec in res["events"]:
         store.put_episode_event(ep["id"], f"{rec['time']}#{rec['activity']}", {"activity": rec["activity"], "score": rec["score"]}, now)
