@@ -1043,3 +1043,100 @@ In the first slice **the enforce group does not exist**. There is nothing in the
 | **TRIPWIRE-FW** | it notices, then acts within limits (the bare word "Tripwire" is an existing product's name; this one would need changing) |
 
 In this document "the product" means whichever is chosen, and `example-fw` stands for its resource-name prefix.
+
+---
+
+## 19. The fast lane
+
+**Added 2026-12-12 at the owner's request.** The owner's words: "I'm calling it reflex because it should naturally 'immediately' respond to activity." Today the pipeline is batch: timers every 15 minutes, WAF logs to S3 about every 5 minutes, a 15-minute shadow. From a hit to a block takes tens of minutes (the table is in `docs/timing.md`). This section adds a second lane. Built in version 0.3.0; **off by default**. Nothing in sections 1 to 18 is taken away.
+
+### Two lanes
+
+| | **Slow lane** (everything above) | **Fast lane** (this section) |
+|---|---|---|
+| **Role** | the brain: it learns, proposes, shadows, scores, and a person approves what is wide | a reflex: no model, no learning, no shadow, a short fixed list of triggers |
+| **Cadence** | timers, minutes apart | one function, run by an event, in seconds |
+| **Writes** | shadow group, watch set, enforce group, block set | the block set only, one address at a time, never a rule |
+| **Settings** | the policy's `mode` and the rest of section 6 | the same `mode`, **and** its own switch `fast_lane.mode` |
+
+The slow lane stays exactly as it is. The fast lane never replaces it: it acts first on the few signals that are close to certain, and the slow lane then looks at every such block with the slower, fuller evidence and may release it.
+
+### The three triggers, and nothing else in this version
+
+| # | Trigger | What it needs | Why it is close to certain |
+|---|---|---|---|
+| a | **A decoy hit that passes the existing non-browser check** | the path is on the customer-confirmed decoy list, and at least one request does not look like a browser's (no Referer, no fetch headers, not an image or style-sheet fetch: the v0.1.1 test, the same code) | nothing legitimate asks for the path; the browser test stops a planted link from blocking a visitor |
+| b | **A GuardDuty finding of severity High about an address attacking the account** | an EventBridge event, severity at least 7.0 (GuardDuty's High; the policy may raise the floor, never lower it), connection direction INBOUND, a valid public IPv4 remote address | AWS's own judgement, about the remote side attacking us. An OUTBOUND finding names a victim and is never used |
+| c | **A customer-listed honeytoken** | a path or a header value the customer lists in the policy (`fast_lane.honeytokens`) that nothing legitimate ever uses. A path token passes the same non-browser check as a decoy; a header token cannot be made by a visitor's browser | the customer chose it, and it is long and unusual by rule (a header value must be 12 to 200 printable characters) |
+
+Anything else (a loud address, probing, path mutation, a rate) stays in the slow lane. A later version may add triggers; this one has these three.
+
+### The path, and the choice of the low-latency destination
+
+```
+ request --> WAF (inline rules act at once)
+                |  one logging destination per web ACL (check)
+                v
+        CloudWatch Logs group  aws-waf-logs-<name>-fast
+          |  subscription filter 1: only records that carry a trigger label       (seconds)
+          |        --> the `reflex` function (one small Lambda) --> block ONE address in the block set
+          |
+          |  subscription filter 2: every record
+          '--------> Firehose (decompress, one record a line, gzip) --> the log bucket, in the layout the slow lane reads
+ GuardDuty --> EventBridge (finding rule, High, inbound) --> the same `reflex` function
+```
+
+**Choice: CloudWatch Logs with a subscription filter, and Firehose only as the second tap that keeps the slow lane fed.** Why:
+
+| Option | Delay from request to the function (all marked **check**) | Cost | Verdict |
+|---|---|---|---|
+| WAF to S3 (today) | about 5 minutes for the file, then the next timer: minutes | cheapest | the slow lane; unchanged in kind |
+| WAF to Firehose, Firehose to S3 or an HTTP endpoint | Firehose buffers: at least about 60 seconds for S3, less with its zero-buffering option where offered | $0.029 per GB | fast enough for a second lane, slower than the next option |
+| **WAF to CloudWatch Logs, subscription filter to Lambda** | WAF delivers within seconds and the filter hands the record on within seconds | $0.50 per GB ingested; a filter that matches only trigger labels sends the Lambda almost nothing, so the Lambda cost is cents | **least delay; chosen** |
+
+**An honest catch the owner's wording did not mention: a web ACL has one logging destination** (**check**; the README already says it). "Also to a low-latency destination" therefore cannot mean two destinations at the web ACL. The template makes the CloudWatch Logs group the one destination and puts **a second subscription filter on that group** that feeds a Firehose delivery stream into the log bucket under `AWSLogs/<account>/WAFLogs/...`, unwrapped to one WAF record a line and gzipped, so the slow lane reads the same bucket in the same layout and needs no change. The cost of the second tap (CloudWatch ingestion plus Firehose, about $0.53 per GB against about $0.25 for direct S3 delivery, **check**) is the price of the fast lane, stated in section 11. The customer who does not want it leaves `FastLane=false`: logging goes to S3 as before.
+
+**Standing labels.** A subscription filter can match only what is in the record, and WAF writes the labels a rule attached into it. So the fast lane's three triggers need standing rules that label (and, in the shadow group, only Count): one per confirmed decoy path (label `reflex:decoy`), one per honeytoken (label `reflex:honeytoken`). The apply stage writes them, from the policy, into the shadow group; the label is added to the answering decoy rule too, so a hit after promotion still reaches the lane. The function does not trust the label: it matches the path or header again against the policy.
+
+### What the function does (the `reflex` function, one small Lambda)
+
+For every record or event it is given, in this order, and every refusal is counted, never raised:
+
+1. **Switch.** `fast_lane.mode` is `off` (the default): return at once, nothing read, nothing written. `observe` or `enforce` go on.
+2. **Parse, strictly.** A log record goes through the same parser as the slow lane and then must match a trigger by the policy's own lists. A GuardDuty event goes through the same strict field patterns as section 3's source. A record that does not parse, names no trigger, or matches by anything but the whole path or the whole header value is dropped.
+3. **Fresh and once.** A record older than `fast_lane.max_age_seconds` (default 300) or dated in the future is refused, and each record id (the request id; the finding id) is written once to the ledger with a day's time to live, conditionally: **a replayed record blocks nothing twice**, and an address that was already blocked is not blocked again.
+4. **The same guards as every other block.** The address must be a single public IPv4 address (not private, loopback, link-local, reserved); it must not overlap the policy's never-block, proxy or known-good lists or the WAF never-block set (**a forged record cannot block a never-block address**); an established client is not blocked on a GuardDuty trigger, and is not blocked on a decoy or honeytoken trigger unless `scoring.immunity_applies_to_decoy_hits` says so (the same rule as the slow lane); the policy `mode` must be `enforce` and the halt flag not `halted`; the caps (`blocks_per_hour`, `blocks_total`) count fast-lane blocks and the slow lane's together, so **a flood of decoy hits stops at the caps** and the rest wait for the slow lane; expiry is the policy's (default 24 hours); and the enforce group must already hold the standing Block rule for the block set, or the lane records that it could not act and says why.
+5. **One write.** The address goes into the block set in one write with a snapshot first, the lock token, a retry if the token moved (another writer: the slow lane), and the drift marker honoured. Then a ledger row in the same shape as a promotion (state `promoted`, source `fast_decoy`, `fast_guardduty` or `fast_honeytoken`, `expires_at`), so the caps, expiry, the kill switch, the weekly report, roll back and the outbound event all treat it as any other block. The proposal id is the same hash as the slow lane's for that address, with the same **single-use generations**: a live row stops a second block; a ended row lets a later, different sighting start generation 2.
+6. **The kill switch and the circuit breaker are not bypassed.** The kill switch empties the block set and sets the halt flag the function reads first; the breaker still reads the same logs.
+
+**Observe.** With `fast_lane.mode: observe` (or `enforce` while the policy `mode` is `observe` or halted) nothing is written to WAF. The function writes one row (state `fast_observed`, one per address per hour): "would have blocked 198.51.100.9 (decoy), 4.2 seconds after the request". This is how the owner measures the real reaction time before switching the lane on.
+
+**Timestamps.** Every action carries three: the **request time** (the log record's own time; for GuardDuty the finding's time), the **trigger seen** (when the function started on the record) and the **write done** (when the block set update returned). The ledger row holds all three and the two intervals. The weekly report gives the median and the worst of each, for blocks and for observations.
+
+### The slow lane re-examines every fast-lane block
+
+On its next run the score stage reads each fast-lane block that has not been reviewed and judges it with the full four proxies on the 96-hour log history (`scoring.evaluate`, the same code as a shadow score), plus the latest list changes. It writes a review on the row: `kept`, or `release` with the reasons (an established client was hit, a known-good or never-block address was hit, the address has since been listed). The apply stage releases a `release` row (the address leaves the block set, the row becomes `rolled_back` with the reason), in every mode, since taking a block away is always safe. Every review is on the row and in the weekly report. A person may still roll back at any time.
+
+The score stage also keeps a short list of **established clients** in the work bucket (`established/clients.json`, rebuilt from the log history at most every 6 hours), because the function has no log access and must not wait for one.
+
+### WAF's own inline reactions
+
+Some reactions need no lane: WAF does them itself in the request path. The apply stage now keeps these standing rules, from the policy, in the shadow group as Count and, in `enforce` mode where the customer asked for it, in the enforce group as Block:
+
+- **The decoy path rule** (`inline.decoys`: `off`, `count` or `block`): one rule per confirmed decoy path. `block` is the existing answering decoy (a fixed 404 or inert page), which the design already lets the agent promote alone.
+- **A rate-based rule** (`inline.rate`: `off`, `count` or `block`; `rate_limit`, `rate_window_s`, `rate_path_prefix`): WAF counts requests per address itself over its window (**check** the window options and the lowest limit) and blocks the address while it is over. Like every rate rule it is refused where it would cover a protected path, and `block` is the customer's own explicit decision, recorded in the policy, in place of the person the design asks for when the agent proposes one.
+
+Both are inside the "condition AND NOT never-block set" wrapper like every other rule.
+
+### Where the fast lane is weaker, said plainly
+
+- **The label depends on a standing rule.** No decoy rule, no label, no trigger: a decoy hit before the apply stage has written the standing rules is seen only by the slow lane.
+- **The log is the web ACL's one destination.** If the customer points the web ACL elsewhere, the fast lane goes quiet; the "no logs for an hour" alarm says so.
+- **The block set is written by two functions now.** The lock token and a retry keep them from overwriting each other; a drift check that runs in the few milliseconds between one function's write and its record of it could report a false drift (it would stop writes until a person clears it, which is the existing, safe behaviour).
+- **The outbound event leaves with the next normalise run**, up to 15 minutes later; the block is already in force.
+- **A spoofed source address is not possible over TCP**, but a client behind a proxy or a shared gateway is one address. The proxy list, the established-client check, the browser check and expiry are the answers, as in section 6.
+- **All latencies are estimates marked check** until measured with `tools/measure_reaction.py`.
+
+### What was built (0.3.0) and what is still a check
+
+Built: the policy section `fast_lane` and `inline`; the `reflex` function and its role; the standing rules; the established-client list; the slow-lane review and release; the report lines; the template's log group, filters, Firehose, EventBridge rule and alarm; the measure tool. **Check on a real account:** that a web ACL logs to a CloudWatch Logs group and the labels appear as written; the filter pattern; Firehose's decompression and extraction options; every delay. Nothing here has run on AWS.
