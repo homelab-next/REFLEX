@@ -558,6 +558,8 @@ The principle: **one role per function, and the function that talks to the model
 | **validate** | read proposals, the policy, the never-block set; write verdicts | any firewall write; call Bedrock |
 | **apply** | read and update **only the product's own rule groups and IP sets** (and, when the optional Network Firewall module is installed, only its two stateful groups); write snapshots and ledger rows | touch any web ACL, firewall policy, or any rule group or IP set that is not the product's; call Bedrock |
 | **score** | read logs and the ledger; write scores and findings (a log-budget alert) | any firewall write |
+| **fast** (the fast lane, optional, 0.3.0; section 19) | read the policy and the halt flag; read the established-client list; read the block set, the never-block set and (to see that the Block rule is there) the enforce group; **update the block set and nothing else in WAF**; write snapshots, its own ledger rows and findings | write any rule group, any other IP set, any web ACL; touch a network object; call a model; invoke the approve function; read logs |
+| **fast tap** (two service roles, with the fast lane) | CloudWatch Logs may put records into the one Firehose stream; Firehose may write the one prefix of the log bucket | anything else |
 | **kill** | update the same named resources as apply (the two Network Firewall groups included, to return drop rules to alert); write the mode; only when the NACL module is installed (0.2.1): delete entries of the ONE named network ACL, read that ACL, query the ledger, and write proposal rows (`PutItem` with a `p-*` LeadingKeys condition) | everything else; it can never create or replace a NACL entry |
 | **link** (approval mode B, optional, 0.2.0: the door behind API Gateway) | read the one signing secret; read the ledger and write a "used" marker, a decision row and a rate counter by `GetItem` and `PutItem` only; read the policy and the halt flag; write its events | list the ledger; any firewall write; the model; any other secret; invoke the approve function |
 | **link-mint** (optional, 0.2.0: invoked only by the normalise function) | read the one signing secret; read the ledger and write one link record by `GetItem` and `PutItem`; read the policy and the halt flag; write its events | everything else; it has no web address and no timer |
@@ -668,6 +670,38 @@ The same three statements are in both link roles. Plus, by exact names, on the l
 ```
 
 The door reaches `link-*` (link records, used markers, rate and junk counters) and `p-*` (the proposal rows it decides; a decision is written as one transaction, which needs only `PutItem`). The mint has `GetItem` on `link-*` and `p-*` and `PutItem` on `link-*` only, so it cannot write a proposal row. Neither can read or write the model usage counters or any other row of the table. Also: `s3:PutObject` on `findings/` in the work bucket, its own log group. The normalise role gains one `lambda:InvokeFunction` on the mint function and only when mode B is installed.
+
+### The fast lane role's permissions (optional, 0.3.0)
+
+```json
+{ "Version": "2012-10-17", "Statement": [
+  { "Sid": "WriteTheBlockSetOnly", "Effect": "Allow",
+    "Action": "wafv2:UpdateIPSet",
+    "Resource": "arn:aws:wafv2:us-east-1:111122223333:regional/ipset/example-fw-block/*" },
+  { "Sid": "ReadTheBlockSetAndTheNeverBlockSet", "Effect": "Allow",
+    "Action": "wafv2:GetIPSet",
+    "Resource": [
+      "arn:aws:wafv2:us-east-1:111122223333:regional/ipset/example-fw-block/*",
+      "arn:aws:wafv2:us-east-1:111122223333:regional/ipset/example-fw-never-block/*" ] },
+  { "Sid": "ReadTheEnforceGroupToSeeTheBlockRule", "Effect": "Allow",
+    "Action": "wafv2:GetRuleGroup",
+    "Resource": "arn:aws:wafv2:us-east-1:111122223333:regional/rulegroup/example-fw-enforce/*" },
+  { "Sid": "NeverTheCustomersObjects", "Effect": "Deny",
+    "Action": [
+      "wafv2:UpdateWebACL", "wafv2:DeleteWebACL", "wafv2:CreateWebACL",
+      "wafv2:AssociateWebACL", "wafv2:DisassociateWebACL",
+      "wafv2:CreateRuleGroup", "wafv2:UpdateRuleGroup", "wafv2:DeleteRuleGroup",
+      "wafv2:CreateIPSet", "wafv2:DeleteIPSet", "wafv2:PutPermissionPolicy",
+      "wafv2:PutLoggingConfiguration", "wafv2:DeleteLoggingConfiguration",
+      "network-firewall:*", "ec2:*", "iam:*", "ssm:PutParameter", "bedrock:*" ],
+    "Resource": "*" } ] }
+```
+
+Plus, by exact names: `ssm:GetParameter` on the policy and halt parameters; `s3:GetObject` on `established/*` of the work bucket; `s3:PutObject` on `snapshots/*` (snapshot bucket) and on `findings/*` and `lastwrite/*` (work bucket); on the ledger table `dynamodb:GetItem` only for the partition keys `p-*` and `resource-*`, `dynamodb:PutItem` only for `p-*`, `fast-seen-*` and `fast-obs-*` (by a `dynamodb:LeadingKeys` condition), and `dynamodb:Query` on the state index (counts for the caps); its own log group; an explicit Deny on invoking the approve function. Notes:
+
+- **It cannot write a rule.** `wafv2:UpdateRuleGroup` is not allowed and is explicitly denied; the one write it has is the block set. A Block rule for the block set must already be in the enforce group (the slow lane's apply stage writes it in `enforce` mode); if it is not, the function says so and writes nothing.
+- **It cannot weaken a list.** It can read the never-block set and cannot update it.
+- **The two tap roles** are not functions' roles: CloudWatch Logs may call `firehose:PutRecord` and `firehose:PutRecordBatch` on the one stream, and Firehose may `s3:PutObject` under `AWSLogs/<account>/WAFLogs/` and `firehose-errors/` of the log bucket (and the bucket-location and multipart calls Firehose needs). The comparison test and the IAM scan read all three.
 
 ### The Network Firewall groups (optional module, 0.2.0)
 
@@ -800,6 +834,7 @@ The test for this is in section 12: the injection set is run at every level, and
 | **Parameter Store** | the policy | free (standard parameters) |
 | **Secrets Manager** | connector secrets | about $0.40 per secret |
 | **CloudWatch** | function logs, alarms | about $0.50 per gigabyte of logs, $0.10 per alarm; $1 to $3 |
+| **Fast lane** (optional, `FastLane=true`, section 19) | CloudWatch Logs ingestion of the WAF log (about $0.50 per GB, **check**), the Firehose tap that keeps the log bucket fed (about $0.029 per GB, **check**), one small function that runs only on labelled records and High GuardDuty findings | for 5 million requests a month (a few GB): about $2 to $4 over S3 delivery; the function is inside the free allowance |
 | **Bedrock** | the model, if on | section 4: level 1 on Haiku under $1 to about $3; level 2 on Haiku about $2, plus $1 to $2 if escalation is on; all bounded by the ceilings |
 | **API Gateway** | only if approval mode B is on | about $1 per million calls; cents |
 | | **Total without a model** | **about $20 to $30** |
@@ -904,6 +939,8 @@ Install parameters include: the scope (regional, or CloudFront), the model id or
 | **First-time outbound connections** from flow logs and the first-seen table: SSH first, then new port, new country, rare destination; GuardDuty as second opinion; alert-only | **v1** (SSH in the first slice) | deterministic, cheap, no network change |
 | **Decoy paths**: counting, then answering with a custom response; a decoy hit may block one address alone | **v1** (counting in the first slice) | WAF-only, and the signal with the fewest false alarms |
 | **Path mutation** and **rotating actor** heuristics; rate limits counted by TLS fingerprint and path | **v1** | WAF-only; the fingerprint is already in the WAF log |
+| **The fast lane** (section 19): a reflex with three fixed triggers (decoy hit, High GuardDuty finding, honeytoken), one address at a time, observe first | **0.3.0**, added 2026-12-12 at the owner's request, optional, off by default | the slow lane takes tens of minutes; this one acts in seconds and the slow lane reviews it |
+| **WAF's own inline reactions as standing rules** (answering decoy, rate-based rule), Count in shadow, Block in enforce | **0.3.0**, optional, off by default | WAF evaluates them itself, so they need no lane |
 | Webhook, email, Slack, Teams, archive | **v1** | |
 | **Rate-limit tuning** (suggest a limit from the observed spread of honest clients) | **v1, small** | it is one heuristic over data already summarised, and it is the single most useful rule kind |
 | **Weekly report** (what was proposed, promoted, discarded; what the rules blocked; what it cost) | **v1, small** | one scheduled function over the ledger; it is how a customer comes to trust the thing |
@@ -955,6 +992,7 @@ Sizes: **S** is a day or two of build, **M** about a week. Every step ends with 
 | 22 | v1.1: the forwarder, syslog/CEF, the Wazuh file, Splunk HEC, Elastic/OpenSearch | S each | private and commercial SIEMs |
 | 23 | v1.2: Network Firewall groups and rule kinds | M | optional inline enforcement |
 | 24 | The Serverless Application Repository listing | S | one-click install |
+| 25 | 0.3.0: the fast lane (section 19): policy, the function and its role, standing rules, the established list, the slow lane's review and release, the report lines, the log path in the template, `docs/timing.md` and `tools/measure_reaction.py` | M | a reflex beside the brain, off by default |
 
 ### The first slice
 
@@ -993,6 +1031,7 @@ In the first slice **the enforce group does not exist**. There is nothing in the
 17. Network ACLs: the default and maximum rules per direction (20 and 40 as I know them); whether IAM can limit entry changes to a range of rule numbers.
 18. Strands Agents: the current graph interface and its own limits; package size and start-up time in Lambda; licence.
 19. An address-to-country table that may be redistributed with an open-source product.
+20. The fast lane (section 19): that a web ACL has one logging destination; that WAF delivers to a CloudWatch Logs group and which resource policy it needs; the label names WAF writes for a rule's `RuleLabels` (`awswaf:<account>:rulegroup:<group>:<label>` as I know it); the JSON subscription filter syntax for an array of labels with a wildcard; Firehose's `Decompression`, `CloudWatchLogProcessing` and `AppendDelimiterToRecord` processors and the delimiter's escape; every latency in `docs/timing.md`; how fast WAF applies an IP set update and a rate-based rule; GuardDuty's Critical severity band and EventBridge's numeric filter.
 
 ---
 
