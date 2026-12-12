@@ -220,7 +220,7 @@ def default_policy():
         "sensors": {"enabled": False, "max_findings_per_run": 20},       # the optional sensor module (Suricata eve.json, Zeek logs under sensors/): off until the customer says so
         "decoy_response": "not_found",
         "egress_enforcement": "off",          # "off", "nacl" or "nfw": which optional module may be PROPOSED egress blocks from first-time-outbound findings (a person approves each one)
-        "approval_link": {"enabled": False, "expiry_minutes": 15, "max_requests_per_minute": 30, "wide_needs_mode_a": True},   # approval mode B: off until the customer says so (and installs it)
+        "approval_link": {"enabled": False, "expiry_minutes": 15, "max_requests_per_minute": 30, "max_unsigned_per_ip_per_minute": 20, "wide_needs_mode_a": True},   # approval mode B: off until the customer says so (and installs it)
         "log_quality": {"unusable_share_max": 0.05, "min_lines": 20},   # alert when more of a window's log lines than this are unparseable or oversized
         "breaker": {"enabled": True, "threshold_share": 0.05, "window_minutes": 10, "min_requests": 50},
         "graph": {"max_steps": 7, "max_seconds": 120, "tokens_in_per_run": 60000, "tokens_out_per_run": 10000,
@@ -354,6 +354,8 @@ def check_policy(doc):
             e.append("approval_link.expiry_minutes must be 1..60")
         if isinstance(al.get("max_requests_per_minute"), (int, float)) and not isinstance(al.get("max_requests_per_minute"), bool) and not 1 <= al["max_requests_per_minute"] <= 600:
             e.append("approval_link.max_requests_per_minute must be 1..600")
+        if isinstance(al.get("max_unsigned_per_ip_per_minute"), (int, float)) and not isinstance(al.get("max_unsigned_per_ip_per_minute"), bool) and not 1 <= al["max_unsigned_per_ip_per_minute"] <= 600:
+            e.append("approval_link.max_unsigned_per_ip_per_minute must be 1..600")
     if doc.get("decoy_response", "not_found") not in ("not_found", "inert_page"):
         e.append("decoy_response must be not_found or inert_page")
     if isinstance(doc.get("widest_range_v4_prefix"), int) and not 24 <= doc["widest_range_v4_prefix"] <= 32:

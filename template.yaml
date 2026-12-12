@@ -1589,8 +1589,8 @@ Resources:
     Properties:
       StageName: prod
       EndpointConfiguration: {Type: REGIONAL}
-      MethodSettings:
-        - {HttpMethod: "*", ResourcePath: "/*", ThrottlingRateLimit: 5, ThrottlingBurstLimit: 10, MetricsEnabled: true}
+      MethodSettings:        # 20 a second, burst 40 (0.2.1; was 5 and 10): a real approval needs a few requests, and the door counts junk apart from them
+        - {HttpMethod: "*", ResourcePath: "/*", ThrottlingRateLimit: 20, ThrottlingBurstLimit: 40, MetricsEnabled: true}
 
   LinkWebAcl:
     Type: AWS::WAFv2::WebACL

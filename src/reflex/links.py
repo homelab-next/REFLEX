@@ -12,8 +12,8 @@ of mode A:
    acts once: a conditional write of a "used" marker is the single-use lock;
  * the decision goes through the same function mode A uses (`approval.decide_one`), so it can approve only a proposal that is waiting,
    with the exact hash, and an approval releases nothing by itself (the promotion code and its caps, lists and policy do the rest);
- * it refuses while the kill switch says `halted`; it is rate limited (API Gateway throttle, a WAF rate rule on the stage, and a per-minute
-   counter here); the widest actions still need mode A (`approval_link.wide_needs_mode_a`, on by default);
+ * it refuses while the kill switch says `halted`; it is rate limited (API Gateway throttle, a WAF rate rule on the stage, a per-minute counter here that counts only requests with a valid
+   signature, and a separate per-address limit on requests that fail the signature check, so junk cannot use up the real approvals); the widest actions still need mode A (`approval_link.wide_needs_mode_a`, on by default);
  * every use and every refused use is written as an outbound event (the alert path to the SIEM): a refusal names a short fixed code, never
    the text of the request. Every field of the request is hostile data until it has matched a strict pattern."""
 import base64
@@ -214,13 +214,13 @@ def _event(aws, cfg, now, outcome, ip, req, pid=None, severity="medium", title=N
     alerts.emit(aws, cfg, [alerts.alert(f"link|{outcome}|{now}|{req}", severity, t, (note or t) + f" From {ip}.", now, "approval_link", data)], now)
 
 
-def _rate_ok(aws, cfg, now, limit):
-    """Per-minute counter (the door runs one copy at a time, so read-then-write is exact). True while within the limit."""
-    pk = "link-rate-" + now[:16]
+def _count(aws, cfg, pk, now, add=1):
+    """A per-minute counter in the ledger (the door runs one copy at a time, so read-then-write is exact). Returns the new count; add=0 only reads."""
     row = aws.get_item(cfg.ledger_table, pk, "COUNT")
-    n = (int(row["n"]) if row else 0) + 1
-    aws.put_item(cfg.ledger_table, {"pk": pk, "sk": "COUNT", "n": n, "ttl": int(_dt(now).timestamp()) + 3600})
-    return n <= limit
+    n = (int(row["n"]) if row else 0) + add
+    if add:
+        aws.put_item(cfg.ledger_table, {"pk": pk, "sk": "COUNT", "n": n, "ttl": int(_dt(now).timestamp()) + 3600})
+    return n
 
 
 def handle(aws: Aws, cfg: Config, event, now):
@@ -240,8 +240,9 @@ def handle(aws: Aws, cfg: Config, event, now):
     except Exception:           # noqa: BLE001 - an unreadable policy is a closed door
         return refuse("policy_unreadable")
     al = policy["approval_link"]
-    if not _rate_ok(aws, cfg, now, al["max_requests_per_minute"]):
-        return refuse("rate_limited", status=429)
+    ip_pk = f"link-ip-{now[:16]}-{ip}"
+    if _count(aws, cfg, ip_pk, now, 0) >= al["max_unsigned_per_ip_per_minute"]:       # this address has already sent its share of unsigned junk
+        return refuse("ip_limited", status=429)
     if not (al["enabled"] and cfg.link_secret_arn):
         return refuse("not_enabled")
     if _is_halted(aws, cfg):
@@ -250,6 +251,7 @@ def handle(aws: Aws, cfg: Config, event, now):
     params = event.get("pathParameters") if isinstance(event.get("pathParameters"), dict) else {}
     token = params.get("token")
     if method not in ("GET", "POST") or not isinstance(token, str) or not TOKEN_RE.match(token):
+        _count(aws, cfg, ip_pk, now)
         return refuse("malformed")
     try:
         key = _read_key(aws, cfg)
@@ -258,7 +260,10 @@ def handle(aws: Aws, cfg: Config, event, now):
         return refused_page()
     link_id = verify(key, token)
     if link_id is None:                                    # before any ledger read about the link
+        _count(aws, cfg, ip_pk, now)
         return refuse("bad_signature")
+    if _count(aws, cfg, "link-rate-" + now[:16], now) > al["max_requests_per_minute"]:       # only a request with a valid signature counts toward the approval limit
+        return refuse("rate_limited", status=429)
     link = aws.get_item(cfg.ledger_table, "link-" + link_id, "LINK")
     if link is None:
         return refuse("unknown")

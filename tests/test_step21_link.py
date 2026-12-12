@@ -107,7 +107,7 @@ def test_the_compare_is_constant_time():
 
 
 def test_off_by_default_in_the_policy_and_in_the_template():
-    assert default_policy()["approval_link"] == {"enabled": False, "expiry_minutes": 15, "max_requests_per_minute": 30, "wide_needs_mode_a": True}
+    assert default_policy()["approval_link"] == {"enabled": False, "expiry_minutes": 15, "max_requests_per_minute": 30, "max_unsigned_per_ip_per_minute": 20, "wide_needs_mode_a": True}
     assert check_policy({"approval_link": {"expiry_minutes": 0}}) and check_policy({"approval_link": {"expiry_minutes": 61}}) and check_policy({"approval_link": {"nope": 1}})
     assert check_policy({"approval_link": {"enabled": True, "expiry_minutes": 5}}) == []
 
@@ -449,7 +449,7 @@ def test_the_door_is_built_only_when_asked_and_is_throttled_and_guarded():
     for k in ("LinkApi", "LinkWebAcl", "LinkWebAclAssociation", "LinkFunction", "LinkMintFunction", "LinkRole", "LinkMintRole", "LinkErrorsAlarm", "LinkMintErrorsAlarm"):
         assert R[k]["Condition"] == "ApprovalLink", k
     ms = R["LinkApi"]["Properties"]["MethodSettings"][0]
-    assert ms["ThrottlingRateLimit"] <= 10 and ms["ThrottlingBurstLimit"] <= 20
+    assert ms["ThrottlingRateLimit"] <= 50 and ms["ThrottlingBurstLimit"] <= 100        # see test_the_stage_throttle_has_room_for_real_approvals_among_junk
     rule = R["LinkWebAcl"]["Properties"]["Rules"][0]["Statement"]["RateBasedStatement"]
     assert rule["AggregateKeyType"] == "IP" and rule["Limit"] <= 100
     assert R["LinkWebAcl"]["Properties"]["Scope"] == "REGIONAL"
@@ -497,3 +497,46 @@ def test_the_link_roles_match_design_section_8(role):
     assert set(ours) - {d["Sid"] for d in design_link_roles()} == {"LedgerReadWrite", "WriteEvents", "OwnLogs"}
     led = ours["LedgerReadWrite"]
     assert sorted(led["Action"]) == ["dynamodb:GetItem", "dynamodb:PutItem"]            # no Query: the door cannot list proposals
+
+
+# ---- 0.2.1: junk cannot deny real approvals; refusals of unsigned requests are a metric and one summary event a minute -----------------
+JUNK = f"{'a' * 32}.{'B' * 43}"                                           # well formed, wrong signature
+
+
+def junk_req(i, ip=None):
+    return {"httpMethod": "GET", "pathParameters": {"token": JUNK}, "body": None, "isBase64Encoded": False,
+            "requestContext": {"requestId": f"j-{i}", "identity": {"sourceIp": ip or f"198.51.100.{i % 250 + 1}"}}}
+
+
+def test_unsigned_junk_does_not_use_up_the_approval_limit(env, monkeypatch):
+    aws, cfg = setup(env, monkeypatch, pol=dict(POL, approval_link={"enabled": True, "max_requests_per_minute": 3}))
+    row = put_waiting(aws, cfg)
+    url = mint(aws, cfg, row)
+    for i in range(40):                                                    # forty junk requests from forty addresses, then a real person
+        assert door(aws, cfg, junk_req(i))["statusCode"] == 404
+    assert door(aws, cfg, req(url, rid="real"))["statusCode"] == 200
+    assert door(aws, cfg, req(url, rid="real2"))["statusCode"] == 200
+    assert door(aws, cfg, req(url, rid="real3"))["statusCode"] == 200      # three signed requests in the minute still fit
+    assert door(aws, cfg, req(url, rid="real4"))["statusCode"] == 429      # the limit counts only requests with a valid signature
+
+
+def test_one_address_sending_unsigned_junk_is_limited_on_its_own(env, monkeypatch):
+    aws, cfg = setup(env, monkeypatch, pol=dict(POL, approval_link={"enabled": True, "max_unsigned_per_ip_per_minute": 5}))
+    row = put_waiting(aws, cfg)
+    url = mint(aws, cfg, row)
+    codes = [door(aws, cfg, junk_req(i, ip="198.51.100.9"))["statusCode"] for i in range(8)]
+    assert codes == [404] * 5 + [429] * 3
+    assert door(aws, cfg, junk_req(99, ip="198.51.100.10"))["statusCode"] == 404       # another address is not affected
+    assert door(aws, cfg, req(url, ip="203.0.113.9"))["statusCode"] == 200
+    assert door(aws, cfg, junk_req(1, ip="198.51.100.9"), "2026-12-12T10:01:00Z")["statusCode"] == 404       # a new minute
+
+
+def test_the_unsigned_limit_is_a_policy_setting_with_a_default_and_a_range():
+    assert default_policy()["approval_link"]["max_unsigned_per_ip_per_minute"] == 20
+    assert check_policy(dict(default_policy(), approval_link={"max_unsigned_per_ip_per_minute": 0}))
+    assert not check_policy(dict(default_policy(), approval_link={"max_unsigned_per_ip_per_minute": 20}))
+
+
+def test_the_stage_throttle_has_room_for_real_approvals_among_junk():
+    ms = R["LinkApi"]["Properties"]["MethodSettings"][0]
+    assert ms["ThrottlingRateLimit"] == 20 and ms["ThrottlingBurstLimit"] == 40
