@@ -88,7 +88,7 @@ def test_every_source_maps_to_a_documentation_address_and_scripts_are_data():
         assert src.startswith("127.") and shown.split(".")[0:3] in (["198", "51", "100"], ["203", "0", "113"])
     steps = actors.attacker_script()
     assert {s.phase for s in steps} >= {"probe", "marker_artex_ua", "marker_norma_ua", "decoy", "honeytoken", "exploit_lookalike", "callback", "fanout", "transfer"}
-    assert any(s.ua == "artex/1.0" for s in steps) and any(s.ua == "norma/0.4" for s in steps)
+    assert any(s.ua == "ArtEx/1.0" for s in steps) and any(s.ua == "norma/0.4" for s in steps)
     assert all(s.kind in ("http", "implant") for s in steps)
 
 
