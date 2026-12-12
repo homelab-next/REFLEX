@@ -69,3 +69,9 @@ def test_the_layer_lock_and_the_dev_pin_agree_on_strands():
     dev = re.search(r"^strands-agents==([0-9.]+)$", (ROOT / "requirements-dev.txt").read_text(), re.M).group(1)
     assert f"strands-agents=={dev} " in (ROOT / "layers" / "strands" / "requirements.txt").read_text()
     assert f"strands-agents=={dev}" in (ROOT / "layers" / "strands" / "requirements.in").read_text()
+
+
+def test_known_limits_say_a_foothold_can_shape_first_outbound_findings_into_deny_proposals():
+    text = (ROOT / "README.md").read_text()
+    limits = text[text.index("## Known limits"):text.index("## What is unproven")]
+    assert "foothold" in limits and "first-time-outbound" in limits and "deny proposal" in limits and "person" in limits

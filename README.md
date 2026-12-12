@@ -203,6 +203,7 @@ About $20 to $30 a month with no model, plus the web ACL, logging and an ALB if 
 ## Known limits
 
 - Established-client immunity (3 days of ordinary traffic) shields an address from loud-address and probing rules; see the resolved list above. A flow-log opener is inferred, not proven. The breaker does not see a person wrongly put in the block set. Nothing here is tested against a real account.
+- **A foothold inside the VPC can shape first-time-outbound findings into deny proposals (0.2.1).** An attacker who already runs code on an instance can choose which destinations that instance opens a first connection to, and so can make REFLEX write first-time-outbound findings, and from them egress deny proposals (a NACL or Network Firewall rule), that name destinations of the attacker's choosing: for example a partner's address the instance has never called, to get a legitimate path blocked, or a flood of them to bury a real finding. Nothing here blocks by itself: an egress deny proposal is never automatic, it waits for a person to approve it (with the content hash, in mode A, or mode B only if `wide_needs_mode_a` is turned off), it is refused if it overlaps the never-block, proxy or known-good lists, and the daily alert cap and the proposal caps bound the volume. The risk is therefore to the person's attention and judgement, not to the network: read the evidence behind a deny proposal, and add the destinations you depend on to `known_good` or `never_block`.
 
 ## What is unproven
 
