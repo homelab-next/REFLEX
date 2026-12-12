@@ -232,7 +232,8 @@ class Lab:
         p["blocked_before_rollback"] = self.probe(driver, clock, "attacker")["action"] == "BLOCK"
         p["fast_blocks"] = len(rows)
         if rows:
-            key = rows[0]["snapshot_key"]
+            mine = [r for r in rows if r["proposal"]["fields"]["address"] == addrs.logged(actors.SRC["attacker"]) + "/32"] or rows
+            key = mine[0]["snapshot_key"]           # the snapshot taken just before the write that blocked the attacker
             handlers.apply_handler({"action": "rollback", "snapshot_key": key})
             self.waf.refresh()
             p["block_set_after_rollback"] = aws.get_ip_set(cfg.block_set_arn)[0]["Addresses"]
