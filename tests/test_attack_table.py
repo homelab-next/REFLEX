@@ -33,7 +33,7 @@ def test_every_built_rule_has_a_row():
 
 
 def test_only_a_medium_tactic_counts():
-    assert not attack.counts("low") and attack.counts("medium") and attack.counts("high") and not attack.counts(None)
+    assert not attack.counts_for_chain("low") and attack.counts_for_chain("medium") and attack.counts_for_chain("high") and not attack.counts_for_chain(None)
 
 
 def test_the_design_table_rows_are_all_present():

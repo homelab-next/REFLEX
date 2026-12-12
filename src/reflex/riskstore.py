@@ -19,12 +19,12 @@ OBS_FIELDS = ("entity", "rule", "evidence", "tactic", "tactic_conf", "technique"
 MAX_ENTITY_ROWS = 2000
 
 
-def _epoch(iso):
+def _epoch_of(iso):
     return datetime.strptime(iso, FMT).replace(tzinfo=timezone.utc).timestamp()
 
 
 def _ttl(iso, days):
-    return int(_epoch(iso) + days * 86400)
+    return int(_epoch_of(iso) + days * 86400)
 
 
 def entity_pk(entity):
@@ -39,7 +39,7 @@ def obs_sk(rule, evidence):
 def bucket(iso, minutes=None):
     """The ten-minute bucket of a time, as a string: two sightings in one bucket are one write."""
     m = minutes or riskdata.LIMITS["bucket_minutes"]
-    t = int(_epoch(iso))
+    t = int(_epoch_of(iso))
     return t - t % (m * 60)
 
 
@@ -148,18 +148,18 @@ class MemoryStore:
         return [json.loads(self.rows[k]["body"]) for _, k in rows][:limit]
 
     # ---- retention and a digest to compare ----------------------------------------------------------------------------
-    def expire(self, now):
-        t = _epoch(now)
+    def expire_rows(self, now):
+        t = _epoch_of(now)
         gone = [k for k, r in self.rows.items() if r.get("ttl", 1 << 60) < t]
         for k in gone:
             del self.rows[k]
         return len(gone)
 
-    def snapshot(self):
+    def ledger_snapshot(self):
         return {f"{p}|{s}": {k: (sorted(v) if isinstance(v, set) else v) for k, v in r.items()} for (p, s), r in self.rows.items()}
 
-    def digest(self):
-        return hashlib.sha256(json.dumps(self.snapshot(), sort_keys=True, default=str).encode()).hexdigest()
+    def ledger_digest(self):
+        return hashlib.sha256(json.dumps(self.ledger_snapshot(), sort_keys=True, default=str).encode()).hexdigest()
 
 
 class DynamoStore:
@@ -265,12 +265,12 @@ class DynamoStore:
         return [json.loads(r["body"]) for r in rows]
 
     # ---- a digest to compare (tests and the baseline function only: it scans) -----------------------------------------
-    def snapshot(self):
+    def ledger_snapshot(self):
         out = {}
         for r in self.aws.scan_table(self.table):
             k = f"{r['pk']}|{r['sk']}"
             out[k] = {a: (sorted(v) if isinstance(v, set) else v) for a, v in r.items() if a not in ("pk", "sk")}
         return out
 
-    def digest(self):
-        return hashlib.sha256(json.dumps(self.snapshot(), sort_keys=True, default=str).encode()).hexdigest()
+    def ledger_digest(self):
+        return hashlib.sha256(json.dumps(self.ledger_snapshot(), sort_keys=True, default=str).encode()).hexdigest()

@@ -46,10 +46,10 @@ def test_a_written_observation_reads_back_as_a_valid_contract(store):
 def test_a_repeated_log_object_changes_nothing(store):
     o = ob()
     store.put_observation(o)
-    d1 = store.digest()
+    d1 = store.ledger_digest()
     for _ in range(5):
         store.put_observation(o)
-    assert store.digest() == d1 and len(store.observations(o["entity"])) == 1
+    assert store.ledger_digest() == d1 and len(store.observations(o["entity"])) == 1
 
 
 def test_a_repeat_with_a_newer_last_only_moves_last_and_adds_no_points(store):
@@ -74,7 +74,7 @@ def test_delivery_order_does_not_change_the_final_row(store):
         s = riskstore.MemoryStore()
         for o in perm:
             s.put_observation(o)
-        finals.add(s.digest())
+        finals.add(s.ledger_digest())
     assert len(finals) == 1
 
 
@@ -86,7 +86,7 @@ def test_delivery_order_gives_the_same_table_in_dynamodb_too():
             st = riskstore.DynamoStore(Aws(region="us-east-1"), awsenv.make_risk_table(f"t{i}"))
             for o in perm:
                 st.put_observation(o)
-            digests.add(st.digest())
+            digests.add(st.ledger_digest())
         assert len(digests) == 1
 
 
@@ -129,7 +129,7 @@ def test_the_memory_store_and_dynamodb_agree_on_every_call():
             o = ob(rule=rng.choice(["probing", "decoy_hit", "login_pressure"]), evidence=rng.choice("abc"), first=t, last=t,
                    entity=rng.choice(["addr:203.0.113.5", "addr:198.51.100.9"]))
             assert mem.put_observation(o) == dyn.put_observation(o)
-        assert mem.digest() == dyn.digest()
+        assert mem.ledger_digest() == dyn.ledger_digest()
 
 
 # ---- counters ---------------------------------------------------------------------------------------------------------
@@ -137,8 +137,8 @@ def test_a_counter_adds_once_per_log_object(store):
     e, sk = "inst:i-0abc", "v#2026-12-12#198.51.100.7"
     assert store.add_counter(e, sk, {"bytes_out": 100}, "part-1", NOW)
     assert store.add_counter(e, sk, {"bytes_out": 50, "bytes_in": 7}, "part-2", NOW)
-    d = store.digest()
-    assert not store.add_counter(e, sk, {"bytes_out": 100}, "part-1", NOW) and store.digest() == d        # a replay is skipped
+    d = store.ledger_digest()
+    assert not store.add_counter(e, sk, {"bytes_out": 100}, "part-1", NOW) and store.ledger_digest() == d        # a replay is skipped
     c = store.counter(e, sk)
     assert c["bytes_out"] == 150 and c["bytes_in"] == 7 and c["parts"] == ["part-1", "part-2"]
 
@@ -151,7 +151,7 @@ def test_counter_replays_in_any_order_give_the_same_totals():
         for st in (mem, dyn):
             for p, a in parts + parts[:3]:
                 st.add_counter("inst:i-0abc", "v#d#*", a, p, NOW)
-        assert mem.digest() == dyn.digest() and mem.counter("inst:i-0abc", "v#d#*")["bytes_out"] == 150
+        assert mem.ledger_digest() == dyn.ledger_digest() and mem.counter("inst:i-0abc", "v#d#*")["bytes_out"] == 150
 
 
 # ---- the budget -----------------------------------------------------------------------------------------------------------
@@ -200,12 +200,12 @@ def test_every_row_carries_a_ttl_and_retention_matches_the_design():
     s.take_budget("h", 1, 10, NOW)
     assert all("ttl" in r for r in s.rows.values())
     obs_row = next(r for k, r in s.rows.items() if k[1].startswith("o#"))
-    assert obs_row["ttl"] == int(riskstore._epoch("2026-12-12T09:50:00Z") + 8 * 86400)
-    assert s.expire("2026-12-19T10:00:00Z") == 1                      # 7 days on: only the 2-day budget row is gone (an observation lives 8 days after its last sighting)
-    assert s.expire("2026-12-21T10:00:00Z") == 1                      # past 8 days: the observation
-    assert s.expire("2026-12-22T10:00:00Z") == 1                      # past 9: the counter
-    assert s.expire("2027-01-02T10:00:00Z") == 1                      # past 15: the state row
-    assert s.expire("2027-03-30T10:00:00Z") == 1 and s.rows == {}      # past 90: the episode
+    assert obs_row["ttl"] == int(riskstore._epoch_of("2026-12-12T09:50:00Z") + 8 * 86400)
+    assert s.expire_rows("2026-12-19T10:00:00Z") == 1                      # 7 days on: only the 2-day budget row is gone (an observation lives 8 days after its last sighting)
+    assert s.expire_rows("2026-12-21T10:00:00Z") == 1                      # past 8 days: the observation
+    assert s.expire_rows("2026-12-22T10:00:00Z") == 1                      # past 9: the counter
+    assert s.expire_rows("2027-01-02T10:00:00Z") == 1                      # past 15: the state row
+    assert s.expire_rows("2027-03-30T10:00:00Z") == 1 and s.rows == {}      # past 90: the episode
 
 
 def test_the_ttl_attribute_in_dynamodb_is_the_same_number():
@@ -213,4 +213,4 @@ def test_the_ttl_attribute_in_dynamodb_is_the_same_number():
         mem, dyn = both()
         o = ob()
         mem.put_observation(o), dyn.put_observation(o)
-        assert mem.digest() == dyn.digest()
+        assert mem.ledger_digest() == dyn.ledger_digest()

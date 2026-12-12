@@ -160,12 +160,12 @@ def check_baseline_parameter(doc):
         return e + [f"thresholds must map {ENTITY_CLASSES} to windows"]
     for cls, wins in t.items():
         if not (isinstance(wins, dict) and set(wins) <= set(WINDOW_NAMES) and wins):
-            e.append(f"thresholds.{cls} must map {WINDOW_NAMES} to {{open, escalate}}")
+            e.append(f"thresholds.{cls} must map {WINDOW_NAMES} to a pair of open and escalate")
             continue
         for w, v in wins.items():
             ok = isinstance(v, dict) and set(v) == {"open", "escalate"} and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v.values())
             if not ok:
-                e.append(f"thresholds.{cls}.{w} must be {{open, escalate}} numbers")
+                e.append(f"thresholds.{cls}.{w} must hold open and escalate numbers")
             elif not (40 <= v["open"] <= 120):
                 e.append(f"thresholds.{cls}.{w}.open must be 40..120")
             elif not (v["open"] + 20 <= v["escalate"] <= 200):

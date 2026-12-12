@@ -16,7 +16,7 @@ GUARDDUTY_FAMILIES = (          # a static, ordered map from a finding type to a
 SENSOR_SEVERITY = {"high": "high", "medium": "medium", "low": "low"}
 
 
-def make(entity, rule, evidence, first, last, now):
+def make_observation(entity, rule, evidence, first, last, now):
     """One observation for `entity` and `rule`, or None if the rule is unknown. The ATT&CK mapping, class and points come from the registry."""
     r = riskdata.RULES.get(rule)
     if r is None or not isinstance(entity, str):
@@ -100,7 +100,7 @@ def from_proposals(proposals, summary, now):
                 if ent is None or t is None:
                     skipped += 1
                     continue
-                o = make(ent, rule, evid, t[0], t[1], now)
+                o = make_observation(ent, rule, evid, t[0], t[1], now)
                 if o:
                     out[(o["entity"], o["rule"], o["evidence"])] = o
         except (KeyError, TypeError, AttributeError, ValueError):
@@ -127,7 +127,7 @@ def from_finding(f, now):
             rule = {"first-outbound": "first_outbound_ssh", "new_port": "new_port", "new_country": "new_country", "rare_destination": "rare_destination"}.get(kind)
             if rule is None or not src:
                 return []
-            o = make("inst:" + src, rule, {"new_port": f"port {port}"}.get(rule, f"{dst}|{port}"), when, when, now)
+            o = make_observation("inst:" + src, rule, {"new_port": f"port {port}"}.get(rule, f"{dst}|{port}"), when, when, now)
             return [o] if o else []
         if typ == "guardduty":
             sev = {"high": "guardduty_high", "medium": "guardduty_medium", "low": "guardduty_low"}.get(f.get("severity"))
@@ -143,7 +143,7 @@ def from_finding(f, now):
                 ents.append(_addr(rem))
             out = []
             for e in ents:
-                o = make(e, sev, gtype or "-", when, when, now)
+                o = make_observation(e, sev, gtype or "-", when, when, now)
                 if o:
                     if fam:
                         o.update(attack.mapping("guardduty", fam))
@@ -157,10 +157,10 @@ def from_finding(f, now):
             if ent is None:
                 return []
             if typ == "sensor_notice":
-                o = make(ent, "sensor_notice", clean_text(data.get("note"), 100), when, when, now)
+                o = make_observation(ent, "sensor_notice", clean_text(data.get("note"), 100), when, when, now)
             else:
                 rule = {"high": "sensor_alert_high", "medium": "sensor_alert_medium", "low": "sensor_alert_low"}.get(f.get("severity"))
-                o = make(ent, rule, "sid " + clean_text(data.get("sid"), 12), when, when, now) if rule else None
+                o = make_observation(ent, rule, "sid " + clean_text(data.get("sid"), 12), when, when, now) if rule else None
             return [o] if o else []
     except (KeyError, TypeError, AttributeError, ValueError):
         return []

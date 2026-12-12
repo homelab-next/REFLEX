@@ -51,7 +51,7 @@ def _late_minutes(obs, now):
     return int(worst // 60) if worst > 600 else 0
 
 
-def evaluate(entity, observations, now, settings, episode=None, habits=frozenset()):
+def evaluate_entity(entity, observations, now, settings, episode=None, habits=frozenset()):
     """Returns {scores, results, episode, events, fired}. `episode` is the entity's current (not closed) episode dict or None; the returned `episode` is the
     new one (or the same, updated, or a closed one) or None when nothing is open. `events` is a list of event records (see events.finding_risk)."""
     results = riskscore.score_all(observations, now, settings, habits)

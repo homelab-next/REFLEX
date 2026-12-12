@@ -1,0 +1,333 @@
+"""The `risk` function (risk-design 2.2, build step 6): log objects reach it through an S3 notification and a queue, within seconds of delivery; a 5-minute timer
+is the safety net (it catches a lost event, folds in the slow lane's own summaries and findings, and closes episodes). It turns what the existing heuristics
+and findings say into observations in the risk table, rescores the entities it touched FROM THE STORED LEDGER (never from one run's events), and writes
+episode events. In this version it only OBSERVES: it proposes nothing, blocks nothing, and calls no firewall.
+
+OFF unless the template switch (`Risk`, which creates the function and its table) AND the policy (`risk.mode: observe`) are both on. With the policy off it reads nothing.
+
+Hostile data: every log line is parsed by the strict parsers that already exist; a bad line or a bad object is counted and skipped, never raised; text is cleaned
+before it leaves. The names of the queue's objects are checked (bucket, prefix, length) before any is opened.
+
+Bounded: one copy at a time (reserved concurrency 1), a time budget per run, a cap on new entities per run, an hourly write budget shared by every run, flood
+order (deception and heavy first, then entities with an open episode, then known entities, then new ones by points), and caps on open episodes and episodes
+opened per hour. What a cap drops is counted and said once in an event."""
+import json
+import time
+from datetime import datetime, timedelta, timezone
+from urllib.parse import unquote_plus
+
+from botocore.exceptions import ClientError
+
+from . import alerts, heuristics, logread, riskadapter, riskdata, riskepisode
+from . import riskcontracts as rc
+from .aws_io import Aws
+from .config import Config
+from .contracts import load_policy
+from .events import stable_id
+from .riskstore import DynamoStore, is_redundant
+from .untrusted import LINE_ERRORS
+from .waf_summary import summarise_waf
+
+FMT = "%Y-%m-%dT%H:%M:%SZ"
+WAF_MARKER, FLOW_MARKER = "/WAFLogs/", "/vpcflowlogs/"
+MAX_KEY = 1024
+RESERVE_SHARE = 0.1             # of the hourly write budget, held back for deception and heavy observations
+MAX_ENTITIES_READ = 500         # entities one run reads and scores; the rest are counted as dropped
+TIMER_LOOKBACK_MINUTES = 30     # how far back the timer looks for the slow lane's summaries and findings when it has no cursor
+
+
+def _dt(iso):
+    return datetime.strptime(iso, FMT).replace(tzinfo=timezone.utc)
+
+
+def _iso(d):
+    return d.astimezone(timezone.utc).strftime(FMT)
+
+
+def risk_on(cfg, policy):
+    """Both switches. The template's (`Risk`, which sets RISK_ENABLED) and the policy's `risk.mode: observe`."""
+    return bool(cfg.risk_enabled and cfg.risk_table) and policy["risk"]["mode"] == "observe"
+
+
+def parse_s3_records(body, bucket, now, max_age_minutes):
+    """The objects an SQS body names: [(key, event time ISO or None)], plus counts {refused, stale, test}. The body is hostile: only an S3 event of OUR log
+    bucket, for a key under AWSLogs/ with a WAF or flow-log marker, of sane length, is accepted; the rest is counted."""
+    out, c = [], {"refused": 0, "stale": 0, "test": 0}
+    try:
+        d = json.loads(body)
+    except (ValueError, RecursionError, TypeError):
+        c["refused"] += 1
+        return out, c
+    if not isinstance(d, dict):
+        c["refused"] += 1
+        return out, c
+    if d.get("Event") == "s3:TestEvent":
+        c["test"] += 1
+        return out, c
+    recs = d.get("Records")
+    if not isinstance(recs, list):
+        c["refused"] += 1
+        return out, c
+    for r in recs[:100]:
+        try:
+            s3 = r["s3"]
+            key = unquote_plus(s3["object"]["key"])
+            ok = (r.get("eventSource") == "aws:s3" and s3["bucket"]["name"] == bucket and isinstance(key, str) and 0 < len(key) <= MAX_KEY
+                  and key.startswith("AWSLogs/") and (WAF_MARKER in key or FLOW_MARKER in key) and all(32 <= ord(ch) < 127 for ch in key))
+            if not ok:
+                c["refused"] += 1
+                continue
+            t = r.get("eventTime")
+            when = None
+            if isinstance(t, str) and len(t) >= 19:
+                try:
+                    when = _iso(datetime.strptime(t[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc))
+                except ValueError:
+                    when = None
+            if when and (_dt(now) - _dt(when)).total_seconds() > max_age_minutes * 60:
+                c["stale"] += 1                         # the slow lane still reads it; the burst scorer skips to the newest
+                continue
+            out.append((key, when))
+        except (KeyError, TypeError, AttributeError):
+            c["refused"] += 1
+    return out, c
+
+
+def _valid(o, now, lim):
+    """The checks on a candidate observation before it is written: a contract-valid row, not from the far future, not older than the late limit."""
+    if not isinstance(o, dict) or rc.check_observation(o):
+        return "invalid"
+    last = _dt(o["last"])
+    if (last - _dt(now)).total_seconds() > lim["max_future_minutes"] * 60:
+        return "future"
+    if (_dt(now) - last).total_seconds() > lim["max_late_days"] * 86400:
+        return "too_late"
+    return None
+
+
+def _read_each(aws, cfg, keys, budget, stats):
+    """The lines of each key in turn under one budget. An object that no longer exists (a lifecycle rule removed it) is counted and skipped: retrying cannot
+    bring it back, and a message that can never succeed must not loop to the dead-letter queue. Any other failure propagates and the batch is retried."""
+    for k in keys:
+        if budget.hit():
+            budget.objects_skipped += 1
+            continue
+        try:
+            yield from logread.read_lines(aws, cfg.log_bucket, [k], budget)
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") not in ("NoSuchKey", "404", "NotFound"):
+                raise
+            stats["objects_missing"] = stats.get("objects_missing", 0) + 1
+
+
+def observations_from_logs(aws, cfg, policy, keys, budget, now, stats=None):
+    """The existing heuristics, run over the lines of these WAF objects as one summary, adapted. (Flow objects are listed and left to the slow lane in this
+    version: nothing scores a flow record by itself yet; the first-seen findings reach the scorer through the timer.)"""
+    waf_keys = [k for k in keys if WAF_MARKER in k]
+    if not waf_keys:
+        return [], 0
+    decoys = sorted(set(policy["decoy_paths"]["suggested"]) | set(policy["decoy_paths"]["confirmed"]))
+    s = summarise_waf(_read_each(aws, cfg, waf_keys, budget, stats if stats is not None else {}), decoys, login_paths=policy["login_paths"])
+    return _from_summary(s, policy, now)
+
+
+def _from_summary(s, policy, now):
+    props = heuristics.level0_proposals(s, policy, now, ())
+    return riskadapter.from_proposals(props, s, now)
+
+
+def observations_from_slow_lane(aws, cfg, policy, since, now):
+    """The timer's fold-in: the slow lane's latest WAF summaries (so rules that need the whole window run) and its findings (first-seen, GuardDuty, sensor).
+    The same fold keys as the live path, so nothing is counted twice. Returns (observations, skipped, finding_objects_read)."""
+    obs, skipped, n = [], 0, 0
+    for k, _ in aws.list_keys(cfg.work_bucket, "summaries/waf/", since, 50):
+        try:
+            o, sk = _from_summary(aws.get_json(cfg.work_bucket, k), policy, now)
+            obs += o
+            skipped += sk
+        except LINE_ERRORS + (ValueError,):
+            skipped += 1
+    for k, _ in aws.list_keys(cfg.work_bucket, "findings/", since, 500):
+        n += 1
+        try:
+            f = aws.get_json(cfg.work_bucket, k)
+            if isinstance(f, dict) and f.get("category") == "detection":
+                obs += riskadapter.from_finding(f, now)
+        except LINE_ERRORS + (ValueError,):
+            skipped += 1
+    return obs, skipped, n
+
+
+def risk_run(aws: Aws, cfg: Config, event, now, store=None):
+    """One invocation: an SQS batch of S3 events, or the timer. Returns counts (ints) and, for an SQS batch, `batchItemFailures`."""
+    policy = load_policy(aws.get_parameter(cfg.policy_param))
+    if not risk_on(cfg, policy):
+        return {"skipped_off": 1, "batchItemFailures": []}
+    rp, lim = policy["risk"], dict(riskdata.LIMITS)
+    for k in ("write_budget_per_hour", "max_open_episodes", "opens_per_hour", "max_new_entities_per_run", "max_queue_age_minutes"):
+        lim[k] = rp[k]
+    settings = riskdata.settings_of(rp)
+    store = store or DynamoStore(aws, cfg.risk_table)
+    t0 = time.monotonic()
+    out = {k: 0 for k in ("objects", "objects_stale", "objects_refused", "flow_objects", "candidates", "invalid", "future", "too_late", "folded_skipped", "written",
+                          "write_denied", "objects_missing", "new_entities_dropped", "entities_scored", "events", "episodes_opened", "episodes_dropped", "normalise_called")}
+    failures = []
+    recs = (event or {}).get("Records") if isinstance(event, dict) else None
+    is_sqs = isinstance(recs, list) and bool(recs)
+    cand, hour = [], now[:13]
+
+    if is_sqs:
+        keys, by_msg = [], {}
+        recs = [r for r in recs if isinstance(r, dict)]            # a record that is not an object is not a message
+        for r in recs:
+            ks, c = parse_s3_records(r.get("body", ""), cfg.log_bucket, now, lim["max_queue_age_minutes"])
+            out["objects_stale"] += c["stale"]
+            out["objects_refused"] += c["refused"]
+            by_msg[r.get("messageId")] = [k for k, _ in ks]
+            keys += [k for k, _ in ks]
+        keys = list(dict.fromkeys(keys))[:200]
+        out["objects"] = len(keys)
+        out["flow_objects"] = sum(1 for k in keys if FLOW_MARKER in k)
+        budget = logread.Budget(max_seconds=lim["run_seconds"]).start()
+        try:
+            stats = {}
+            cand, skipped = observations_from_logs(aws, cfg, policy, keys, budget, now, stats)
+            out["objects_missing"] = stats.get("objects_missing", 0)
+        except Exception:                       # noqa: BLE001 - an unexpected failure (not a bad line): every message of the batch is retried
+            failures = [{"itemIdentifier": r["messageId"]} for r in recs if "messageId" in r]
+            cand, skipped = [], 0
+        if budget.reason:                       # the run could not read everything: the messages of the objects it did not reach go back to the queue
+            reached = set(keys[:budget.objects_read])
+            failures = [{"itemIdentifier": m} for m, ks in by_msg.items() if m and any(k not in reached for k in ks)]
+            alerts.emit(aws, cfg, [e for e in (logread.budget_event(budget, "risk function", now),) if e], now)
+    else:
+        cur = _cursor(aws, cfg, now)
+        since = max(cur, _dt(now) - timedelta(minutes=TIMER_LOOKBACK_MINUTES))
+        cand, skipped, n = observations_from_slow_lane(aws, cfg, policy, since, now)
+        out["findings_read"] = n
+    out["candidates"] = len(cand)
+
+    # keep only what is valid, and only one row per fold key
+    seen, obs = set(), []
+    for o in cand:
+        bad = _valid(o, now, lim)
+        if bad:
+            out[bad] += 1
+            continue
+        k = (o["entity"], o["rule"], o["evidence"])
+        if k not in seen:
+            seen.add(k)
+            obs.append(o)
+    by_entity = {}
+    for o in obs:
+        by_entity.setdefault(o["entity"], []).append(o)
+    if len(by_entity) > MAX_ENTITIES_READ:       # a flood of entities: read the ones that matter most (deception and heavy first, then by points)
+        ranked = sorted(by_entity, key=lambda e: (not any(o["class"] in ("deception", "heavy") for o in by_entity[e]), -max(o["points"] for o in by_entity[e]), e))
+        for e in ranked[MAX_ENTITIES_READ:]:
+            del by_entity[e]
+            out["new_entities_dropped"] += 1
+
+    open_eps = {e["entity"]: e for e in store.open_episodes(lim["max_open_episodes"] + 50)}
+    existing = {e: store.observations(e) for e in sorted(by_entity)}
+
+    # flood order: tier 0 deception and heavy; 1 entity with an open episode; 2 known entity; 3 new entity (at most max_new_entities_per_run, best first)
+    plan = []
+    for e, os_ in by_entity.items():
+        have = {(r["rule"], r["evidence"]): r for r in existing[e]}
+        for o in os_:
+            if is_redundant(have.get((o["rule"], o["evidence"])), o):
+                out["folded_skipped"] += 1
+                continue
+            tier = 0 if o["class"] in ("deception", "heavy") else 1 if e in open_eps else 2 if existing[e] else 3
+            plan.append((tier, -o["points"], e, o["rule"], o["evidence"], o))
+    plan.sort(key=lambda p: p[:5])
+    new_ents = []
+    for p in plan:
+        if p[0] == 3 and p[2] not in new_ents:
+            new_ents.append(p[2])
+    allowed_new = set(new_ents[:lim["max_new_entities_per_run"]])
+    kept = [p for p in plan if p[0] != 3 or p[2] in allowed_new]
+    out["new_entities_dropped"] += len(new_ents) - len(allowed_new)
+    reserve = int(lim["write_budget_per_hour"] * RESERVE_SHARE)
+    n0 = sum(1 for p in kept if p[0] == 0)
+    g0 = store.take_budget(hour, n0, lim["write_budget_per_hour"], now) if n0 else 0
+    n1 = len(kept) - n0
+    g1 = store.take_budget(hour, n1, lim["write_budget_per_hour"] - reserve, now) if n1 else 0
+    allow = [p for p in kept if p[0] == 0][:g0] + [p for p in kept if p[0] != 0][:g1]
+    out["write_denied"] = len(kept) - len(allow)
+    touched = set()
+    for p in allow:
+        store.put_observation(p[5])
+        out["written"] += 1
+        touched.add(p[2])
+
+    # score from the stored rows: the entities just written, and every entity with an open episode (decay and close)
+    if not is_sqs:
+        touched |= set(open_eps)
+    else:
+        touched |= {e for e in open_eps if e in by_entity}
+    events, opening = [], []
+    for e in sorted(touched):
+        rows = store.observations(e)
+        res = riskepisode.evaluate_entity(e, rows, now, settings, episode=open_eps.get(e))
+        out["entities_scored"] += 1
+        if res["episode"] is not None and open_eps.get(e) is None:
+            opening.append((max(res["scores"].values()), e, res))
+        elif res["episode"] is not None and (res["events"] or _moved(open_eps[e], res["episode"])):
+            _persist(store, res, now, events)
+        prev = store.get_state(e)
+        st = riskepisode.state_row(e, res["results"], res["scores"], res["episode"], prev, now)
+        if prev is None or st["peaks"] != prev["peaks"] or st["episode"] != prev["episode"]:
+            store.put_state(e, st, now)
+    keep, dropped = riskepisode.select_openings([(s, e) for s, e, _ in opening], len(open_eps), 0, lim)
+    if keep:
+        grant = store.take_budget("opens-" + hour, len(keep), lim["opens_per_hour"], now)
+        keep, dropped = keep[:grant], dropped + len(keep) - grant
+    for s, e, res in opening:
+        if e in keep:
+            _persist(store, res, now, events)
+            out["episodes_opened"] += 1
+    out["episodes_dropped"] = dropped
+    if dropped or out["new_entities_dropped"] or out["write_denied"] or out["objects_stale"]:
+        alerts.emit(aws, cfg, [alerts.alert(
+            f"risk-flood|{hour}", "high", "The risk scorer dropped some of what it saw",
+            f"In this hour the risk scorer left out {out['new_entities_dropped']} new entities, {out['write_denied']} observations (hourly write budget) and "
+            f"{dropped} episodes (limits on open and on opened per hour), and skipped {out['objects_stale']} log objects older than {lim['max_queue_age_minutes']} minutes. "
+            "Deception and heavy observations are kept first. The slow lane still reads every log. Starting values, uncalibrated.", now, "risk_flood",
+            {"new_entities_dropped": str(out["new_entities_dropped"]), "observations_denied": str(out["write_denied"]), "episodes_dropped": str(dropped),
+             "objects_stale": str(out["objects_stale"])})], now)
+    for rec in events:
+        aws.put_object(cfg.work_bucket, f"risk/events/{now[:10]}/{stable_id('risk', rec['episode'], rec['activity'], rec['time'])}.json", json.dumps(rec, sort_keys=True))
+    out["events"] = len(events)
+    if events and cfg.normalise_function:
+        try:
+            aws.invoke_event(cfg.normalise_function, {"reason": "risk episode"})      # the event leaves in seconds, not at the next timer
+            out["normalise_called"] = 1
+        except Exception:                        # noqa: BLE001 - the next timer of normalise sends it
+            pass
+    if not is_sqs:
+        aws.put_object(cfg.work_bucket, "risk/cursor.json", json.dumps({"since": now}))
+    out["seconds"] = int(time.monotonic() - t0)
+    out["skipped"] = skipped
+    out["batchItemFailures"] = failures
+    return out
+
+
+def _moved(old, new):
+    """Has anything but the cached scores changed? Only then is the episode row written again (a write is a cost the budget bounds)."""
+    return any(old.get(k) != new.get(k) for k in ("state", "severity", "quiet_since", "last_update_event", "receipt", "events"))
+
+
+def _persist(store, res, now, events):
+    ep = res["episode"]
+    store.put_episode(ep, now)
+    for rec in res["events"]:
+        store.put_episode_event(ep["id"], f"{rec['time']}#{rec['activity']}", {"activity": rec["activity"], "score": rec["score"]}, now)
+        events.append(rec)
+
+
+def _cursor(aws, cfg, now):
+    try:
+        return _dt(aws.get_json(cfg.work_bucket, "risk/cursor.json")["since"])
+    except Exception:           # noqa: BLE001 - first run, or an unreadable cursor: the lookback applies
+        return _dt(now) - timedelta(minutes=TIMER_LOOKBACK_MINUTES)

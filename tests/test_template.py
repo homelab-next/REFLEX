@@ -53,6 +53,8 @@ EXPECTED_ACTIONS = {
     "SplunkRole": {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility", "secretsmanager:GetSecretValue", "logs:CreateLogStream", "logs:PutLogEvents"},
     "ElasticRole": {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility", "secretsmanager:GetSecretValue", "logs:CreateLogStream", "logs:PutLogEvents"},
     "TeamsRole": {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility", "secretsmanager:GetSecretValue", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "RiskRole": {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility", "s3:GetObject", "s3:ListBucket", "s3:PutObject", "dynamodb:GetItem", "dynamodb:Query",
+                 "dynamodb:UpdateItem", "ssm:GetParameter", "lambda:InvokeFunction", "logs:CreateLogStream", "logs:PutLogEvents"},
     "FastLaneRole": {"ssm:GetParameter", "s3:GetObject", "s3:PutObject", "wafv2:GetIPSet", "wafv2:UpdateIPSet", "wafv2:GetRuleGroup", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "logs:CreateLogStream", "logs:PutLogEvents"},
     "FastTapSubscriptionRole": {"firehose:PutRecord", "firehose:PutRecordBatch"},
     "FastTapRole": {"s3:PutObject", "s3:AbortMultipartUpload", "s3:GetBucketLocation", "s3:ListBucket", "s3:ListBucketMultipartUploads"},
@@ -475,3 +477,57 @@ def test_the_fast_lanes_filters_and_tap_say_what_the_design_says():
     assert fn["Handler"] == "reflex.handlers.fast_handler" and not fn.get("Events")
     tap = {s["Sid"]: s for s in cfn.role_statements(T, "FastTapRole")}
     assert cfn.as_list(tap["WriteLogsAndErrors"]["Resource"])[0].startswith("<LogBucket.Arn>/AWSLogs/111122223333/WAFLogs/")
+
+
+# ---- the risk scorer (docs/risk-design.md, 0.4.0): optional, off by default, observe only
+def test_the_risk_scorer_is_off_by_default_and_everything_of_it_is_behind_one_switch():
+    assert T["Parameters"]["Risk"]["Default"] == "false"
+    assert not cfn.condition("RiskOn", T, cfn.defaults(T)) and cfn.condition("RiskOn", T, cfn.params_on(T))
+    mine = {"RiskTable", "RiskDeadLetterQueue", "RiskQueue", "RiskQueuePolicy", "RiskQueueAgeAlarm", "RiskLogs", "RiskRole", "RiskFunction"}
+    assert all(R[k].get("Condition") == "RiskOn" for k in mine)
+    assert T["Globals"]["Function"]["Environment"]["Variables"]["RISK_ENABLED"] == {"Ref": "Risk"}
+    assert json.loads(T["Parameters"]["PolicyDocument"]["Default"]).get("risk") is None          # the policy's own switch is off too (contracts default `off`)
+    assert R["LogBucket"]["Properties"]["NotificationConfiguration"]["Fn::If"][0] == "RiskOn"    # no notification, no queue traffic, when it is off
+
+
+def test_the_risk_role_can_touch_no_firewall_no_model_no_parameter_write_and_no_other_table():
+    st = {s["Sid"]: s for s in cfn.role_statements(T, "RiskRole", cfn.params_on(T))}
+    deny = st["NeverTheFirewallsOrTheModelOrTheParameters"]
+    assert deny["Effect"] == "Deny" and {"wafv2:*", "network-firewall:*", "ec2:*", "iam:*", "bedrock:*", "ssm:PutParameter"} <= set(cfn.as_list(deny["Action"]))
+    assert st["NeverInvokeApprove"]["Effect"] == "Deny"
+    tbl = cfn.as_list(st["OwnTable"]["Resource"])
+    assert len(tbl) == 2 and all("RiskTable" in r for r in tbl)                                   # the risk table and its one index, never the ledger
+    assert cfn.as_list(st["ReadPolicy"]["Resource"])[0].endswith("parameter/example-fw/policy")
+    assert cfn.as_list(st["WakeNormalise"]["Resource"])[0].endswith("function:example-fw-normalise")
+    q = R["RiskQueue"]["Properties"]
+    assert q["VisibilityTimeout"] >= 720 and q["RedrivePolicy"]["maxReceiveCount"] == 5
+    sched = R["RiskFunction"]["Properties"]["Events"]
+    assert sched["Queue"]["Properties"]["FunctionResponseTypes"] == ["ReportBatchItemFailures"]
+
+
+def test_the_risk_table_in_the_template_is_the_table_the_tests_run_against():
+    import awsenv
+    p = R["RiskTable"]["Properties"]
+    assert {k["AttributeName"] for k in p["KeySchema"]} == {"pk", "sk"} and p["TimeToLiveSpecification"]["AttributeName"] == "ttl"
+    g = p["GlobalSecondaryIndexes"][0]
+    assert g["IndexName"] == "open-index" and [k["AttributeName"] for k in g["KeySchema"]] == ["gsi_open", "updated"]
+
+
+def design_risk_role():
+    text = (ROOT / "docs" / "design.md").read_text()
+    i = text.index("### The risk role's permissions")
+    return json.loads(re.search(r"```json\n(.*?)\n```", text[i:], re.S).group(1))["Statement"]
+
+
+def test_risk_role_matches_design_section_8():
+    ours = {s["Sid"]: s for s in cfn.role_statements(T, "RiskRole", cfn.params_on(T)) if "Sid" in s}
+    seen = set()
+    for d in design_risk_role():
+        o = ours[d["Sid"]]
+        seen.add(d["Sid"])
+        assert o["Effect"] == d["Effect"]
+        assert cfn.as_list(o["Action"]) == cfn.as_list(d["Action"]), d["Sid"]
+        got = [r.replace("<RiskTable.Arn>", "arn:aws:dynamodb:us-east-1:111122223333:table/example-fw-risk") for r in cfn.as_list(o["Resource"])]
+        assert got == cfn.as_list(d["Resource"]), d["Sid"]
+    assert seen == {"OwnTable", "NeverTheFirewallsOrTheModelOrTheParameters", "NeverInvokeApprove"}
+    assert {s for s in ours} - seen == {"OwnQueue", "ReadLogObjects", "ReadSlowLaneSummariesFindingsAndOwnFiles", "ListWork", "WriteFindingsAndOwnFiles", "ReadPolicy", "WakeNormalise", "OwnLogs"}

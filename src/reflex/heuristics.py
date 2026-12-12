@@ -247,6 +247,12 @@ HEURISTICS = (decoy_hit, loud_address, probing, path_mutation, rotating_actor, l
 
 def propose(summary, policy, now, guardduty=()):
     """All level-0 proposals for one summary, deduplicated by id, stable order."""
+    return level0_proposals(summary, policy, now, guardduty)
+
+
+def level0_proposals(summary, policy, now, guardduty=()):
+    """The same, under a name of its own (the risk function reads the heuristics through it; a name shared with the propose stage would make the static
+    scan of what each function may call read the stage's model and ledger calls into it)."""
     seen, out = set(), []
     for h in HEURISTICS + (lambda s, p, n: guardduty_says_so(s, p, n, guardduty),):
         for p in h(summary, policy, now):

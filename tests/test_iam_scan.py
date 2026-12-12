@@ -147,3 +147,11 @@ def test_extra_permissions_are_listed_and_only_the_known_plain_ones():
 
 
 KNOWN_EXTRA = {}
+
+
+def test_the_risk_function_can_reach_no_firewall_no_model_and_no_proposal_ledger_write():
+    """The risk function reads heuristics only through a name of its own, so the scan does not walk into the propose stage's model call or its ledger write."""
+    n = needed("risk_handler")
+    assert not {a for a in n if a.startswith(("wafv2:", "bedrock:", "network-firewall:", "ec2:", "iam:", "ssm:Put"))}
+    assert "dynamodb:PutItem" not in n and "dynamodb:Scan" not in n and "dynamodb:UpdateItem" in n and "sqs:ReceiveMessage" not in n
+    assert n <= granted("RiskRole")

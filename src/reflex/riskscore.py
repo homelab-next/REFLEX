@@ -75,7 +75,7 @@ def score_window(observations, now, window, settings=None, habits=frozenset()):
         decay = 0.5 ** ((t_now - last) / 3600.0 / half) if half else 1.0
         items.append({"o": o, "rule": o["rule"], "technique": o["technique"], "tactic": o["tactic"], "base": base, "habit": habit, "decay": decay,
                       "value": base * habit * decay, "first": epoch(o["first"]),
-                      "stage": o["tactic"] if o["tactic"] and attack.counts(o["tactic_conf"]) else None})
+                      "stage": o["tactic"] if o["tactic"] and attack.counts_for_chain(o["tactic_conf"]) else None})
     bits = []
     _cap(items, lambda i: i["rule"], caps["rule"], True, "rule", bits)
     _cap(items, lambda i: i["technique"], caps["technique"], True, "technique", bits)

@@ -559,6 +559,7 @@ The principle: **one role per function, and the function that talks to the model
 | **apply** | read and update **only the product's own rule groups and IP sets** (and, when the optional Network Firewall module is installed, only its two stateful groups); write snapshots and ledger rows | touch any web ACL, firewall policy, or any rule group or IP set that is not the product's; call Bedrock |
 | **score** | read logs and the ledger; write scores and findings (a log-budget alert) | any firewall write |
 | **fast** (the fast lane, optional, 0.3.0; section 19) | read the policy and the halt flag; read the established-client list; read the block set, the never-block set and (to see that the Block rule is there) the enforce group; **update the block set and nothing else in WAF**; write snapshots, its own ledger rows and findings | write any rule group, any other IP set, any web ACL; touch a network object; call a model; invoke the approve function; read logs |
+| **risk** (the risk scorer, optional, 0.4.0; docs/risk-design.md; observe only) | take from its own queue; read log objects of the log bucket (`AWSLogs/*`); read the slow lane's summaries and findings and its own `risk/*` files; read the policy; read, query and conditionally update **only the risk table** and its one index; write findings and its own `risk/*` files; invoke the normalise function | any firewall, NACL or Network Firewall action; call a model; write any parameter; touch the proposal ledger; read a secret; invoke the approve function |
 | **fast tap** (two service roles, with the fast lane) | CloudWatch Logs may put records into the one Firehose stream; Firehose may write the one prefix of the log bucket | anything else |
 | **kill** | update the same named resources as apply (the two Network Firewall groups included, to return drop rules to alert); write the mode; only when the NACL module is installed (0.2.1): delete entries of the ONE named network ACL, read that ACL, query the ledger, and write proposal rows (`PutItem` with a `p-*` LeadingKeys condition) | everything else; it can never create or replace a NACL entry |
 | **link** (approval mode B, optional, 0.2.0: the door behind API Gateway) | read the one signing secret; read the ledger and write a "used" marker, a decision row and a rate counter by `GetItem` and `PutItem` only; read the policy and the halt flag; write its events | list the ledger; any firewall write; the model; any other secret; invoke the approve function |
@@ -702,6 +703,30 @@ Plus, by exact names: `ssm:GetParameter` on the policy and halt parameters; `s3:
 - **It cannot write a rule.** `wafv2:UpdateRuleGroup` is not allowed and is explicitly denied; the one write it has is the block set. A Block rule for the block set must already be in the enforce group (the slow lane's apply stage writes it in `enforce` mode); if it is not, the function says so and writes nothing.
 - **It cannot weaken a list.** It can read the never-block set and cannot update it.
 - **The two tap roles** are not functions' roles: CloudWatch Logs may call `firehose:PutRecord` and `firehose:PutRecordBatch` on the one stream, and Firehose may `s3:PutObject` under `AWSLogs/<account>/WAFLogs/` and `firehose-errors/` of the log bucket (and the bucket-location and multipart calls Firehose needs). The comparison test and the IAM scan read all three.
+
+### The risk role's permissions (optional, 0.4.0)
+
+```json
+{ "Version": "2012-10-17", "Statement": [
+  { "Sid": "OwnTable", "Effect": "Allow",
+    "Action": [ "dynamodb:GetItem", "dynamodb:Query", "dynamodb:UpdateItem" ],
+    "Resource": [
+      "arn:aws:dynamodb:us-east-1:111122223333:table/example-fw-risk",
+      "arn:aws:dynamodb:us-east-1:111122223333:table/example-fw-risk/index/open-index" ] },
+  { "Sid": "NeverTheFirewallsOrTheModelOrTheParameters", "Effect": "Deny",
+    "Action": [ "wafv2:*", "network-firewall:*", "ec2:*", "iam:*", "bedrock:*", "ssm:PutParameter", "secretsmanager:*" ],
+    "Resource": "*" },
+  { "Sid": "NeverInvokeApprove", "Effect": "Deny",
+    "Action": "lambda:InvokeFunction",
+    "Resource": "arn:aws:lambda:us-east-1:111122223333:function:example-fw-approve" } ] }
+```
+
+Plus, by exact names: `sqs:ReceiveMessage`, `sqs:DeleteMessage`, `sqs:GetQueueAttributes` and `sqs:ChangeMessageVisibility` on its own queue; `s3:GetObject` on `AWSLogs/*` of the log bucket; `s3:GetObject` on `summaries/*`, `findings/*` and `risk/*` of the work bucket, `s3:PutObject` on `findings/*` and `risk/*`, and `s3:ListBucket` on the work bucket; `ssm:GetParameter` on the policy parameter only; `lambda:InvokeFunction` on the normalise function only; its own log group. Notes:
+
+- **It reads more than the design of the scorer first listed.** The reads of `summaries/*` and `findings/*` are an addition: the timer folds the slow lane's first-seen, GuardDuty and sensor findings into the same ledger of observations. It writes nothing there that the slow lane reads except findings of its own.
+- **It never touches the proposal ledger.** The risk table is a separate table so that a role can be given this one without the other; the two never share a key.
+- **The normalise role** gains a read of `risk/events/*` (only when the scorer is installed). The signals and risk-baseline parameters named in the scorer's design are not made by this version and not readable by this role; a later step adds them with their own read.
+- **Observe only.** Nothing here can propose, and the explicit Deny above would stop a firewall write if a later change tried one. The comparison test and the IAM scan read this role like the others.
 
 ### The Network Firewall groups (optional module, 0.2.0)
 

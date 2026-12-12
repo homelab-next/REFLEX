@@ -41,6 +41,9 @@ class Config:
     link_mint_function: str = ""    # approval mode B (optional): the function that mints a link; "" means mode B is not installed
     link_secret_arn: str = ""       # the signing secret of mode B (a key the customer rotates)
     link_base_url: str = ""         # the https address of the approval API (mode B)
+    risk_enabled: bool = False      # the optional risk scorer (0.4.0): off unless the install says so (the template parameter `Risk`) AND the policy says risk.mode observe
+    risk_table: str = ""            # its DynamoDB table
+    normalise_function: str = ""    # the function the risk function wakes when an episode event is ready
 
 
 def from_env(env=None):
@@ -64,4 +67,5 @@ def from_env(env=None):
         escalation_model_id=g("ESCALATION_MODEL_ID", "none"),
         nacl_id=g("NACL_ID", ""), nacl_first_rule=int(g("NACL_FIRST_RULE", "10")),
         nfw_enabled=g("NFW_ENABLED", "false") == "true", nfw_capacity=int(g("NFW_CAPACITY", "100")),
-        link_mint_function=g("LINK_MINT_FUNCTION", ""), link_secret_arn=g("LINK_SECRET_ARN", ""), link_base_url=g("LINK_BASE_URL", ""))
+        link_mint_function=g("LINK_MINT_FUNCTION", ""), link_secret_arn=g("LINK_SECRET_ARN", ""), link_base_url=g("LINK_BASE_URL", ""),
+        risk_enabled=g("RISK_ENABLED", "false") == "true", risk_table=g("RISK_TABLE", ""), normalise_function=g("NORMALISE_FUNCTION", ""))

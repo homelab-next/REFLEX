@@ -3,7 +3,7 @@ run one stage, return counts only (never bodies or secrets)."""
 import json
 import logging
 
-from . import approval, breaker, checks, config, connectors, enforce, fastlane, heartbeat, kill, links, nacl, nfw, report, siem, stages, webhook
+from . import approval, breaker, checks, config, connectors, enforce, fastlane, heartbeat, kill, links, nacl, nfw, report, risk, siem, stages, webhook
 from .untrusted import clean_text
 from .aws_io import Aws, now_iso
 
@@ -202,6 +202,16 @@ def fast_handler(event=None, context=None):
     out = fastlane.fast_handle(Aws(), config.from_env(), event)
     log.info(json.dumps({"stage": "fast", **{k: v for k, v in out.items() if isinstance(v, int)}}))
     return out
+
+
+def risk_handler(event=None, context=None):
+    """The optional risk scorer (0.4.0). Run by the queue that the log bucket's object-created notifications fill (a batch of S3 events), and by a 5-minute timer
+    (the safety net). Off unless the template parameter Risk and the policy's risk.mode say so. Observe only: it proposes and blocks nothing. Counts only are logged."""
+    out = risk.risk_run(Aws(), config.from_env(), event, now_iso())
+    log.info(json.dumps({"stage": "risk", **{k: v for k, v in out.items() if isinstance(v, int)}}))
+    if isinstance(event, dict) and event.get("Records"):
+        return {"batchItemFailures": out["batchItemFailures"]}          # SQS: only the messages to retry
+    return {k: v for k, v in out.items() if isinstance(v, int)}
 
 
 report_handler = _run(report.weekly)

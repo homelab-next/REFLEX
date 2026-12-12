@@ -121,7 +121,7 @@ def mapping(key, variant=None):
     return {k: r[k] for k in ("tactic", "tactic_conf", "technique", "technique_conf")}
 
 
-def counts(conf):
+def counts_for_chain(conf):
     """True if a tactic of this confidence may count for breadth and chain."""
     return CONFIDENCE.get(conf, 0) >= CONFIDENCE[MIN_CONFIDENCE]
 

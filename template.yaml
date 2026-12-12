@@ -166,6 +166,15 @@ Parameters:
       GuardDuty finding about an address attacking you, a honeytoken), a CloudWatch Logs group that becomes the test web ACL's one logging destination, a subscription filter that sends the
       function only labelled records, and a Firehose stream that keeps feeding the log bucket for the slow lane. It acts only if the policy also says fast_lane.mode observe or enforce
       (the policy default is off). If you use your own web ACL, point its logging at the group named in the stack outputs. Costs: see design section 11.
+  Risk:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      OPT-IN, OFF BY DEFAULT. THE RISK SCORER (docs/risk-design.md, 0.4.0, first slice): "true" creates the `risk` function, its own DynamoDB table, a queue that the log bucket's
+      object-created notifications fill (prefix AWSLogs/), and an alarm on the age of the oldest queued message. It turns what the existing detections already say into scored
+      episodes and sends findings (OCSF, with ATT&CK tags). It OBSERVES ONLY: a risk score proposes nothing and blocks nothing in this version. It also needs the policy's
+      risk.mode set to observe (the policy default is off). Every points value and threshold is a starting value, uncalibrated. Costs: design section 10.3 of docs/risk-design.md.
   RetentionDays:
     Type: Number
     Default: 90
@@ -195,6 +204,7 @@ Conditions:
   UseNfw: !Equals [!Ref NetworkFirewallGroups, "true"]
   ApprovalLink: !Equals [!Ref ApprovalLinkEnabled, "true"]
   FastLaneOn: !Equals [!Ref FastLane, "true"]
+  RiskOn: !Equals [!Ref Risk, "true"]
   OwnLinkSecret: !Not [!Equals [!Ref ApprovalLinkSecretArn, ""]]
   GenerateLinkSecret: !And [!Equals [!Ref ApprovalLinkEnabled, "true"], !Equals [!Ref ApprovalLinkSecretArn, ""]]
 
@@ -233,6 +243,9 @@ Globals:
         LINK_SECRET_ARN: !If [GenerateLinkSecret, !Ref LinkSecret, !Ref ApprovalLinkSecretArn]
         NFW_ENABLED: !Ref NetworkFirewallGroups
         NFW_CAPACITY: !Ref NetworkFirewallCapacity
+        RISK_ENABLED: !Ref Risk
+        RISK_TABLE: !If [RiskOn, !Ref RiskTable, ""]
+        NORMALISE_FUNCTION: !Sub "${Prefix}-normalise"
 
 Resources:
   # ---------------------------------------------------------------- buckets
@@ -240,6 +253,14 @@ Resources:
     Type: AWS::S3::Bucket
     Properties:
       BucketName: !Sub "aws-waf-logs-${Prefix}-${AWS::AccountId}"
+      NotificationConfiguration: !If
+        - RiskOn
+        - QueueConfigurations:
+            - Event: "s3:ObjectCreated:*"
+              # the Select adds nothing to the ARN; it makes the bucket wait for the queue policy that lets S3 send (S3 checks it when the notification is set)
+              Queue: !Join ["", [!GetAtt RiskQueue.Arn, !Select [0, ["", !Ref RiskQueuePolicy]]]]
+              Filter: {S3Key: {Rules: [{Name: prefix, Value: "AWSLogs/"}]}}
+        - !Ref AWS::NoValue
       PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
       BucketEncryption:
         ServerSideEncryptionConfiguration:
@@ -384,6 +405,81 @@ Resources:
         - {AttributeName: sk, KeyType: RANGE}
       TimeToLiveSpecification: {AttributeName: ttl, Enabled: true}
       SSESpecification: {SSEEnabled: true}
+
+  # ---- the risk scorer (optional, docs/risk-design.md): its own table, so a role can be given it without the proposal ledger
+  RiskTable:
+    Type: AWS::DynamoDB::Table
+    Condition: RiskOn
+    Properties:
+      TableName: !Sub "${Prefix}-risk"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: pk, AttributeType: S}
+        - {AttributeName: sk, AttributeType: S}
+        - {AttributeName: gsi_open, AttributeType: S}
+        - {AttributeName: updated, AttributeType: S}
+      KeySchema:
+        - {AttributeName: pk, KeyType: HASH}
+        - {AttributeName: sk, KeyType: RANGE}
+      GlobalSecondaryIndexes:
+        - IndexName: open-index                       # sparse: only open episodes carry gsi_open
+          KeySchema:
+            - {AttributeName: gsi_open, KeyType: HASH}
+            - {AttributeName: updated, KeyType: RANGE}
+          Projection: {ProjectionType: ALL}
+      TimeToLiveSpecification: {AttributeName: ttl, Enabled: true}      # every row carries one: observations 8 days, state 15, episodes 90
+      SSESpecification: {SSEEnabled: true}
+  RiskDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Condition: RiskOn
+    Properties:
+      QueueName: !Sub "${Prefix}-risk-dlq"
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+  RiskQueue:
+    Type: AWS::SQS::Queue
+    Condition: RiskOn
+    Properties:
+      QueueName: !Sub "${Prefix}-risk"
+      VisibilityTimeout: 720                          # six times the function's timeout
+      MessageRetentionPeriod: 3600                    # a message older than an hour is no use to a burst scorer; the slow lane reads every log
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt RiskDeadLetterQueue.Arn
+        maxReceiveCount: 5
+  RiskQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Condition: RiskOn
+    Properties:
+      Queues: [!Ref RiskQueue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: LogBucketNotifications
+            Effect: Allow
+            Principal: {Service: s3.amazonaws.com}
+            Action: "sqs:SendMessage"
+            Resource: !GetAtt RiskQueue.Arn
+            Condition:
+              ArnEquals: {"aws:SourceArn": !Sub "arn:${AWS::Partition}:s3:::aws-waf-logs-${Prefix}-${AWS::AccountId}"}
+              StringEquals: {"aws:SourceAccount": !Ref "AWS::AccountId"}
+  RiskQueueAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: RiskOn
+    Properties:
+      AlarmName: !Sub "${Prefix}-risk-queue-age"
+      AlarmDescription: >-
+        The oldest message in the risk queue is more than 10 minutes old, so the risk scorer is behind (a flood, or a stopped function). The slow lane still reads every log.
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions: [{Name: QueueName, Value: !GetAtt RiskQueue.QueueName}]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 600
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
 
   PolicyParameter:
     Type: AWS::SSM::Parameter
@@ -910,6 +1006,7 @@ Resources:
   NaclLogs: {Type: AWS::Logs::LogGroup, Condition: HasNacl, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-nacl", RetentionInDays: 30}}
   LinkLogs: {Type: AWS::Logs::LogGroup, Condition: ApprovalLink, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-link", RetentionInDays: 30}}
   LinkMintLogs: {Type: AWS::Logs::LogGroup, Condition: ApprovalLink, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-link-mint", RetentionInDays: 30}}
+  RiskLogs: {Type: AWS::Logs::LogGroup, Condition: RiskOn, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-risk", RetentionInDays: 30}}
   FastLaneLogs: {Type: AWS::Logs::LogGroup, Condition: FastLaneOn, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-fast", RetentionInDays: 30}}
   ApproveLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-approve", RetentionInDays: 30}}
   SlackLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-slack", RetentionInDays: 30}}
@@ -1251,7 +1348,7 @@ Resources:
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              - {Sid: ReadFindingsAndCursor, Effect: Allow, Action: "s3:GetObject", Resource: [!Sub "${WorkBucket.Arn}/findings/*", !Sub "${WorkBucket.Arn}/cursor/*"]}
+              - {Sid: ReadFindingsAndCursor, Effect: Allow, Action: "s3:GetObject", Resource: [!Sub "${WorkBucket.Arn}/findings/*", !Sub "${WorkBucket.Arn}/cursor/*", !If [RiskOn, !Sub "${WorkBucket.Arn}/risk/events/*", !Ref "AWS::NoValue"]]}
               - {Sid: ListWork, Effect: Allow, Action: "s3:ListBucket", Resource: !GetAtt WorkBucket.Arn}
               - {Sid: WriteCursor, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/cursor/*"}
               - {Sid: WriteArchive, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${ArchiveBucket.Arn}/events/*"}
@@ -1491,6 +1588,42 @@ Resources:
               - {Sid: WriteRecordsAndFindings, Effect: Allow, Action: "s3:PutObject", Resource: [!Sub "${WorkBucket.Arn}/guardduty/*", !Sub "${WorkBucket.Arn}/findings/*"]}
               - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
               - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${GuardDutyLogs.Arn}:*"}
+
+  # ---- the risk scorer (optional, docs/risk-design.md section 10.4). It reads the log bucket (it parses raw log objects), the slow lane's summaries and findings, and the
+  # policy; it reads and writes ONLY the risk table; it writes findings and its own events and cursor; it wakes the normalise function. It can write no firewall object, call no
+  # model, write no parameter, touch no proposal ledger and read no secret. Observe only.
+  RiskRole:
+    Type: AWS::IAM::Role
+    Condition: RiskOn
+    Properties:
+      RoleName: !Sub "${Prefix}-risk"
+      AssumeRolePolicyDocument: {Version: "2012-10-17", Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}]}
+      Policies:
+        - PolicyName: risk
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Sid: OwnQueue, Effect: Allow, Action: ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility"], Resource: !GetAtt RiskQueue.Arn}
+              - {Sid: ReadLogObjects, Effect: Allow, Action: "s3:GetObject", Resource: !Sub "${LogBucket.Arn}/AWSLogs/*"}
+              - {Sid: ReadSlowLaneSummariesFindingsAndOwnFiles, Effect: Allow, Action: "s3:GetObject", Resource: [!Sub "${WorkBucket.Arn}/summaries/*", !Sub "${WorkBucket.Arn}/findings/*", !Sub "${WorkBucket.Arn}/risk/*"]}
+              - {Sid: ListWork, Effect: Allow, Action: "s3:ListBucket", Resource: !GetAtt WorkBucket.Arn}
+              - {Sid: WriteFindingsAndOwnFiles, Effect: Allow, Action: "s3:PutObject", Resource: [!Sub "${WorkBucket.Arn}/findings/*", !Sub "${WorkBucket.Arn}/risk/*"]}
+              - {Sid: OwnTable, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:UpdateItem"], Resource: [!GetAtt RiskTable.Arn, !Sub "${RiskTable.Arn}/index/open-index"]}
+              - {Sid: ReadPolicy, Effect: Allow, Action: "ssm:GetParameter", Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy"}
+              - {Sid: WakeNormalise, Effect: Allow, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-normalise"}
+              - Sid: NeverTheFirewallsOrTheModelOrTheParameters
+                Effect: Deny
+                Action:
+                  - "wafv2:*"
+                  - "network-firewall:*"
+                  - "ec2:*"
+                  - "iam:*"
+                  - "bedrock:*"
+                  - "ssm:PutParameter"
+                  - "secretsmanager:*"
+                Resource: "*"
+              - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
+              - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${RiskLogs.Arn}:*"}
 
   # ---- the fast lane (optional, design section 19). Least privilege: it reads the policy and the halt flag, the established list, the never-block set,
   # the block set and the enforce group; it can write ONE thing in WAF, the block set, and nothing else. No rule, no web ACL, no model.
@@ -1967,6 +2100,27 @@ Resources:
             Queue: !GetAtt GuardDutyQueue.Arn
             BatchSize: 10
 
+  RiskFunction:
+    Type: AWS::Serverless::Function
+    Condition: RiskOn
+    Properties:
+      FunctionName: !Sub "${Prefix}-risk"
+      Handler: reflex.handlers.risk_handler
+      Role: !GetAtt RiskRole.Arn
+      LoggingConfig: {LogGroup: !Ref RiskLogs}
+      Events:
+        Queue:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt RiskQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes: [ReportBatchItemFailures]
+        Timer:
+          Type: Schedule
+          Properties:
+            Schedule: "rate(5 minutes)"
+            Description: !Sub "${Prefix} risk_handler (the safety net: folds in the slow lane, rescoring, closing episodes)"
+
   FastLaneFunction:
     Type: AWS::Serverless::Function
     Condition: FastLaneOn
@@ -2156,6 +2310,22 @@ Resources:
       Namespace: AWS/Lambda
       MetricName: Errors
       Dimensions: [{Name: FunctionName, Value: !Ref BreakerFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  RiskErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: RiskOn
+    Properties:
+      AlarmName: !Sub "${Prefix}-risk-errors"
+      AlarmDescription: A risk scorer run failed. The slow lane is unaffected; the queue returns the message and the timer rescans.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref RiskFunction}]
       Statistic: Sum
       Period: 300
       EvaluationPeriods: 1
@@ -2392,6 +2562,22 @@ Resources:
       Namespace: AWS/SQS
       MetricName: ApproximateNumberOfMessagesVisible
       Dimensions: [{Name: QueueName, Value: !GetAtt WebhookDeadLetterQueue.QueueName}]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  RiskDeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: RiskOn
+    Properties:
+      AlarmName: !Sub "${Prefix}-risk-dead-letters"
+      AlarmDescription: A message could not be handled after its retries and was set aside in the dead-letter queue. A person should look at it.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{Name: QueueName, Value: !GetAtt RiskDeadLetterQueue.QueueName}]
       Statistic: Maximum
       Period: 300
       EvaluationPeriods: 1

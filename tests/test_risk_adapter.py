@@ -126,13 +126,13 @@ def O(rule, t, evidence="e", entity="addr:203.0.113.5"):
 
 
 def test_one_ordinary_observation_never_opens_an_episode_and_nothing_scores_nothing():
-    r = riskepisode.evaluate("addr:203.0.113.5", [O("probing", at(0))], at(1), SET)
+    r = riskepisode.evaluate_entity("addr:203.0.113.5", [O("probing", at(0))], at(1), SET)
     assert r["episode"] is None and r["events"] == []
-    assert riskepisode.evaluate("addr:203.0.113.5", [], at(1), SET)["episode"] is None
+    assert riskepisode.evaluate_entity("addr:203.0.113.5", [], at(1), SET)["episode"] is None
 
 
 def test_an_alone_signal_opens_an_episode_at_once_with_high_severity_and_a_receipt():
-    r = riskepisode.evaluate("addr:203.0.113.5", [O("decoy_hit", at(0), "/.env")], at(1), SET)
+    r = riskepisode.evaluate_entity("addr:203.0.113.5", [O("decoy_hit", at(0), "/.env")], at(1), SET)
     ep, (e,) = r["episode"], r["events"]
     assert ep["state"] == "open" and ep["severity"] == "high" and ep["alone"] and rc.check_episode(ep) == []
     assert e["activity"] == "open" and e["episode"] == ep["id"] and e["receipt"]["observations"][0]["rule"] == "decoy_hit" and e["calibrated"] is False
@@ -140,16 +140,16 @@ def test_an_alone_signal_opens_an_episode_at_once_with_high_severity_and_a_recei
 
 def test_two_weak_signals_cross_the_threshold_and_open_medium():
     obs = [O("probing", at(0), "a"), O("credential_stuffing", at(5), "b")]
-    r = riskepisode.evaluate("addr:203.0.113.5", obs, at(10), SET)
+    r = riskepisode.evaluate_entity("addr:203.0.113.5", obs, at(10), SET)
     assert r["episode"]["state"] == "open" and r["episode"]["severity"] == "medium" and r["fired"] == "10m"
     assert [e["activity"] for e in r["events"]] == ["open"]
 
 
 def test_a_high_score_escalates_in_the_same_evaluation_and_only_once():
     obs = [O("decoy_hit", at(0), "/.env"), O("probing", at(5), "a"), O("login_pressure", at(8), "/login")]
-    r = riskepisode.evaluate("addr:203.0.113.5", obs, at(10), SET)
+    r = riskepisode.evaluate_entity("addr:203.0.113.5", obs, at(10), SET)
     assert [e["activity"] for e in r["events"]] == ["open", "escalate"] and r["episode"]["state"] == "escalated" and r["episode"]["severity"] == "high"
-    again = riskepisode.evaluate("addr:203.0.113.5", obs, at(20), SET, episode=r["episode"])
+    again = riskepisode.evaluate_entity("addr:203.0.113.5", obs, at(20), SET, episode=r["episode"])
     assert again["events"] == [] and again["episode"]["state"] == "escalated"
 
 
@@ -157,31 +157,31 @@ def test_a_new_tactic_makes_one_update_and_at_most_one_in_fifteen_minutes():
     SET2 = riskdata.settings_of({"thresholds": {"open": 50, "escalate": 400}})     # high enough that nothing here escalates
     
     obs = [O("probing", at(0), "a"), O("credential_stuffing", at(5), "b")]
-    first = riskepisode.evaluate("addr:203.0.113.5", obs, at(10), SET2)
+    first = riskepisode.evaluate_entity("addr:203.0.113.5", obs, at(10), SET2)
     ep = first["episode"]
     more = obs + [O("first_outbound_ssh", at(30), "d")]                 # command and control, low confidence: not a stage
-    assert riskepisode.evaluate("addr:203.0.113.5", more, at(40), SET2, episode=ep)["events"] == []
+    assert riskepisode.evaluate_entity("addr:203.0.113.5", more, at(40), SET2, episode=ep)["events"] == []
     m = O("probing", at(30), "disc")
     m.update(tactic="discovery", tactic_conf="medium", technique="T1046", technique_conf="medium", points=10)
-    r = riskepisode.evaluate("addr:203.0.113.5", obs + [m], at(40), SET2, episode=ep)
+    r = riskepisode.evaluate_entity("addr:203.0.113.5", obs + [m], at(40), SET2, episode=ep)
     assert [e["activity"] for e in r["events"]] == ["update"] and r["episode"]["last_update_event"] == at(40)
     m2 = O("probing", at(50), "coll")
     m2.update(tactic="collection", tactic_conf="medium", technique=None, technique_conf=None, points=10)
-    r2 = riskepisode.evaluate("addr:203.0.113.5", obs + [m, m2], at(60), SET2, episode=r["episode"])
+    r2 = riskepisode.evaluate_entity("addr:203.0.113.5", obs + [m, m2], at(60), SET2, episode=r["episode"])
     assert r2["events"] == []                                           # inside 15 minutes: no second update
-    r3 = riskepisode.evaluate("addr:203.0.113.5", obs + [m, m2], at(40 + 15 * 60 + 1), SET2, episode=r["episode"])
+    r3 = riskepisode.evaluate_entity("addr:203.0.113.5", obs + [m, m2], at(40 + 15 * 60 + 1), SET2, episode=r["episode"])
     assert [e["activity"] for e in r3["events"]] == ["update"]
 
 
 def test_an_episode_closes_after_24_quiet_hours_and_a_new_signal_opens_a_new_one():
     obs = [O("probing", at(0), "a"), O("credential_stuffing", at(5), "b")]
-    ep = riskepisode.evaluate("addr:203.0.113.5", obs, at(10), SET)["episode"]
+    ep = riskepisode.evaluate_entity("addr:203.0.113.5", obs, at(10), SET)["episode"]
     quiet = at(8 * 86400)                                               # everything has aged out of every window
-    q1 = riskepisode.evaluate("addr:203.0.113.5", obs, quiet, SET, episode=ep)
+    q1 = riskepisode.evaluate_entity("addr:203.0.113.5", obs, quiet, SET, episode=ep)
     assert q1["events"] == [] and q1["episode"]["quiet_since"] == quiet
-    q2 = riskepisode.evaluate("addr:203.0.113.5", obs, at(8 * 86400 + 86400), SET, episode=q1["episode"])
+    q2 = riskepisode.evaluate_entity("addr:203.0.113.5", obs, at(8 * 86400 + 86400), SET, episode=q1["episode"])
     assert [e["activity"] for e in q2["events"]] == ["close"] and q2["episode"]["state"] == "closed" and q2["episode"]["severity"] == "info"
-    fresh = riskepisode.evaluate("addr:203.0.113.5", [O("decoy_hit", at(9 * 86400), "/.env")], at(9 * 86400 + 1), SET)
+    fresh = riskepisode.evaluate_entity("addr:203.0.113.5", [O("decoy_hit", at(9 * 86400), "/.env")], at(9 * 86400 + 1), SET)
     assert fresh["episode"]["id"] != ep["id"]
 
 
@@ -194,7 +194,7 @@ def test_flood_order_keeps_the_highest_scores_within_both_limits():
 
 
 def test_the_state_row_keeps_fifteen_days_of_daily_peaks():
-    r = riskepisode.evaluate("addr:203.0.113.5", [O("probing", at(0))], at(1), SET)
+    r = riskepisode.evaluate_entity("addr:203.0.113.5", [O("probing", at(0))], at(1), SET)
     s = riskepisode.state_row("addr:203.0.113.5", r["results"], r["scores"], None, None, at(1))
     assert rc.check_state(s) == [] and s["peaks"]["2026-12-12"]["10m"] == 25
     s2 = riskepisode.state_row("addr:203.0.113.5", r["results"], {"10m": 5, "1h": 5, "24h": 5, "7d": 5}, None, s, at(2))
@@ -206,7 +206,7 @@ def test_the_state_row_keeps_fifteen_days_of_daily_peaks():
 # ---- the outbound event ----------------------------------------------------------------------------------------------------
 def test_the_episode_event_is_an_ocsf_detection_finding_with_attacks_and_a_receipt():
     obs = [O("decoy_hit", at(0), "/.env"), O("probing", at(5), "a"), O("login_pressure", at(8), "/login")]
-    r = riskepisode.evaluate("addr:203.0.113.5", obs, at(10), SET)
+    r = riskepisode.evaluate_entity("addr:203.0.113.5", obs, at(10), SET)
     o, e = r["events"]
     e1 = ev.finding_risk(o, "111122223333", "us-east-1")
     assert e1["class_uid"] == 2004 and e1["activity_name"] == "Create" and e1["type_uid"] == 200401 and e1["status"] == "New"
@@ -224,7 +224,7 @@ def test_the_episode_event_is_an_ocsf_detection_finding_with_attacks_and_a_recei
 
 
 def test_hostile_text_in_a_stored_event_is_cleaned_when_it_leaves():
-    r = riskepisode.evaluate("addr:203.0.113.5", [O("decoy_hit", at(0), "/.env")], at(1), SET)
+    r = riskepisode.evaluate_entity("addr:203.0.113.5", [O("decoy_hit", at(0), "/.env")], at(1), SET)
     rec = r["events"][0]
     rec["entity"] = "addr:203.0.113.5\x00\x1b[31m <script>"
     rec["receipt"]["observations"][0]["evidence"] = "see https://evil.example/x \x00 [click](http://x)" + "z" * 500
@@ -239,6 +239,6 @@ def test_hostile_text_in_a_stored_event_is_cleaned_when_it_leaves():
 def test_a_late_episode_says_so():
     o = O("decoy_hit", at(0), "/.env")
     o["seen"] = at(1500)                                               # first written 25 minutes after the request
-    r = riskepisode.evaluate("addr:203.0.113.5", [o], at(1500), SET)
+    r = riskepisode.evaluate_entity("addr:203.0.113.5", [o], at(1500), SET)
     assert r["events"][0]["late_minutes"] == 25
     assert "Seen late by 25 minutes" in ev.finding_risk(r["events"][0], "111122223333", "us-east-1")["message"]
