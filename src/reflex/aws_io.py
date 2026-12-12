@@ -1,0 +1,177 @@
+"""The one file that calls AWS. Everything else is plain Python that runs anywhere.
+Tests run this file against moto (an in-memory imitation); nothing here is ever run
+against a real account by the test suite."""
+import gzip
+import json
+from datetime import datetime, timezone
+from decimal import Decimal
+
+import boto3
+from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
+from botocore.exceptions import ClientError
+
+_SER, _DE = TypeSerializer(), TypeDeserializer()
+
+
+def _to_ddb(v):
+    if isinstance(v, float):
+        return Decimal(str(v))
+    if isinstance(v, dict):
+        return {k: _to_ddb(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_to_ddb(x) for x in v]
+    return v
+
+
+def _from_ddb(v):
+    if isinstance(v, Decimal):
+        return int(v) if v == v.to_integral_value() else float(v)
+    if isinstance(v, dict):
+        return {k: _from_ddb(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_from_ddb(x) for x in v]
+    return v
+
+
+def item_to_ddb(item):
+    return {k: _SER.serialize(_to_ddb(v)) for k, v in item.items()}
+
+
+def item_from_ddb(item):
+    return {k: _from_ddb(_DE.deserialize(v)) for k, v in item.items()}
+
+
+def parse_waf_arn(arn):
+    """arn:aws:wafv2:<region>:<acct>:<regional|global>/<type>/<name>/<id> -> parts."""
+    res = arn.split(":", 5)[5]
+    scope, typ, name, _id = res.split("/")
+    return {"scope": "CLOUDFRONT" if scope == "global" else "REGIONAL", "type": typ, "name": name, "id": _id}
+
+
+class LockTokenMismatch(Exception):
+    """The resource changed since it was read (someone edited it by hand)."""
+
+
+class Aws:
+    def __init__(self, region=None, session=None):
+        self._s = session or boto3.session.Session(region_name=region)
+        self._c = {}
+
+    def c(self, name):
+        if name not in self._c:
+            self._c[name] = self._s.client(name)
+        return self._c[name]
+
+    @property
+    def region(self):
+        return self._s.region_name
+
+    # ---- WAF (read and update only the ARNs the caller names) -------------
+    def get_rule_group(self, arn):
+        r = self.c("wafv2").get_rule_group(ARN=arn)
+        return r["RuleGroup"], r["LockToken"]
+
+    def update_rule_group(self, arn, group, rules, lock_token):
+        p = parse_waf_arn(arn)
+        try:
+            self.c("wafv2").update_rule_group(
+                Name=p["name"], Scope=p["scope"], Id=p["id"], Rules=rules,
+                VisibilityConfig=group["VisibilityConfig"], LockToken=lock_token)
+        except ClientError as e:
+            if e.response["Error"]["Code"] == "WAFOptimisticLockException":
+                raise LockTokenMismatch(arn) from e
+            raise
+
+    def get_ip_set(self, arn):
+        p = parse_waf_arn(arn)
+        r = self.c("wafv2").get_ip_set(Name=p["name"], Scope=p["scope"], Id=p["id"])
+        return r["IPSet"], r["LockToken"]
+
+    def update_ip_set(self, arn, addresses, lock_token):
+        p = parse_waf_arn(arn)
+        try:
+            self.c("wafv2").update_ip_set(Name=p["name"], Scope=p["scope"], Id=p["id"],
+                                          Addresses=addresses, LockToken=lock_token)
+        except ClientError as e:
+            if e.response["Error"]["Code"] == "WAFOptimisticLockException":
+                raise LockTokenMismatch(arn) from e
+            raise
+
+    def check_capacity(self, scope, rules):
+        return self.c("wafv2").check_capacity(Scope=scope, Rules=rules)["Capacity"]
+
+    # ---- S3 ---------------------------------------------------------------
+    def put_object(self, bucket, key, body, content_type="application/json"):
+        if isinstance(body, str):
+            body = body.encode()
+        self.c("s3").put_object(Bucket=bucket, Key=key, Body=body, ContentType=content_type)
+
+    def get_text(self, bucket, key):
+        data = self.c("s3").get_object(Bucket=bucket, Key=key)["Body"].read()
+        if data[:2] == b"\x1f\x8b":
+            data = gzip.decompress(data)
+        return data.decode("utf-8", errors="replace")
+
+    def get_json(self, bucket, key):
+        return json.loads(self.get_text(bucket, key))
+
+    def list_keys(self, bucket, prefix, since=None, limit=500):
+        """Keys under prefix modified at or after `since` (a datetime), oldest first, capped."""
+        out = []
+        pager = self.c("s3").get_paginator("list_objects_v2")
+        for page in pager.paginate(Bucket=bucket, Prefix=prefix):
+            for o in page.get("Contents", []):
+                if since is None or o["LastModified"] >= since:
+                    out.append((o["LastModified"], o["Key"], o["Size"]))
+        out.sort()
+        return [(k, s) for _, k, s in out[-limit:]]
+
+    # ---- DynamoDB: the ledger and the first-seen table ----------------------
+    def put_item(self, table, item, if_absent=False):
+        """Returns True if written, False if the condition failed."""
+        kw = {"ConditionExpression": "attribute_not_exists(pk)"} if if_absent else {}
+        try:
+            self.c("dynamodb").put_item(TableName=table, Item=item_to_ddb(item), **kw)
+            return True
+        except ClientError as e:
+            if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                return False
+            raise
+
+    def get_item(self, table, pk, sk):
+        r = self.c("dynamodb").get_item(TableName=table, Key=item_to_ddb({"pk": pk, "sk": sk}))
+        return item_from_ddb(r["Item"]) if "Item" in r else None
+
+    def query_pk(self, table, pk):
+        r = self.c("dynamodb").query(TableName=table, KeyConditionExpression="pk = :p",
+                                     ExpressionAttributeValues=item_to_ddb({":p": pk}))
+        return [item_from_ddb(i) for i in r["Items"]]
+
+    def query_state(self, table, state, limit=100):
+        r = self.c("dynamodb").query(
+            TableName=table, IndexName="state-index", KeyConditionExpression="#s = :s",
+            ExpressionAttributeNames={"#s": "state"}, ExpressionAttributeValues=item_to_ddb({":s": state}),
+            Limit=limit)
+        return [item_from_ddb(i) for i in r["Items"]]
+
+    def touch_first_seen(self, table, pk, sk, now_iso, ttl):
+        self.c("dynamodb").update_item(
+            TableName=table, Key=item_to_ddb({"pk": pk, "sk": sk}),
+            UpdateExpression="SET last_seen = :n, #c = #c + :one, ttl = :t",
+            ExpressionAttributeNames={"#c": "count"},
+            ExpressionAttributeValues=item_to_ddb({":n": now_iso, ":one": 1, ":t": ttl}))
+
+    # ---- Parameter Store, Secrets Manager, SNS -------------------------------
+    def get_parameter(self, name):
+        return self.c("ssm").get_parameter(Name=name)["Parameter"]["Value"]
+
+    def get_secret(self, arn):
+        return self.c("secretsmanager").get_secret_value(SecretId=arn)["SecretString"]
+
+    def publish(self, topic_arn, message, attributes=None):
+        self.c("sns").publish(TopicArn=topic_arn, Message=message,
+                              MessageAttributes=attributes or {})
+
+
+def now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

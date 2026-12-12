@@ -1,0 +1,41 @@
+import os
+from dataclasses import dataclass
+
+from .names import Names
+
+
+@dataclass(frozen=True)
+class Config:
+    names: Names
+    log_bucket: str = ""
+    work_bucket: str = ""
+    snapshot_bucket: str = ""
+    archive_bucket: str = ""
+    ledger_table: str = ""
+    first_seen_table: str = ""
+    policy_param: str = ""
+    shadow_group_arn: str = ""
+    watch_set_arn: str = ""
+    never_block_arn: str = ""
+    topic_arn: str = ""
+    webhook_secret_arn: str = ""
+    shadow_capacity: int = 100
+    window_minutes: int = 15
+    lookback_hours: int = 96
+    max_log_objects: int = 200
+
+
+def from_env(env=None):
+    e = os.environ if env is None else env
+    names = Names(prefix=e.get("PREFIX", "example-fw"), region=e.get("AWS_REGION", "us-east-1"),
+                  account=e.get("ACCOUNT_ID", "111122223333"), scope=e.get("WAF_SCOPE", "REGIONAL"))
+    g = e.get
+    return Config(
+        names=names, log_bucket=g("LOG_BUCKET", ""), work_bucket=g("WORK_BUCKET", ""),
+        snapshot_bucket=g("SNAPSHOT_BUCKET", ""), archive_bucket=g("ARCHIVE_BUCKET", ""),
+        ledger_table=g("LEDGER_TABLE", ""), first_seen_table=g("FIRST_SEEN_TABLE", ""),
+        policy_param=g("POLICY_PARAM", ""), shadow_group_arn=g("SHADOW_GROUP_ARN", ""),
+        watch_set_arn=g("WATCH_SET_ARN", ""), never_block_arn=g("NEVER_BLOCK_ARN", ""),
+        topic_arn=g("TOPIC_ARN", ""), webhook_secret_arn=g("WEBHOOK_SECRET_ARN", ""),
+        shadow_capacity=int(g("SHADOW_CAPACITY", "100")), window_minutes=int(g("WINDOW_MINUTES", "15")),
+        lookback_hours=int(g("LOOKBACK_HOURS", "96")), max_log_objects=int(g("MAX_LOG_OBJECTS", "200")))
