@@ -53,6 +53,35 @@ Parameters:
     Type: String
     Default: ""
     Description: 'Optional. ARN of a Secrets Manager secret holding {"url": "https://...", "secret": "..."}. Empty means no webhook.'
+  AlertEmail:
+    Type: String
+    Default: ""
+    AllowedPattern: "^([^@\\s]+@[^@\\s]+\\.[^@\\s]+)?$"
+    Description: Optional. An email address for alerts (High and above, every approval request, every kill-switch event). AWS sends a confirmation link once.
+  SlackSecretArn:
+    Type: String
+    Default: ""
+    Description: 'Optional. ARN of a Secrets Manager secret holding {"url": "https://..."}, a Slack incoming-webhook URL (treat the URL like a secret key). Empty means no Slack.'
+  TeamsSecretArn:
+    Type: String
+    Default: ""
+    Description: 'Optional. ARN of a Secrets Manager secret holding {"url": "https://..."}, a Teams incoming-webhook URL. Empty means no Teams.'
+  AlarmWebAclName:
+    Type: String
+    Default: ""
+    Description: >-
+      Optional. The name of the web ACL your enforce-group reference lives in, for the blocked-requests alarm that pulls the kill
+      switch. Empty means no alarm, unless CreateTestWebAcl is true (then the test ACL is used).
+  EnforceRuleMetricName:
+    Type: String
+    Default: reflex-enforce-group
+    AllowedPattern: "^[A-Za-z0-9_-]{1,128}$"
+    Description: The metric name of the rule in your web ACL that refers to the enforce group (the install page says to use the default).
+  BlockAlarmThreshold:
+    Type: Number
+    Default: 500
+    MinValue: 1
+    Description: The kill switch is pulled if the enforce group blocks more than this many requests in 5 minutes (the alarm path).
   RetentionDays:
     Type: Number
     Default: 90
@@ -68,6 +97,11 @@ Conditions:
   CreateTestAcl: !Equals [!Ref CreateTestWebAcl, "true"]
   HasVpc: !Not [!Equals [!Ref TestVpcId, ""]]
   HasWebhook: !Not [!Equals [!Ref WebhookSecretArn, ""]]
+  HasEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+  HasSlack: !Not [!Equals [!Ref SlackSecretArn, ""]]
+  HasTeams: !Not [!Equals [!Ref TeamsSecretArn, ""]]
+  HasAlarmName: !Not [!Equals [!Ref AlarmWebAclName, ""]]
+  HasAlarmAcl: !Or [!Condition CreateTestAcl, !Condition HasAlarmName]
 
 Globals:
   Function:
@@ -92,6 +126,7 @@ Globals:
         WATCH_SET_ARN: !GetAtt WatchIpSet.Arn
         NEVER_BLOCK_ARN: !GetAtt NeverBlockIpSet.Arn
         TOPIC_ARN: !Ref EventsTopic
+        ALERT_TOPIC_ARN: !Ref AlertsTopic
         SHADOW_CAPACITY: !Ref ShadowCapacity
         MODEL_ID: !Ref ModelId
         ENFORCE_GROUP_ARN: !GetAtt EnforceRuleGroup.Arn
@@ -391,6 +426,160 @@ Resources:
       Protocol: sqs
       Endpoint: !GetAtt WebhookQueue.Arn
 
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${Prefix}-alerts"
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasEmail
+    Properties:
+      TopicArn: !Ref AlertsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+  AlertsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlertsTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: OwnAccountAlarmsMayPublish
+            Effect: Allow
+            Principal: {Service: cloudwatch.amazonaws.com}
+            Action: "sns:Publish"
+            Resource: !Ref AlertsTopic
+            Condition: {StringEquals: {"aws:SourceAccount": !Ref AWS::AccountId}}
+  SlackDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Condition: HasSlack
+    Properties:
+      QueueName: !Sub "${Prefix}-slack-dlq"
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+  SlackQueue:
+    Type: AWS::SQS::Queue
+    Condition: HasSlack
+    Properties:
+      QueueName: !Sub "${Prefix}-slack"
+      VisibilityTimeout: 180
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt SlackDeadLetterQueue.Arn
+        maxReceiveCount: 5
+  SlackQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Condition: HasSlack
+    Properties:
+      Queues: [!Ref SlackQueue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: sns.amazonaws.com}
+            Action: "sqs:SendMessage"
+            Resource: !GetAtt SlackQueue.Arn
+            Condition: {ArnEquals: {"aws:SourceArn": !Ref EventsTopic}}
+  SlackSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasSlack
+    Properties:
+      TopicArn: !Ref EventsTopic
+      Protocol: sqs
+      Endpoint: !GetAtt SlackQueue.Arn
+      FilterPolicy: {alert: ["yes"]}
+  TeamsDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Condition: HasTeams
+    Properties:
+      QueueName: !Sub "${Prefix}-teams-dlq"
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+  TeamsQueue:
+    Type: AWS::SQS::Queue
+    Condition: HasTeams
+    Properties:
+      QueueName: !Sub "${Prefix}-teams"
+      VisibilityTimeout: 180
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt TeamsDeadLetterQueue.Arn
+        maxReceiveCount: 5
+  TeamsQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Condition: HasTeams
+    Properties:
+      Queues: [!Ref TeamsQueue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: sns.amazonaws.com}
+            Action: "sqs:SendMessage"
+            Resource: !GetAtt TeamsQueue.Arn
+            Condition: {ArnEquals: {"aws:SourceArn": !Ref EventsTopic}}
+  TeamsSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasTeams
+    Properties:
+      TopicArn: !Ref EventsTopic
+      Protocol: sqs
+      Endpoint: !GetAtt TeamsQueue.Arn
+      FilterPolicy: {alert: ["yes"]}
+
+  # ---------------------------------------------------- the alarm path to the kill switch
+  KillAlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${Prefix}-kill-alarm"
+  KillAlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref KillAlarmTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: OwnAccountAlarmsMayPublish
+            Effect: Allow
+            Principal: {Service: cloudwatch.amazonaws.com}
+            Action: "sns:Publish"
+            Resource: !Ref KillAlarmTopic
+            Condition: {StringEquals: {"aws:SourceAccount": !Ref AWS::AccountId}}
+  KillAlarmSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref KillAlarmTopic
+      Protocol: lambda
+      Endpoint: !GetAtt KillFunction.Arn
+  KillFunctionAlarmPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: "lambda:InvokeFunction"
+      FunctionName: !Ref KillFunction
+      Principal: sns.amazonaws.com
+      SourceArn: !Ref KillAlarmTopic
+  BlockedRequestsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasAlarmAcl
+    Properties:
+      AlarmName: !Sub "${Prefix}-blocked-requests"
+      AlarmDescription: >-
+        The enforce group blocked more requests in 5 minutes than the threshold. Pulls the kill switch. The metric dimensions
+        are as I know them for WAF (check against a real account).
+      Namespace: AWS/WAFV2
+      MetricName: BlockedRequests
+      Dimensions:
+        - {Name: WebACL, Value: !If [HasAlarmName, !Ref AlarmWebAclName, !Sub "${Prefix}-test"]}
+        - {Name: Rule, Value: !Ref EnforceRuleMetricName}
+        - {Name: Region, Value: !Ref "AWS::Region"}
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref BlockAlarmThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref KillAlarmTopic]
+
   # ------------------------------------------------------------------- log groups
   SummariseLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-summarise", RetentionInDays: 30}}
   FirstSeenLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-first-seen", RetentionInDays: 30}}
@@ -403,6 +592,9 @@ Resources:
   BreakerLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-breaker", RetentionInDays: 30}}
   CheckLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-check", RetentionInDays: 30}}
   DeliverLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-deliver", RetentionInDays: 30}}
+  ApproveLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-approve", RetentionInDays: 30}}
+  SlackLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-slack", RetentionInDays: 30}}
+  TeamsLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${Prefix}-teams", RetentionInDays: 30}}
 
   # ------------------------------------------------------------------------ roles
   SummariseRole:
@@ -419,6 +611,7 @@ Resources:
               - {Sid: ListLogs, Effect: Allow, Action: "s3:ListBucket", Resource: !GetAtt LogBucket.Arn}
               - {Sid: WriteSummaries, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/summaries/*"}
               - {Sid: ReadPolicy, Effect: Allow, Action: "ssm:GetParameter", Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy"}
+              - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
               - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${SummariseLogs.Arn}:*"}
 
   FirstSeenRole:
@@ -436,6 +629,7 @@ Resources:
               - {Sid: WriteFindings, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/findings/*"}
               - {Sid: FirstSeenTable, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem"], Resource: !GetAtt FirstSeenTable.Arn}
               - {Sid: ReadPolicy, Effect: Allow, Action: "ssm:GetParameter", Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy"}
+              - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
               - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${FirstSeenLogs.Arn}:*"}
 
   ProposeRole:
@@ -454,6 +648,7 @@ Resources:
               - {Sid: WriteModelAlerts, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/findings/*"}
               - {Sid: CallTheOneNamedModel, Effect: Allow, Action: "bedrock:InvokeModel", Resource: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${ModelId}"}
               - {Sid: ReadPolicy, Effect: Allow, Action: "ssm:GetParameter", Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy"}
+              - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
               - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${ProposeLogs.Arn}:*"}
 
   ValidateRole:
@@ -470,6 +665,7 @@ Resources:
               - {Sid: LedgerReadWrite, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query"], Resource: [!GetAtt LedgerTable.Arn, !Sub "${LedgerTable.Arn}/index/state-index"]}
               - {Sid: ReadNeverBlock, Effect: Allow, Action: "wafv2:GetIPSet", Resource: !GetAtt NeverBlockIpSet.Arn}
               - {Sid: ReadPolicy, Effect: Allow, Action: "ssm:GetParameter", Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy"}
+              - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
               - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${ValidateLogs.Arn}:*"}
 
   ScoreRole:
@@ -486,6 +682,7 @@ Resources:
               - {Sid: ListLogs, Effect: Allow, Action: "s3:ListBucket", Resource: !GetAtt LogBucket.Arn}
               - {Sid: LedgerReadWrite, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query"], Resource: [!GetAtt LedgerTable.Arn, !Sub "${LedgerTable.Arn}/index/state-index"]}
               - {Sid: ReadPolicy, Effect: Allow, Action: "ssm:GetParameter", Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy"}
+              - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
               - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${ScoreLogs.Arn}:*"}
 
   ApplyRole:
@@ -549,6 +746,7 @@ Resources:
               - {Sid: WriteAlertsAndLastWrite, Effect: Allow, Action: "s3:PutObject", Resource: [!Sub "${WorkBucket.Arn}/findings/*", !Sub "${WorkBucket.Arn}/lastwrite/*"]}
               - {Sid: ReadPolicyAndHaltFlag, Effect: Allow, Action: "ssm:GetParameter", Resource: [!Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy", !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/halt"]}
               - {Sid: LedgerReadWrite, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query"], Resource: [!GetAtt LedgerTable.Arn, !Sub "${LedgerTable.Arn}/index/state-index"]}
+              - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
               - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${ApplyLogs.Arn}:*"}
 
   KillRole:
@@ -602,6 +800,7 @@ Resources:
                   - "bedrock:*"
                 Resource: "*"
               - {Sid: NeverThePolicy, Effect: Deny, Action: "ssm:PutParameter", Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy"}
+              - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
               - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${KillLogs.Arn}:*"}
 
   BreakerRole:
@@ -619,6 +818,7 @@ Resources:
               - {Sid: WriteAlerts, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/findings/*"}
               - {Sid: ReadPolicy, Effect: Allow, Action: "ssm:GetParameter", Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy"}
               - {Sid: PullTheKillSwitchOnly, Effect: Allow, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-kill"}
+              - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
               - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${BreakerLogs.Arn}:*"}
 
   CheckRole:
@@ -649,6 +849,7 @@ Resources:
               - {Sid: WriteAlerts, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/findings/*"}
               - {Sid: DriftMarker, Effect: Allow, Action: "dynamodb:PutItem", Resource: !GetAtt LedgerTable.Arn}
               - {Sid: ReadPolicy, Effect: Allow, Action: "ssm:GetParameter", Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy"}
+              - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
               - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${CheckLogs.Arn}:*"}
 
   NormaliseRole:
@@ -666,7 +867,9 @@ Resources:
               - {Sid: WriteCursor, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${WorkBucket.Arn}/cursor/*"}
               - {Sid: WriteArchive, Effect: Allow, Action: "s3:PutObject", Resource: !Sub "${ArchiveBucket.Arn}/events/*"}
               - {Sid: ReadLedger, Effect: Allow, Action: "dynamodb:Query", Resource: !Sub "${LedgerTable.Arn}/index/state-index"}
-              - {Sid: FanOut, Effect: Allow, Action: "sns:Publish", Resource: !Ref EventsTopic}
+              - {Sid: FanOut, Effect: Allow, Action: "sns:Publish", Resource: [!Ref EventsTopic, !Ref AlertsTopic]}
+              - {Sid: ReadPolicy, Effect: Allow, Action: "ssm:GetParameter", Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/policy"}
+              - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
               - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${NormaliseLogs.Arn}:*"}
 
   DeliverRole:
@@ -682,7 +885,70 @@ Resources:
             Statement:
               - {Sid: OwnQueue, Effect: Allow, Action: ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility"], Resource: !GetAtt WebhookQueue.Arn}
               - {Sid: OwnSecret, Effect: Allow, Action: "secretsmanager:GetSecretValue", Resource: !Ref WebhookSecretArn}
+              - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
               - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${DeliverLogs.Arn}:*"}
+
+  ApproveRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Prefix}-approve"
+      AssumeRolePolicyDocument: {Version: "2012-10-17", Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}]}
+      Policies:
+        - PolicyName: approve
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Sid: LedgerReadWrite, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query"], Resource: [!GetAtt LedgerTable.Arn, !Sub "${LedgerTable.Arn}/index/state-index"]}
+              - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
+              - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${ApproveLogs.Arn}:*"}
+
+  # The role for PEOPLE (design section 8, "approver"): it may invoke the approve and kill functions and read the
+  # ledger, and nothing else. Any IAM identity in this account that you allow to assume it can approve; AWS
+  # checks who they are and CloudTrail records it. No product role may invoke the approve function.
+  ApproverRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Prefix}-approver"
+      AssumeRolePolicyDocument: {Version: "2012-10-17", Statement: [{Effect: Allow, Principal: {AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"}, Action: "sts:AssumeRole"}]}
+      Policies:
+        - PolicyName: approver
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Sid: InvokeApproveAndKillOnly, Effect: Allow, Action: "lambda:InvokeFunction", Resource: [!Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve", !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-kill"]}
+              - {Sid: ReadTheLedger, Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:Query"], Resource: [!GetAtt LedgerTable.Arn, !Sub "${LedgerTable.Arn}/index/state-index"]}
+
+  SlackRole:
+    Type: AWS::IAM::Role
+    Condition: HasSlack
+    Properties:
+      RoleName: !Sub "${Prefix}-slack"
+      AssumeRolePolicyDocument: {Version: "2012-10-17", Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}]}
+      Policies:
+        - PolicyName: slack
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Sid: OwnQueue, Effect: Allow, Action: ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility"], Resource: !GetAtt SlackQueue.Arn}
+              - {Sid: OwnSecret, Effect: Allow, Action: "secretsmanager:GetSecretValue", Resource: !Ref SlackSecretArn}
+              - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
+              - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${SlackLogs.Arn}:*"}
+
+  TeamsRole:
+    Type: AWS::IAM::Role
+    Condition: HasTeams
+    Properties:
+      RoleName: !Sub "${Prefix}-teams"
+      AssumeRolePolicyDocument: {Version: "2012-10-17", Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}]}
+      Policies:
+        - PolicyName: teams
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Sid: OwnQueue, Effect: Allow, Action: ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility"], Resource: !GetAtt TeamsQueue.Arn}
+              - {Sid: OwnSecret, Effect: Allow, Action: "secretsmanager:GetSecretValue", Resource: !Ref TeamsSecretArn}
+              - {Sid: NeverInvokeApprove, Effect: Deny, Action: "lambda:InvokeFunction", Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-approve"}
+              - {Sid: OwnLogs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${TeamsLogs.Arn}:*"}
 
   SummariseFunction:
     Type: AWS::Serverless::Function
@@ -841,7 +1107,58 @@ Resources:
             BatchSize: 10
             FunctionResponseTypes: [ReportBatchItemFailures]
 
+  ApproveFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${Prefix}-approve"
+      Handler: reflex.handlers.approve_handler
+      Role: !GetAtt ApproveRole.Arn
+      Timeout: 30
+      LoggingConfig: {LogGroup: !Ref ApproveLogs}
+      # no Events and no function URL: only an authenticated AWS call (the approver role) can invoke it
+
+  SlackFunction:
+    Type: AWS::Serverless::Function
+    Condition: HasSlack
+    Properties:
+      FunctionName: !Sub "${Prefix}-slack"
+      Handler: reflex.handlers.slack_handler
+      Role: !GetAtt SlackRole.Arn
+      LoggingConfig: {LogGroup: !Ref SlackLogs}
+      Environment:
+        Variables:
+          SLACK_SECRET_ARN: !Ref SlackSecretArn
+      Events:
+        Queue:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt SlackQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes: [ReportBatchItemFailures]
+
+  TeamsFunction:
+    Type: AWS::Serverless::Function
+    Condition: HasTeams
+    Properties:
+      FunctionName: !Sub "${Prefix}-teams"
+      Handler: reflex.handlers.teams_handler
+      Role: !GetAtt TeamsRole.Arn
+      LoggingConfig: {LogGroup: !Ref TeamsLogs}
+      Environment:
+        Variables:
+          TEAMS_SECRET_ARN: !Ref TeamsSecretArn
+      Events:
+        Queue:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt TeamsQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes: [ReportBatchItemFailures]
+
 Outputs:
+  ApproverRoleArn:
+    Value: !GetAtt ApproverRole.Arn
+    Description: People assume this role to approve or refuse a waiting proposal (aws lambda invoke on the approve function) or to pull the kill switch.
   EnforceRuleGroupArn:
     Value: !GetAtt EnforceRuleGroup.Arn
     Description: Add this to your web ACL by hand, WITHOUT the override to Count, only when you set the policy mode to enforce (the agent never has that permission). It starts empty.

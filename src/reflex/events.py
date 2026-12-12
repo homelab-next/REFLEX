@@ -15,6 +15,7 @@ HEURISTIC_SEVERITY = {"decoy_hit": "medium", "probing": "medium", "loud_address"
                       "path_mutation": "medium", "rotating_actor": "medium"}
 STATE_ACTIVITY = {"shadow": (1, "Create"), "scored": (3, "Update"), "discarded": (4, "Delete"),
                   "promoted": (3, "Update"), "expired": (4, "Delete"), "rolled_back": (3, "Update"), "waiting": (3, "Update"),
+                  "approved": (3, "Update"), "refused": (3, "Update"),
                   "validated": (3, "Update"), "rejected": (99, "Other"),
                   "drift_stopped": (99, "Other"), "apply_failed": (99, "Other")}
 
@@ -36,6 +37,9 @@ def render_rule(p, enforced=False):
                 "(blocks them; excludes the never-block set)")
     if enforced and p["kind"] == "watch_address":
         return f'BLOCK requests from {clean_text(f["address"], 50)} (excludes the never-block set)'
+    if enforced and p["kind"] == "rate_limit":
+        return (f'BLOCK clients that send more than {int(f["limit"])} requests per {int(f["window_s"])} s to paths starting with '
+                f'"{clean_text(f["path_prefix"], 200)}", counted by {clean_text(f["count_by"], 20)} (excludes the never-block set)')
     if p["kind"] == "decoy_path":
         return f'COUNT requests whose URI path is exactly "{clean_text(f["path"], 200)}" (never blocks; excludes the never-block set)'
     if p["kind"] == "watch_address":
@@ -45,6 +49,11 @@ def render_rule(p, enforced=False):
                 f'"{clean_text(f["path_prefix"], 200)}", counted by {clean_text(f["count_by"], 20)} '
                 "(never blocks; excludes the never-block set)")
     return f'{clean_text(p["kind"], 40)} (not buildable)'
+
+
+def _chash(p):
+    from .rulebuilder import digest      # the hash a person quotes back to approve exactly this proposal
+    return digest(p)
 
 
 def _reason_by(p):
@@ -83,7 +92,7 @@ def entity_from_ledger_row(row, account, region):
     """row: a STATE ledger row that carries the proposal."""
     p = row.get("proposal")
     act = STATE_ACTIVITY.get(row["state"], (99, "Other"))
-    sev = ("high" if row["state"] in ("drift_stopped", "promoted") else
+    sev = ("high" if row["state"] in ("drift_stopped", "promoted", "waiting") else
            ("info" if row["state"] in ("shadow", "scored", "validated") else "low"))
     uid = stable_id("entity", row["pk"], row["state"], row.get("hash_after", ""), row["updated"])
     e = _base("entity_management", row["updated"], sev, row.get("detail", row["state"]), uid, account, region, act)
@@ -92,6 +101,8 @@ def entity_from_ledger_row(row, account, region):
          "actor": row["actor"]["name"]}
     if p:
         u.update({"rule_text": render_rule(p, row["state"] == "promoted"), "reason": clean_reason(p["reason"]), "reason_by": _reason_by(p)})
+        if row["state"] == "waiting":
+            u["content_hash"] = _chash(p)
         e["entity"] = {"name": clean_text(p["id"], 64), "type": "waf_shadow_rule"}
     else:
         e["entity"] = {"name": clean_text(row["pk"], 64), "type": "waf_shadow_rule"}

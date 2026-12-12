@@ -3,7 +3,7 @@ run one stage, return counts only (never bodies or secrets)."""
 import json
 import logging
 
-from . import breaker, checks, config, enforce, kill, stages, webhook
+from . import approval, breaker, checks, config, connectors, enforce, kill, stages, webhook
 from .untrusted import clean_text
 from .aws_io import Aws, now_iso
 
@@ -46,8 +46,12 @@ breaker_handler = _run(breaker.check)
 
 
 def kill_handler(event=None, context=None):
-    """The kill switch. Invoked by a person (or by the circuit breaker); reads only the environment."""
-    reason = clean_text(event.get("reason"), 120) if isinstance(event, dict) and event.get("reason") else "a person pulled the kill switch"
+    """The kill switch. Invoked by a person, by the circuit breaker, or by the blocked-requests alarm (through
+    SNS); reads only the environment. Nothing in an alarm message is read: its arrival is the whole signal."""
+    if isinstance(event, dict) and event.get("Records") and event["Records"][0].get("EventSource") == "aws:sns":
+        reason = "the blocked-requests alarm fired"
+    else:
+        reason = clean_text(event.get("reason"), 120) if isinstance(event, dict) and event.get("reason") else "a person pulled the kill switch"
     out = kill.kill(Aws(), config.from_env(), now_iso(), reason)
     log.info(json.dumps({"stage": "kill", **{k: v for k, v in out.items() if isinstance(v, int)}}))
     return out
@@ -80,3 +84,42 @@ def deliver(event, aws=None, sender=webhook.default_sender):
 
 def deliver_handler(event, context=None):
     return deliver(event)
+
+
+def approve_handler(event=None, context=None):
+    """Approval mode A: invoked by a person with the approver role (console or command line). No inbound door."""
+    cfg = config.from_env()
+    out = approval.decide(Aws(), cfg, event, now_iso())
+    log.info(json.dumps({"stage": "approve", "ok": int(bool(out.get("ok")))}))
+    return out
+
+
+def _chat(kind, secret_arn_of):
+    def deliver_chat(event, aws=None, sender=webhook.default_sender):
+        cfg = config.from_env()
+        aws = aws or Aws()
+        secret = aws.get_secret(secret_arn_of(cfg))
+        failures = []
+        for rec in event.get("Records", []):
+            try:
+                connectors.deliver_chat(kind, unwrap(rec["body"]), secret, cfg.names.prefix, sender)
+            except webhook.ConfigError:
+                raise
+            except Exception as e:                  # noqa: BLE001
+                log.warning(json.dumps({"deliver": kind + " failed", "error": type(e).__name__}))
+                failures.append({"itemIdentifier": rec["messageId"]})
+        return {"batchItemFailures": failures}
+    deliver_chat.__name__ = "deliver_" + kind
+    return deliver_chat
+
+
+deliver_slack = _chat("slack", lambda c: c.slack_secret_arn)
+deliver_teams = _chat("teams", lambda c: c.teams_secret_arn)
+
+
+def slack_handler(event, context=None):
+    return deliver_slack(event)
+
+
+def teams_handler(event, context=None):
+    return deliver_teams(event)

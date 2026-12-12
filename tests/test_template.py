@@ -19,9 +19,11 @@ ALLOWED_TYPES = {
     "AWS::Serverless::Function", "AWS::IAM::Role", "AWS::S3::Bucket", "AWS::S3::BucketPolicy",
     "AWS::DynamoDB::Table", "AWS::SSM::Parameter", "AWS::WAFv2::IPSet", "AWS::WAFv2::RuleGroup",
     "AWS::WAFv2::WebACL", "AWS::WAFv2::LoggingConfiguration", "AWS::EC2::FlowLog", "AWS::SNS::Topic",
-    "AWS::SNS::Subscription", "AWS::SQS::Queue", "AWS::SQS::QueuePolicy", "AWS::Logs::LogGroup"}
+    "AWS::SNS::Subscription", "AWS::SQS::Queue", "AWS::SQS::QueuePolicy", "AWS::Logs::LogGroup",
+    "AWS::SNS::TopicPolicy", "AWS::Lambda::Permission", "AWS::CloudWatch::Alarm"}
 
 ROLES = {k: v for k, v in R.items() if v["Type"] == "AWS::IAM::Role"}
+PEOPLE_ROLES = {"ApproverRole"}         # for people, not for a function
 
 # What each role may do, by action. (Design section 8, plus the plain reads and writes the
 # pipeline needs on its own buckets, tables and queue; the design's table leaves those out.)
@@ -35,7 +37,11 @@ EXPECTED_ACTIONS = {
     "KillRole": {"wafv2:GetRuleGroup", "wafv2:UpdateRuleGroup", "wafv2:GetIPSet", "wafv2:UpdateIPSet", "ssm:PutParameter", "s3:PutObject", "logs:CreateLogStream", "logs:PutLogEvents"},
     "BreakerRole": {"s3:GetObject", "s3:ListBucket", "s3:PutObject", "ssm:GetParameter", "lambda:InvokeFunction", "logs:CreateLogStream", "logs:PutLogEvents"},
     "CheckRole": {"wafv2:GetRuleGroup", "wafv2:GetIPSet", "wafv2:ListWebACLs", "wafv2:GetWebACL", "s3:GetObject", "s3:PutObject", "dynamodb:PutItem", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
-    "NormaliseRole": {"s3:GetObject", "s3:ListBucket", "s3:PutObject", "dynamodb:Query", "sns:Publish", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "NormaliseRole": {"s3:GetObject", "s3:ListBucket", "s3:PutObject", "dynamodb:Query", "sns:Publish", "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "ApproveRole": {"dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "ApproverRole": {"lambda:InvokeFunction", "dynamodb:GetItem", "dynamodb:Query"},
+    "SlackRole": {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility", "secretsmanager:GetSecretValue", "logs:CreateLogStream", "logs:PutLogEvents"},
+    "TeamsRole": {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility", "secretsmanager:GetSecretValue", "logs:CreateLogStream", "logs:PutLogEvents"},
     "DeliverRole": {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility", "secretsmanager:GetSecretValue", "logs:CreateLogStream", "logs:PutLogEvents"},
 }
 
@@ -171,7 +177,7 @@ def test_apply_role_matches_design_section_8():
     assert seen == {"OwnWafRuleGroupsOnly", "OwnIpSetsOnly", "ReadNeverBlock", "CapacityCheck", "NeverTheCustomersObjects"}
     # beyond the design's JSON, "write access to the snapshot bucket and the ledger table": exactly these
     extras = {s["Sid"] for s in ours.values()} - seen
-    assert extras == {"WriteSnapshots", "ReadSnapshotsForRollback", "WriteAlertsAndLastWrite", "ReadPolicyAndHaltFlag", "LedgerReadWrite", "OwnLogs"}
+    assert extras == {"WriteSnapshots", "ReadSnapshotsForRollback", "WriteAlertsAndLastWrite", "ReadPolicyAndHaltFlag", "LedgerReadWrite", "OwnLogs", "NeverInvokeApprove"}
 
 
 # ---- the write role cannot touch anything but the product's own objects ----------------------
@@ -294,7 +300,7 @@ def test_deny_beats_a_widened_allow():
 
 def test_no_role_can_read_another_roles_secret_or_the_model():
     for role in ROLES:
-        if role != "DeliverRole":
+        if role not in ("DeliverRole", "SlackRole", "TeamsRole"):
             assert not allows(role, "secretsmanager:GetSecretValue", "*")
         assert not allows(role, "bedrock:InvokeModel", "*")        # even the propose role: only its one named model
 
@@ -302,7 +308,8 @@ def test_no_role_can_read_another_roles_secret_or_the_model():
 def test_functions_have_their_own_role_and_no_inbound_door():
     fns = {k: v for k, v in R.items() if v["Type"] == "AWS::Serverless::Function"}
     roles = [v["Properties"]["Role"]["Fn::GetAtt"][0] for v in fns.values()]
-    assert len(roles) == len(set(roles)) == len(ROLES)
+    assert len(roles) == len(set(roles)) == len(ROLES) - len(PEOPLE_ROLES)      # one role per function; the people's role has none
+    assert {v["Properties"]["Role"]["Fn::GetAtt"][0] for v in fns.values()} == set(ROLES) - PEOPLE_ROLES
     for k, v in fns.items():
         assert v["Properties"]["Handler"].startswith("reflex.handlers.")
         assert callable(getattr(handlers, v["Properties"]["Handler"].split(".")[-1])), k

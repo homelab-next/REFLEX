@@ -115,10 +115,15 @@ def refusal(p, policy, never):
         net = parse_network(p["fields"]["address"])
         if net is None or net.version != 4:
             return "address does not parse or is not IPv4"
+        if net.prefixlen < 24:
+            return "range wider than the fixed floor (a /24)"
         if is_special_address(net):
             return "private, loopback, link-local or reserved address"
         if overlaps_any(net, list(policy["never_block"]) + list(policy["proxy_list"]) + list(policy["known_good"]) + list(never)):
             return "overlaps the never-block, proxy or known-good list"
+    elif p["kind"] == "rate_limit":
+        if p["fields"]["limit"] < rb.MIN_RATE_LIMIT or p["fields"]["count_by"] not in ("address", *rb.FINGERPRINT_KEY):
+            return "rate limit fields are out of bounds"
     elif p["kind"] == "decoy_path":
         path = p["fields"]["path"]
         if path not in policy["decoy_paths"]["confirmed"]:
@@ -155,24 +160,31 @@ def counts(aws, cfg, now):
 
 
 # ---- promote ----------------------------------------------------------------------------------
+def person_route(p):
+    """What a person's approval releases: the kind decides where it goes."""
+    return {"watch_address": "address", "decoy_path": "decoy", "rate_limit": "rate"}.get(p["kind"], "person")
+
+
 def promote(aws: Aws, cfg: Config, policy, now):
     mode = effective_mode(aws, cfg, policy)
     if mode != "enforce":                       # observe (the install default) and halted: not one firewall call
         return {"promoted": 0, "mode": mode}
-    rows = sorted(aws.query_state(cfg.ledger_table, "scored", limit=200), key=lambda r: r["updated"])
-    rows = [r for r in rows if r.get("score", {}).get("verdict") == "pass" and "proposal" in r]
+    rows = [r for r in aws.query_state(cfg.ledger_table, "scored", limit=200)
+            if r.get("score", {}).get("verdict") == "pass" and "proposal" in r]
+    approved = [r for r in aws.query_state(cfg.ledger_table, "approved", limit=200) if "proposal" in r]
+    rows = sorted(rows, key=lambda r: r["updated"]) + sorted(approved, key=lambda r: r["updated"])
     if not rows:
         return {"promoted": 0, "mode": mode}
     never, _ = aws.get_ip_set(cfg.never_block_arn)
     c, caps = counts(aws, cfg, now), policy["caps"]
-    addr, decoy, events, waiting = [], [], [], 0
+    addr, decoy, rate, events, waiting = [], [], [], [], 0
     for r in rows:
         p = r["proposal"]
         why = refusal(p, policy, never["Addresses"])
         if why:
             ap.write_state(aws, cfg, r, "rejected", now, "promote", "refused at promotion: " + why)
             continue
-        where = route(p, policy)
+        where = person_route(p) if r["state"] == "approved" else route(p, policy)
         if where == "person":
             ap.write_state(aws, cfg, r, "waiting", now, "promote", "waits for a person (not an action the agent may take alone)")
             waiting += 1
@@ -191,10 +203,10 @@ def promote(aws: Aws, cfg: Config, policy, now):
                 continue
             c["pat_day"] += 1
             c["pat_total"] += 1
-            decoy.append((r, p["fields"]["path"]))
+            (decoy if where == "decoy" else rate).append((r, p["fields"]["path"] if where == "decoy" else rb.rate_rule_name(p["fields"])))
     done = 0
-    if addr or decoy:
-        done = _execute(aws, cfg, policy, addr, decoy, now)
+    if addr or decoy or rate:
+        done = _execute(aws, cfg, policy, addr, decoy, rate, now)
     alerts.emit(aws, cfg, events, now)
     return {"promoted": done, "waiting": waiting, "capped": len(events), "mode": mode}
 
@@ -204,11 +216,12 @@ def _fail(aws, cfg, items, now, state, detail):
         ap.write_state(aws, cfg, r, state, now, "promote", detail)
 
 
-def _execute(aws, cfg, policy, addr, decoy, now):
+def _execute(aws, cfg, policy, addr, decoy, rate, now):
     names, never = cfg.names, cfg.never_block_arn
     block_rule = rb.build_block_rule(cfg.block_set_arn, never)
     answers = {path: rb.build_answer_decoy_rule(path, never, policy["decoy_response"]) for _, path in decoy}
-    for rule in [block_rule, *answers.values()]:
+    rates = {name: rb.build_rate_block_rule(r["proposal"]["fields"], never) for r, name in rate}
+    for rule in [block_rule, *answers.values(), *rates.values()]:
         bad = rb.enforce_rule_problems(rule, cfg.block_set_arn, never)
         if bad:                         # the builder and its self-check disagree: write nothing
             raise RuntimeError(f"{rule['Name']}: " + "; ".join(bad))
@@ -216,12 +229,12 @@ def _execute(aws, cfg, policy, addr, decoy, now):
     def add_rules(rules):
         have = {r["Name"] for r in rules}
         nxt = max([r["Priority"] for r in rules], default=-1) + 1
-        for rule in ([block_rule] if addr else []) + list(answers.values()):
+        for rule in ([block_rule] if addr else []) + list(answers.values()) + list(rates.values()):
             if rule["Name"] not in have:
                 rules.append(dict(rule, Priority=nxt))
                 nxt += 1
         return rules
-    items = addr + decoy
+    items = addr + decoy + rate
     try:
         snap_e, before_e, after_e = update_group(aws, cfg, cfg.enforce_group_arn, names.enforce_group, add_rules, now, "promote")
     except Drifted as e:
@@ -244,24 +257,65 @@ def _execute(aws, cfg, policy, addr, decoy, now):
             update_set(aws, cfg, cfg.watch_set_arn, names.watch_set, lambda s: s - {c for _, c in addr}, now, "promote")
         except Drifted:
             detail_notes.append("still in the watch set (changed outside the product)")
-    if decoy:                                   # the answering rule now stands; the counting rule goes
-        drop = {rb.decoy_rule_name(path) for _, path in decoy}
+    if decoy or rate:                           # the answering or blocking rule now stands; the counting rule goes
+        drop = {rb.decoy_rule_name(path) for _, path in decoy} | {name for _, name in rate}
         try:
             update_group(aws, cfg, cfg.shadow_group_arn, names.shadow_group, lambda rules: [r for r in rules if r["Name"] not in drop], now, "promote")
         except (Drifted, ValueError):
             detail_notes.append("the counting rule is still in the shadow group")
     done = 0
-    for r, what in addr + decoy:
+    for r, what in addr + decoy + rate:
         p = r["proposal"]
         is_addr = p["kind"] == "watch_address"
         exp = expiry_of(p, policy, now)
-        ap.write_state(aws, cfg, r, "promoted", now, "promote",
-                       (f"{what} blocked in {names.block_set}" if is_addr else f"{what} answered by {names.enforce_group} ({policy['decoy_response']})")
-                       + f"; expires {exp}" + ("; " + "; ".join(detail_notes) if detail_notes else ""),
+        by = f" (approved by a person)" if r["state"] == "approved" else ""
+        text = (f"{what} blocked in {names.block_set}" if is_addr else
+                f"{what} answered by {names.enforce_group} ({policy['decoy_response']})" if p["kind"] == "decoy_path" else
+                f"rate rule {what} blocks in {names.enforce_group}")
+        ap.write_state(aws, cfg, r, "promoted", now, "promote", text + by + f"; expires {exp}" + ("; " + "; ".join(detail_notes) if detail_notes else ""),
                        hash_before=before_b if is_addr else before_e, hash_after=after_b if is_addr else after_e,
                        snapshot_key=snap_b if is_addr else snap_e, promoted_at=now, expires_at=exp)
         done += 1
     return done
+
+
+# ---- discard: what failed its score, matched nothing, or a person refused, leaves the shadow group ------------
+def discard(aws: Aws, cfg: Config, now):
+    """Runs in every mode: it only takes Count rules and watched addresses away. A rule whose score failed or
+    matched nothing, and one a person refused, is removed; the ledger keeps the record."""
+    rows = [r for r in aws.query_state(cfg.ledger_table, "scored", limit=200)
+            if r.get("score", {}).get("verdict") in ("fail", "discard") and "proposal" in r]
+    refused = [r for r in aws.query_state(cfg.ledger_table, "refused", limit=200) if "proposal" in r]
+    rows += refused
+    if not rows:
+        return {"discarded": 0}
+    addr = [(r, str(parse_network(r["proposal"]["fields"]["address"]))) for r in rows if r["kind"] == "watch_address"]
+    names_ = {}
+    for r in rows:
+        f = r["proposal"]["fields"]
+        if r["kind"] == "decoy_path":
+            names_[r["pk"]] = rb.decoy_rule_name(f["path"])
+        elif r["kind"] == "rate_limit":
+            names_[r["pk"]] = rb.rate_rule_name(f)
+    rules = [(r, names_[r["pk"]]) for r in rows if r["pk"] in names_]
+    ok = []
+    if addr:
+        try:
+            update_set(aws, cfg, cfg.watch_set_arn, cfg.names.watch_set, lambda s: s - {c for _, c in addr}, now, "discard")
+            ok += addr
+        except Drifted as e:
+            _fail(aws, cfg, addr, now, "drift_stopped", str(e))
+    if rules:
+        gone = {n for _, n in rules}
+        try:
+            update_group(aws, cfg, cfg.shadow_group_arn, cfg.names.shadow_group, lambda rs: [x for x in rs if x["Name"] not in gone], now, "discard")
+            ok += rules
+        except (Drifted, ValueError) as e:
+            _fail(aws, cfg, rules, now, "drift_stopped", str(e))
+    for r, what in ok:
+        why = "a person refused it" if r["state"] == "refused" else "its score: " + "; ".join(r.get("score", {}).get("failures", []))[:200]
+        ap.write_state(aws, cfg, r, "discarded", now, "discard", f"{what} removed from the shadow objects: {why}")
+    return {"discarded": len(ok)}
 
 
 # ---- expire -------------------------------------------------------------------------------------
@@ -274,6 +328,7 @@ def expire(aws: Aws, cfg: Config, policy, now):
         return {"expired": 0}
     addr = [(r, str(parse_network(r["proposal"]["fields"]["address"]))) for r in due if r["kind"] == "watch_address"]
     decoy = [(r, r["proposal"]["fields"]["path"]) for r in due if r["kind"] == "decoy_path"]
+    rate = [(r, rb.rate_rule_name(r["proposal"]["fields"])) for r in due if r["kind"] == "rate_limit"]
     ok = []
     if addr:
         try:
@@ -281,13 +336,13 @@ def expire(aws: Aws, cfg: Config, policy, now):
             ok += addr
         except Drifted as e:
             _fail(aws, cfg, addr, now, "drift_stopped", str(e))
-    if decoy:
-        gone = {rb.answer_rule_name(path) for _, path in decoy}
+    if decoy or rate:
+        gone = {rb.answer_rule_name(path) for _, path in decoy} | {name for _, name in rate}
         try:
             update_group(aws, cfg, cfg.enforce_group_arn, cfg.names.enforce_group, lambda rules: [r for r in rules if r["Name"] not in gone], now, "expire")
-            ok += decoy
+            ok += decoy + rate
         except (Drifted, ValueError) as e:
-            _fail(aws, cfg, decoy, now, "drift_stopped", str(e))
+            _fail(aws, cfg, decoy + rate, now, "drift_stopped", str(e))
     for r, what in ok:
         ap.write_state(aws, cfg, r, "expired", now, "expire", f"{what} removed: its expiry ({r['expires_at']}) passed")
     return {"expired": len(ok)}

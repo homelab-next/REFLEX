@@ -205,9 +205,9 @@ class Aws:
     def get_secret(self, arn):
         return self.c("secretsmanager").get_secret_value(SecretId=arn)["SecretString"]
 
-    def publish(self, topic_arn, message, attributes=None):
-        self.c("sns").publish(TopicArn=topic_arn, Message=message,
-                              MessageAttributes=attributes or {})
+    def publish(self, topic_arn, message, attributes=None, subject=None):
+        extra = {"Subject": subject} if subject else {}
+        self.c("sns").publish(TopicArn=topic_arn, Message=message, MessageAttributes=attributes or {}, **extra)
 
 
 def now_iso():

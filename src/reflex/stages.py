@@ -10,6 +10,7 @@ from . import enforce
 from . import events as ev
 from . import first_seen as fs
 from . import agent, alerts, heuristics, validate as val
+from . import connectors as conn
 from . import rulebuilder as rb
 from .aws_io import Aws
 from .config import Config
@@ -179,7 +180,7 @@ def score_stage(aws, cfg, now):
         r = score(row["proposal"], recs, _dt(row["updated"]), _dt(now), policy)
         if r["verdict"] != "wait":
             _write_state(aws, cfg, row, "scored", now, "score",
-                         f"shadow score: {r['verdict']} ({r['matches']} matches); nothing is promoted in this slice",
+                         f"shadow score: {r['verdict']} ({r['matches']} matches); a pass waits for promotion by policy",
                          score=r)
             scored += 1
     return {"cleared": cleared, "scored": scored}
@@ -187,22 +188,24 @@ def score_stage(aws, cfg, now):
 
 # ---- 6. apply -------------------------------------------------------------------------------
 def apply_stage(aws, cfg, now):
-    """Expiry first (taking a block away is always safe), then the shadow writes, then promotion,
+    """Expiry and discard first (taking a block or a failed Count rule away is always safe), then the shadow writes, then promotion,
     which does nothing at all unless the policy says enforce and the kill switch has not been pulled."""
     policy = get_policy(aws, cfg)
     expired = enforce.expire(aws, cfg, policy, now)["expired"]
+    discarded = enforce.discard(aws, cfg, now)["discarded"]
     rows = aws.query_state(cfg.ledger_table, "cleared")
     props = [r["proposal"] for r in rows if not check_proposal(r["proposal"]) and r["proposal"]["id"] == r["pk"]]
     results = apply_mod.apply_validated(aws, cfg, props, now) if props else []
     promo = enforce.promote(aws, cfg, policy, now)
     return {"applied": sum(1 for r in results if r["state"] == "shadow"), "results": len(results),
-            "expired": expired, "promoted": promo["promoted"], "waiting": promo.get("waiting", 0)}
+            "expired": expired, "discarded": discarded, "promoted": promo["promoted"], "waiting": promo.get("waiting", 0)}
 
 
 # ---- 7. normalise: ledger and findings to OCSF events, archive, fan-out -----------------------------
 SCAN_STATES = ("proposed", "validated", "cleared", "rejected", "shadow", "scored", "drift_stopped", "apply_failed",
-               "waiting", "promoted", "expired", "rolled_back")
-EMIT_ENTITY = ("rejected", "shadow", "scored", "drift_stopped", "apply_failed", "waiting", "promoted", "expired", "rolled_back")
+               "waiting", "approved", "refused", "discarded", "promoted", "expired", "rolled_back")
+EMIT_ENTITY = ("rejected", "shadow", "scored", "drift_stopped", "apply_failed", "waiting", "approved", "refused",
+               "discarded", "promoted", "expired", "rolled_back")
 
 
 def normalise(aws, cfg, now):
@@ -229,8 +232,47 @@ def normalise(aws, cfg, now):
             uniq.append(e)
     for key, text in ev.archive_batch(uniq, now.replace(":", "")).items():
         aws.put_object(cfg.archive_bucket, key, text)
-    if cfg.topic_arn:
-        for e in uniq:
-            aws.publish(cfg.topic_arn, ev.to_json(e))
+    people = tell_people(aws, cfg, uniq, now)
     aws.put_object(cfg.work_bucket, cur, json.dumps({"since": now}))
-    return {"events": len(uniq)}
+    return {"events": len(uniq), "alerts": people}
+
+
+def tell_people(aws, cfg, events, now):
+    """Publish every event to the fan-out topic (the SIEM connectors take all of them; Slack and Teams
+    take only those marked `alert`), and a plain-text message to the email topic. Only events past the
+    severity floor, plus every approval request and kill-switch event, are marked. A daily cap (a
+    customer setting) bounds the rest: past it one 'alert cap reached' event is sent and the others
+    are left to the SIEM. Priority events are never capped."""
+    policy = get_policy(aws, cfg)
+    cap, day = policy["alerts"]["max_per_day"], now[:10]
+    ckey = f"cursor/alerts-{day}.json"
+    try:
+        sent = int(aws.get_json(cfg.work_bucket, ckey)["count"])
+    except Exception:           # nothing sent today yet
+        sent = 0
+    n = 0
+    for e in events:
+        mark = conn.passes_floor(e, policy)
+        if mark and not conn.is_priority(e):
+            if sent >= cap:
+                mark = False
+                if sent == cap:
+                    sent += 1
+                    capev = ev.finding_generic(alerts.alert(f"alert-cap|{day}", "high", "Alert cap reached for today",
+                                                            f"{cap} alerts reached people today; the rest went to the SIEM only.", now, "alert_cap"),
+                                               cfg.names.account, cfg.names.region)
+                    _send(aws, cfg, capev, True)
+            else:
+                sent += 1
+        _send(aws, cfg, e, mark)
+        n += mark
+    aws.put_object(cfg.work_bucket, ckey, json.dumps({"count": sent}))
+    return n
+
+
+def _send(aws, cfg, event, mark):
+    if cfg.topic_arn:
+        attrs = {"alert": {"DataType": "String", "StringValue": "yes"}} if mark else {"alert": {"DataType": "String", "StringValue": "no"}}
+        aws.publish(cfg.topic_arn, ev.to_json(event), attributes=attrs)
+    if mark and cfg.alert_topic_arn:
+        aws.publish(cfg.alert_topic_arn, conn.alert_text(event, cfg.names.prefix), subject=conn.subject(event))

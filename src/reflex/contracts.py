@@ -98,7 +98,7 @@ def check_proposal(p):
 
 # ---- ledger record --------------------------------------------------------
 STATES = ("proposed", "validated", "cleared", "rejected", "shadow", "scored", "discarded",
-          "drift_stopped", "apply_failed", "waiting", "promoted", "expired", "rolled_back")
+          "drift_stopped", "apply_failed", "waiting", "approved", "refused", "promoted", "expired", "rolled_back")
 ACTOR_TYPES = ("heuristic", "model", "person", "system")
 
 
@@ -186,6 +186,9 @@ def default_policy():
                     "protected_path_max_clients": 5},
         "expiry": {"address_hours": 24, "pattern_days": 7},
         "autonomy": {"promote_address": True, "promote_decoy": True, "block_decoy_hit_address": True},
+        "alerts": {"severity_floor": 4, "max_per_day": 100},          # 4 = High; people see High and above, every approval request and every kill
+        "login_paths": [],                                          # customer-named login paths (login-pressure heuristic)
+        "login": {"requests_per_5min": 20},
         "decoy_response": "not_found",
         "breaker": {"enabled": True, "threshold_share": 0.05, "window_minutes": 10, "min_requests": 50},
         "model_limits": {"tokens_in_per_run": 12000, "tokens_out_per_run": 2000, "tokens_per_day": 100000,
@@ -201,7 +204,7 @@ _POLICY_SHAPE = {
     "proxy_list": list, "protected_paths": list, "decoy_paths": dict, "thresholds": dict,
     "caps": dict, "widest_range_v4_prefix": int, "shadow": dict, "scoring": dict,
     "expiry": dict, "first_seen": dict, "model_limits": dict, "autonomy": dict,
-    "decoy_response": str, "breaker": dict,
+    "decoy_response": str, "breaker": dict, "alerts": dict, "login_paths": list, "login": dict,
 }
 
 
@@ -235,7 +238,10 @@ def check_policy(doc):
             for p in d.get(lst, []):
                 if not (isinstance(p, str) and p.startswith("/") and len(p) <= 200):
                     e.append(f"decoy_paths.{lst} entries must be paths starting with /")
-    for sect in ("thresholds", "caps", "shadow", "scoring", "expiry", "first_seen", "model_limits", "autonomy", "breaker"):
+    for p in doc.get("login_paths", []) if isinstance(doc.get("login_paths"), list) else []:
+        if not (isinstance(p, str) and p.startswith("/") and len(p) <= 200 and p != "/"):
+            e.append("login_paths entries must be paths starting with / (not the root)")
+    for sect in ("thresholds", "caps", "shadow", "scoring", "expiry", "first_seen", "model_limits", "autonomy", "breaker", "alerts", "login"):
         if isinstance(doc.get(sect), dict):
             for k, v in doc[sect].items():
                 if k not in base[sect]:

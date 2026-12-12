@@ -135,6 +135,14 @@ def build_rate_rule(f, never_arn, priority=0):
             "Action": {"Count": {}}, "VisibilityConfig": _vis(name)}
 
 
+def build_rate_block_rule(f, never_arn, priority=0):
+    """Enforce group: the same rate rule as the shadow one, with the Block action. Only the promotion code
+    calls this, and only for a rate limit a person approved."""
+    r = build_rate_rule(f, never_arn, priority)
+    r["Action"] = {"Block": {}}
+    return r
+
+
 def build(proposal, ctx):
     """ctx needs .never_block_arn. Returns ('rule', rule) or ('watch_add', cidr)."""
     k, f = proposal["kind"], proposal["fields"]
