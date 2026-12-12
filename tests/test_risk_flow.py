@@ -269,3 +269,61 @@ def test_reflex_own_decoy_and_honeytoken_labels_are_not_exploit_signals_and_join
     run(rig, waf=[waf_line(60, "203.0.113.70", "/.env", labels=own)])
     assert rules(aws, "addr:203.0.113.70") == ["decoy_hit"] or "exploit_attempt" not in rules(aws, "addr:203.0.113.70")
     assert rules(aws, "inst:" + INST) == []
+
+
+# ---- the customer's lists (never_block, known_good, proxy_list) are read by the flow rules (0.4.0) --------------------------------------------------
+def listed_policy(cfg, kind, value="198.51.100.0/24"):
+    p = policy()
+    p["risk"]["assets"] = [ASSET]
+    p[kind] = [value]
+    set_policy(cfg, p)
+
+
+import pytest      # noqa: E402
+
+
+@pytest.mark.parametrize("kind", ["never_block", "known_good", "proxy_list"])
+def test_a_big_transfer_to_a_listed_destination_is_not_bulk_egress_or_a_new_destination_volume(rig, kind):
+    aws, cfg, _ = rig
+    learned()
+    listed_policy(cfg, kind)
+    run(rig, [flow_line(60 + i * 60, "198.51.100.90", 443, byts=40 * MB, flags=16, dur=60) for i in range(6)])
+    assert rules(aws, "inst:" + INST) == [] and table(aws).open_episodes() == []
+
+
+@pytest.mark.parametrize("kind", ["never_block", "known_good", "proxy_list"])
+def test_a_very_large_transfer_to_a_listed_destination_is_lowered_not_silenced(rig, kind):
+    """The safe reading of `known_good` (and of the other lists): a list says who the destination is, not that any amount may leave. Five times the fixed floor still scores, at half."""
+    aws, cfg, _ = rig
+    learned()
+    listed_policy(cfg, kind)
+    run(rig, [flow_line(60 + i * 60, "198.51.100.90", 443, byts=250 * MB, flags=16, dur=60) for i in range(6)])
+    o = {x["rule"]: x for x in table(aws).observations("inst:" + INST)}
+    assert o["bulk_egress"]["points"] == 20 and "listed" in o["bulk_egress"]["evidence"]
+    assert o["new_destination_volume_burst"]["points"] == 22 and "listed" in o["new_destination_volume_burst"]["evidence"]
+
+
+def test_a_connection_out_to_a_listed_address_after_an_exploit_signal_is_no_callback(rig):
+    aws, cfg, _ = rig
+    learned()
+    listed_policy(cfg, "known_good", "198.51.100.78/32")
+    run(rig, [flow_line(90, "198.51.100.78", 443)], waf=[waf_line(60, "203.0.113.70", "/search", labels=(LABEL,))])
+    assert rules(aws, "inst:" + INST) == ["reached_by_exploit"]
+    run(rig, [flow_line(95, "198.51.100.79", 443)], name="b")                         # the same, to an unlisted address: a callback
+    assert "exploit_callback" in rules(aws, "inst:" + INST)
+
+
+@pytest.mark.parametrize("kind", ["never_block", "known_good", "proxy_list"])
+def test_a_listed_client_sent_a_large_response_is_not_scored_below_five_times_the_floor_and_halved_above(rig, kind):
+    aws, cfg, _ = rig
+    p = policy()
+    p[kind] = ["203.0.113.60/32", "203.0.113.61/32"]
+    set_policy(cfg, p)
+    lines = [alb_line(60 + i, "203.0.113.60", f"/files/{i}.bin", 50 * MB) for i in range(5)]                  # 250 MB: the floor, not five times it
+    lines += [alb_line(70 + i, "203.0.113.61", f"/files/{i}.bin", 50 * MB) for i in range(25)]                # 1250 MB: more than five times
+    lines += [alb_line(100 + i, "203.0.113.62", f"/files/{i}.bin", 50 * MB) for i in range(5)]                # not listed
+    run(rig, alb=lines)
+    assert table(aws).observations("addr:203.0.113.60") == []
+    o = table(aws).observations("addr:203.0.113.61")
+    assert [x["rule"] for x in o] == ["large_response"] and o[0]["points"] == 12 and "listed" in o[0]["evidence"]
+    assert [x["points"] for x in table(aws).observations("addr:203.0.113.62")] == [25]

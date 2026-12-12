@@ -142,7 +142,7 @@ def observations_from_logs(aws, cfg, policy, keys, budget, now, stats=None, stor
     waf_keys = [k for k in keys if WAF_MARKER in k]
     cand, skipped, joins = [], 0, []
     flow_keys, alb_keys = [k for k in keys if FLOW_MARKER in k], [k for k in keys if ALB_MARKER in k]
-    resp, acc = riskflow.ResponseCollector(), None
+    resp, acc = riskflow.ResponseCollector(policy), None
     if alb_keys:                                  # one streaming pass over the access logs: the large-response rule and the answer-code summary; no list of lines is kept
         def alb_tee():
             for ln in _read_each(aws, cfg, alb_keys, budget, stats):

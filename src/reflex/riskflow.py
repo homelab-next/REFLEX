@@ -19,12 +19,12 @@ import ipaddress
 from collections import defaultdict
 
 from . import first_seen as fsmod
-from . import riskadapter, risksignals
+from . import riskadapter, riskdata, risksignals
 import hashlib
 
 from .access import ALB_TYPES, _TOKEN, _status, _ts_iso
 from .flow import _int, is_outbound_open, parse_flow_lines, source_id
-from .untrusted import clean_text, is_special_address, parse_ip
+from .untrusted import clean_text, is_special_address, overlaps_any, parse_ip
 
 MAX_RECORDS = 60000
 MAX_INSTANCES = 300
@@ -35,6 +35,7 @@ BUCKET = 600
 FANOUT_ADDRS, FANOUT_PORTS, FANOUT_REJECT_SHARE = 15, 10, 0.5
 FLOORS = {"bulk_10m": 200 * 1024 * 1024, "bulk_1h": 1024 * 1024 * 1024, "burst_1h": 200 * 1024 * 1024, "daily_day": 100 * 1024 * 1024, "response": 200 * 1024 * 1024}
 RESPONSE_OBJECTS = 500
+LISTED_TIMES = 5                 # a listed destination or client is scored only from this many times the fixed floor, and then at half the points: a list says WHO, not that any amount may leave
 CALLBACK_AFTER = 600
 YOUNG_BURST_SECONDS, YOUNG_DAILY_SECONDS = 86400, 30 * 86400
 PROBER_REQUESTS = 3
@@ -53,6 +54,28 @@ def _epoch(iso):
 def _private(ip):
     a = ipaddress.ip_address(ip)
     return a.is_private and not (a.is_loopback or a.is_link_local or a.is_multicast or a.is_unspecified or a.is_reserved)
+
+
+class Lists:
+    """The customer's never-block, known-good and proxy lists (one test for an address). A listed destination or client is left out of the flow and response rules below
+    their floors times LISTED_TIMES; above that it is still scored, at half the points, and says so: `known_good` lowers and never silences a very large transfer."""
+
+    def __init__(self, policy):
+        self.nets = list(policy["never_block"]) + list(policy["known_good"]) + list(policy["proxy_list"])
+        self._c = {}
+
+    def has(self, ip):
+        v = self._c.get(ip)
+        if v is None:
+            try:
+                v = self._c[ip] = overlaps_any(ipaddress.ip_network(ip), self.nets)
+            except ValueError:
+                v = self._c[ip] = False
+        return v
+
+
+def _half(rule):
+    return riskdata.RULES[rule]["points"] // 2
 
 
 class FirstSeenView:
@@ -93,7 +116,7 @@ class FlowCollector:
     def __init__(self, policy, pack=None):
         self.pack = pack or risksignals.shipped()
         self.ports = {p["port"]: p["kind"] for p in self.pack["sections"].get("pivot_ports", [])}
-        self.never = list(policy["never_block"]) + list(policy["known_good"]) + list(policy["proxy_list"])
+        self.lists = Lists(policy)
         self.recs, self.stats = [], {"flow_records": 0, "flow_unreadable": 0, "flow_dropped": 0}
 
     def consume(self, lines, part):
@@ -232,8 +255,9 @@ class ResponseCollector:
     """`large_response` from ALB access-log lines, one line at a time (no list of lines is kept): one client sent 200 MB or more in the run, or asked for 500 or more
     distinct paths under one prefix. Observations on the client's address. Fixed floors (no baseline): the evidence says so. Bounded to 5000 clients."""
 
-    def __init__(self):
+    def __init__(self, policy=None):
         self.per = {}
+        self.lists = Lists(policy) if policy is not None else None
 
     def feed(self, ln):
         r = parse_alb_bytes(ln)
@@ -259,13 +283,16 @@ class ResponseCollector:
         out = []
         for ip, c in sorted(self.per.items()):
             many = max(((len(v), k) for k, v in c["paths"].items()), default=(0, ""))
-            if c["bytes"] >= FLOORS["response"]:
-                ev = f"{c['bytes'] // 1048576} MB sent to one client in a run (fixed floor of 200 MB, no baseline)"
-            elif many[0] >= RESPONSE_OBJECTS:
-                ev = f"{RESPONSE_OBJECTS} or more distinct paths under {many[1]} (fixed floor of {RESPONSE_OBJECTS}, no baseline)"
+            listed = bool(self.lists and self.lists.has(ip))
+            mult = LISTED_TIMES if listed else 1
+            why = f"; a listed client, {LISTED_TIMES} times the floor: scored at half, a list never silences a very large transfer" if listed else ""
+            if c["bytes"] >= FLOORS["response"] * mult:
+                ev = f"{c['bytes'] // 1048576} MB sent to one client in a run (fixed floor of 200 MB, no baseline)" + why
+            elif many[0] >= RESPONSE_OBJECTS * mult:
+                ev = f"{RESPONSE_OBJECTS} or more distinct paths under {many[1]} (fixed floor of {RESPONSE_OBJECTS}, no baseline)" + why
             else:
                 continue
-            o = riskadapter.make_observation(riskadapter._addr(ip) or "addr:" + ip, "large_response", ev, _iso(c["first"]), _iso(c["last"]), now)
+            o = riskadapter.make_observation(riskadapter._addr(ip) or "addr:" + ip, "large_response", ev, _iso(c["first"]), _iso(c["last"]), now, points=_half("large_response") if listed else None)
             if o:
                 out.append(o)
         return out
@@ -290,6 +317,7 @@ def observe(aws, store, policy, first_seen_table, lines, joins, now, stats):
     stats["flow_instances"], stats["flow_learning"] = len(inst), 0 if over else 1
     now_s = _epoch(now)
     out, writes = [], 0
+    lists = col.lists
     first_contact = defaultdict(set)
     for sid, s in inst.items():
         for o in s["out"]:
@@ -322,35 +350,40 @@ def observe(aws, store, policy, first_seen_table, lines, joins, now, stats):
             if o:
                 out.append(o)
         # public destinations: bytes by 10 minutes, by destination and hour, by destination and day (bytes of a reply to a client are large_response's, not this)
-        mine = [o for o in s["out"] if not o["reply"] and o["bytes"] > 0]
-        agg = defaultdict(int)
-        for o in mine:
-            agg[("b10", o["start"] // BUCKET)] += o["bytes"]
-            agg[("bd", o["start"] // 3600, o["dst"])] += o["bytes"]
-            agg[("dd", o["start"] // 86400, o["dst"])] += o["bytes"]
-        for k, n in sorted(agg.items(), key=lambda kv: str(kv[0]))[:MAX_COUNTER_WRITES]:
-            sk = {"b10": "b10#%d", "bd": "bd#%d#%s", "dd": "dd#%d#%s"}[k[0]] % k[1:]
-            store.add_counter(ent, sk, {"bytes": n}, _part(sid, k, n), now, retention_days=35)
-            writes += 1
-        out += _volume(ent, row, mine, store, view, over, now_s, now)
+        allmine = [o for o in s["out"] if not o["reply"] and o["bytes"] > 0]
+        for listed in (False, True):               # a listed destination is counted on its own (`l` rows) and judged by the higher floors
+            mine = [o for o in allmine if lists.has(o["dst"]) == listed]
+            agg = defaultdict(int)
+            for o in mine:
+                agg[("b10", o["start"] // BUCKET)] += o["bytes"]
+                agg[("bd", o["start"] // 3600, o["dst"])] += o["bytes"]
+                agg[("dd", o["start"] // 86400, o["dst"])] += o["bytes"]
+            for k, n in sorted(agg.items(), key=lambda kv: str(kv[0]))[:MAX_COUNTER_WRITES]:
+                sk = ("l" if listed else "") + {"b10": "b10#%d", "bd": "bd#%d#%s", "dd": "dd#%d#%s"}[k[0]] % k[1:]
+                store.add_counter(ent, sk, {"bytes": n}, _part(sid, k, n, listed), now, retention_days=35)
+                writes += 1
+            out += _volume(ent, row, mine, store, view, over, now_s, now, listed=listed)
         # a first connection to a public destination: remembered, and tied to an exploit signal that reached this instance
         if over:
-            for o in sorted((o for o in s["out"] if o["opener"] and o["dst"] not in shared_dsts and not view.known_by_customer(o["dst"], o["port"])), key=lambda o: o["start"])[:50]:
+            for o in sorted((o for o in s["out"] if o["opener"] and o["dst"] not in shared_dsts and not view.known_by_customer(o["dst"], o["port"]) and not lists.has(o["dst"])),
+                            key=lambda o: o["start"])[:50]:
                 fs = view.seen_at(row, o["dst"], o["port"])
                 if fs is False or (fs is not None and _epoch(fs) < o["start"] - 60):
                     continue
                 store.add_counter(ent, f"nd#{o['start']:010d}#{o['dst']}|{o['port']}", {"n": 1, "dur": max(0, o["end"] - o["start"])}, _part(sid, o["dst"], o["port"], o["start"]), now, retention_days=2)
                 writes += 1
-        out += _callbacks(ent, sid, s, reach_run.get(sid, []), store, now)
+        out += _callbacks(ent, sid, s, reach_run.get(sid, []), store, now, lists)
     for sid in sorted(set(reach_run) - set(inst)):          # an exploit signal reached an instance with no flow in this run: a callback seen earlier may now be tied to it
-        out += _callbacks("inst:" + sid, sid, {"out": []}, reach_run[sid], store, now)
+        out += _callbacks("inst:" + sid, sid, {"out": []}, reach_run[sid], store, now, lists)
     stats["flow_counter_writes"], stats["flow_lookups_dropped"] = writes, view.dropped
     return out
 
 
-def _volume(ent, row, mine, store, view, over, now_s, now):
+def _volume(ent, row, mine, store, view, over, now_s, now, listed=False):
     """bulk_egress and new_destination_volume from the stored sums. Destinations the instance has long used are recorded with no points (no 95th percentile to read)."""
     out = []
+    pre, mult = ("l", LISTED_TIMES) if listed else ("", 1)
+    why = f"; to a listed destination, {LISTED_TIMES} times the floor: scored at half, a list never silences a very large transfer" if listed else ""
     buckets = sorted({o["start"] // BUCKET for o in mine})
     hours = sorted({o["start"] // 3600 for o in mine})
     days = sorted({o["start"] // 86400 for o in mine})
@@ -364,40 +397,40 @@ def _volume(ent, row, mine, store, view, over, now_s, now):
     ports = {o["dst"]: o["port"] for o in mine}
     first = {d: min(o["start"] for o in mine if o["dst"] == d) for d in dsts}
     for b in buckets[:30]:
-        tot = (store.counter(ent, "b10#%d" % b) or {}).get("bytes", 0)
-        hour = sum((store.counter(ent, "b10#%d" % x) or {}).get("bytes", 0) for x in range(b - 5, b + 1))
-        if tot < FLOORS["bulk_10m"] and hour < FLOORS["bulk_1h"]:
+        tot = (store.counter(ent, pre + "b10#%d" % b) or {}).get("bytes", 0)
+        hour = sum((store.counter(ent, pre + "b10#%d" % x) or {}).get("bytes", 0) for x in range(b - 5, b + 1))
+        if tot < FLOORS["bulk_10m"] * mult and hour < FLOORS["bulk_1h"] * mult:
             continue
-        top = sorted(dsts, key=lambda d: -(store.counter(ent, "bd#%d#%s" % (b * BUCKET // 3600, d)) or {}).get("bytes", 0))[:3]
+        top = sorted(dsts, key=lambda d: -(store.counter(ent, pre + "bd#%d#%s" % (b * BUCKET // 3600, d)) or {}).get("bytes", 0))[:3]
         ages = [age(d, ports[d], first[d]) for d in top]
         young = any(a is not None and a < YOUNG_BURST_SECONDS for a in ages)
-        ev = (f"{tot // 1048576} MB in 10 minutes" if tot >= FLOORS["bulk_10m"] else f"{hour // 1048576} MB in an hour") + " to public addresses (fixed floor, no baseline)"
+        ev = (f"{tot // 1048576} MB in 10 minutes" if tot >= FLOORS["bulk_10m"] * mult else f"{hour // 1048576} MB in an hour") + " to public addresses (fixed floor, no baseline)" + why
         o = riskadapter.make_observation(ent, "bulk_egress", ev if young else ev + "; no points: the destinations are not new and there is no 95th percentile to compare", _iso(b * BUCKET), _iso(min(b * BUCKET + BUCKET - 1, now_s)), now,
-                                          points=None if young else 0)
+                                          points=(_half("bulk_egress") if listed else None) if young else 0)
         if o:
             out.append(o)
     for h in hours[:6]:
         for d in dsts:
-            n = (store.counter(ent, "bd#%d#%s" % (h, d)) or {}).get("bytes", 0)
-            a = age(d, ports[d], first[d]) if n >= FLOORS["burst_1h"] else None
-            if n >= FLOORS["burst_1h"] and a is not None and a < YOUNG_BURST_SECONDS:
-                o = riskadapter.make_observation(ent, "new_destination_volume_burst", f"{n // 1048576} MB in an hour to {d}, a destination new in the last day (fixed floor, no baseline)",
-                                                  _iso(h * 3600), _iso(min(h * 3600 + 3599, now_s)), now)
+            n = (store.counter(ent, pre + "bd#%d#%s" % (h, d)) or {}).get("bytes", 0)
+            a = age(d, ports[d], first[d]) if n >= FLOORS["burst_1h"] * mult else None
+            if n >= FLOORS["burst_1h"] * mult and a is not None and a < YOUNG_BURST_SECONDS:
+                o = riskadapter.make_observation(ent, "new_destination_volume_burst", f"{n // 1048576} MB in an hour to {d}, a destination new in the last day (fixed floor, no baseline)" + why,
+                                                  _iso(h * 3600), _iso(min(h * 3600 + 3599, now_s)), now, points=_half("new_destination_volume_burst") if listed else None)
                 if o:
                     out.append(o)
     for dy in days[:2]:
         for d in dsts:
-            n = (store.counter(ent, "dd#%d#%s" % (dy, d)) or {}).get("bytes", 0)
-            a = age(d, ports[d], first[d]) if n >= FLOORS["daily_day"] else None
-            if n >= FLOORS["daily_day"] and a is not None and a < YOUNG_DAILY_SECONDS:
-                o = riskadapter.make_observation(ent, "new_destination_volume_daily", f"{n // 1048576} MB in a day to {d}, a destination new in the last month (fixed floor, no baseline)",
-                                                  _iso(dy * 86400), _iso(min(dy * 86400 + 86399, now_s)), now)
+            n = (store.counter(ent, pre + "dd#%d#%s" % (dy, d)) or {}).get("bytes", 0)
+            a = age(d, ports[d], first[d]) if n >= FLOORS["daily_day"] * mult else None
+            if n >= FLOORS["daily_day"] * mult and a is not None and a < YOUNG_DAILY_SECONDS:
+                o = riskadapter.make_observation(ent, "new_destination_volume_daily", f"{n // 1048576} MB in a day to {d}, a destination new in the last month (fixed floor, no baseline)" + why,
+                                                  _iso(dy * 86400), _iso(min(dy * 86400 + 86399, now_s)), now, points=_half("new_destination_volume_daily") if listed else None)
                 if o:
                     out.append(o)
     return out
 
 
-def _callbacks(ent, sid, s, reach_run, store, now):
+def _callbacks(ent, sid, s, reach_run, store, now, lists=None):
     """exploit_callback: a first connection to a public destination (stored as `nd#` rows by this run or an earlier one) from an instance an exploit signal reached, in
     either order of arrival; and the form where the destination is an address that sent it payload requests."""
     reach = list(reach_run)
@@ -413,7 +446,9 @@ def _callbacks(ent, sid, s, reach_run, store, now):
     for sk, c in store.counters(ent, "nd#", 50):
         t, dp = sk[3:].split("#", 1)
         dst, port = dp.rsplit("|", 1)
+        if lists is not None and lists.has(dst):
+            continue                                      # a destination the customer listed (an older row, written before the list had it) is no callback
         news.append((dst, int(port), int(t), int(t) + int(c.get("dur", 0))))
     out = callbacks(ent, reach, news, probers, set(), now) if reach else []
-    out += callback_to_prober(ent, [(o["dst"], o["port"], o["start"]) for o in s["out"] if o["opener"]], probers, now)
+    out += callback_to_prober(ent, [(o["dst"], o["port"], o["start"]) for o in s["out"] if o["opener"] and not (lists is not None and lists.has(o["dst"]))], probers, now)
     return out
