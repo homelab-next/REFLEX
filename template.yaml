@@ -1039,6 +1039,24 @@ Resources:
                     - !Sub "arn:${AWS::Partition}:network-firewall:${AWS::Region}:${AWS::AccountId}:stateful-rulegroup/${Prefix}-nfw-alert"
                     - !Sub "arn:${AWS::Partition}:network-firewall:${AWS::Region}:${AWS::AccountId}:stateful-rulegroup/${Prefix}-nfw-drop"
                 - !Ref AWS::NoValue
+              # the optional NACL module (0.2.1): the kill switch removes REFLEX's own deny entries at once. It can DELETE entries of the one named ACL (never
+              # create or replace one), read the ledger to know which entries are ours, and write only proposal rows (the state change to rolled_back).
+              - !If
+                - HasNacl
+                - {Sid: NaclEntriesRemoveOnly, Effect: Allow, Action: "ec2:DeleteNetworkAclEntry", Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-acl/${NaclId}"}
+                - !Ref AWS::NoValue
+              - !If
+                - HasNacl
+                - {Sid: NaclDescribeCannotBeScoped, Effect: Allow, Action: "ec2:DescribeNetworkAcls", Resource: "*"}
+                - !Ref AWS::NoValue
+              - !If
+                - HasNacl
+                - {Sid: NaclLedgerRead, Effect: Allow, Action: "dynamodb:Query", Resource: [!GetAtt LedgerTable.Arn, !Sub "${LedgerTable.Arn}/index/state-index"]}
+                - !Ref AWS::NoValue
+              - !If
+                - HasNacl
+                - {Sid: NaclLedgerWrite, Effect: Allow, Action: "dynamodb:PutItem", Resource: !GetAtt LedgerTable.Arn, Condition: {"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["p-*"]}}}
+                - !Ref AWS::NoValue
               - Sid: NeverTheCustomersObjects
                 Effect: Deny
                 Action:
@@ -1061,6 +1079,11 @@ Resources:
                   - "network-firewall:CreateRuleGroup"
                   - "network-firewall:DeleteRuleGroup"
                   - "network-firewall:UpdateLoggingConfiguration"
+                  - "ec2:CreateNetworkAclEntry"
+                  - "ec2:ReplaceNetworkAclEntry"
+                  - "ec2:CreateNetworkAcl"
+                  - "ec2:DeleteNetworkAcl"
+                  - "ec2:ReplaceNetworkAclAssociation"
                   - "iam:*"
                   - "bedrock:*"
                 Resource: "*"

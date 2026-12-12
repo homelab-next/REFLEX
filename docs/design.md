@@ -490,7 +490,7 @@ The two link roles (the door, and the mint that only the normalise function may 
 
 - **What it does.** Sets the mode to `halted`; moves every rule from the enforce group back to the shadow group and every address from the block set to the watch set; refuses all promotion until a person sets the mode again. A snapshot is taken first, so "resume as before" is one roll-back.
 - **How it is pulled.** One command or one console action by a person with the right role. Or automatically by the circuit breaker: a CloudWatch alarm on the product's own blocked-request metric.
-- **What it depends on.** A separate, tiny function with its own role. It does not use the model, the queues, the ledger or the agent's code path. If the agent is broken, the kill switch still works.
+- **What it depends on.** A separate, tiny function with its own role. It does not use the model, the queues or the agent's code path, and it uses the ledger for one optional step only (0.2.1: removing REFLEX's own NACL entries when the NACL module is installed; that step comes after every WAF step and is caught on its own). If the agent is broken, the kill switch still works.
 - **The switch that needs no product at all.** The install page documents the manual equivalent: in the WAF console, set the enforce group's reference in the web ACL to "override to Count", or remove it. That works even if every part of this product has been deleted.
 
 ---
@@ -558,7 +558,7 @@ The principle: **one role per function, and the function that talks to the model
 | **validate** | read proposals, the policy, the never-block set; write verdicts | any firewall write; call Bedrock |
 | **apply** | read and update **only the product's own rule groups and IP sets** (and, when the optional Network Firewall module is installed, only its two stateful groups); write snapshots and ledger rows | touch any web ACL, firewall policy, or any rule group or IP set that is not the product's; call Bedrock |
 | **score** | read logs and the ledger; write scores and findings (a log-budget alert) | any firewall write |
-| **kill** | update the same named resources as apply (the two Network Firewall groups included, to return drop rules to alert); write the mode | everything else |
+| **kill** | update the same named resources as apply (the two Network Firewall groups included, to return drop rules to alert); write the mode; only when the NACL module is installed (0.2.1): delete entries of the ONE named network ACL, read that ACL, query the ledger, and write proposal rows (`PutItem` with a `p-*` LeadingKeys condition) | everything else; it can never create or replace a NACL entry |
 | **link** (approval mode B, optional, 0.2.0: the door behind API Gateway) | read the one signing secret; read the ledger and write a "used" marker, a decision row and a rate counter by `GetItem` and `PutItem` only; read the policy and the halt flag; write its events | list the ledger; any firewall write; the model; any other secret; invoke the approve function |
 | **link-mint** (optional, 0.2.0: invoked only by the normalise function) | read the one signing secret; read the ledger and write one link record by `GetItem` and `PutItem`; read the policy and the halt flag; write its events | everything else; it has no web address and no timer |
 | **approve** | mark one proposal approved or refused | be invoked by any of the product's own roles |

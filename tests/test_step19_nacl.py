@@ -410,3 +410,51 @@ def test_the_nacl_role_matches_design_section_8():
         assert cfn.as_list(o["Resource"]) == cfn.as_list(d["Resource"]), d["Sid"]
     assert seen == {"ChangeEntriesOfTheOneNamedAcl", "ReadAclsDescribeCannotBeScoped", "ReadNeverBlock", "NeverAnythingButEntries"}
     assert set(ours) - seen == {"WriteSnapshots", "ReadSnapshotsForRollback", "WriteAlerts", "ReadPolicyAndHaltFlag", "LedgerReadWrite", "NeverInvokeApprove", "OwnLogs"}
+
+
+# ---- 0.2.1: the kill switch removes REFLEX's own NACL entries itself, at once ------------------------------------------------------
+def test_the_kill_switch_removes_our_nacl_entries_at_once_and_only_ours(env, monkeypatch):
+    from reflex import kill
+    customer = [(100, False, "allow", "0.0.0.0/0", 443), (11, True, "deny", "192.0.2.9/32", 25)]
+    aws, cfg, acl = setup(env, monkeypatch, customer)
+    row = waiting_row(aws, cfg)
+    approve(aws, cfg, row)
+    run(aws, cfg)
+    assert (True, 10, "deny", "203.0.113.50/32", 22) in entries(acl)
+    out = kill.kill(aws, cfg, "2026-12-12T10:35:00Z")                     # no 15-minute wait for the NACL function
+    assert out["halted"] == 1 and out["nacl_removed"] == 1 and out["errors"] == []
+    assert entries(acl) == sorted([(False, 100, "allow", "0.0.0.0/0", 443), (True, 11, "deny", "192.0.2.9/32", 25)])
+    assert row["pk"] in pipe.ledger(aws, cfg, "rolled_back")
+    assert any(k.endswith("-nacl-kill.json") for k, _ in aws.list_keys(cfg.snapshot_bucket, "snapshots/", None, 100))
+
+
+def test_the_kill_switch_leaves_an_entry_that_was_changed_by_hand(env, monkeypatch):
+    from reflex import kill
+    aws, cfg, acl = setup(env, monkeypatch)
+    row = waiting_row(aws, cfg)
+    approve(aws, cfg, row)
+    run(aws, cfg)
+    ec2 = boto3.client("ec2")
+    ec2.replace_network_acl_entry(NetworkAclId=acl, RuleNumber=10, Protocol="6", RuleAction="deny", Egress=True, CidrBlock="198.18.0.0/24", PortRange={"From": 80, "To": 80})
+    out = kill.kill(aws, cfg, "2026-12-12T10:35:00Z")
+    assert out["nacl_removed"] == 0 and (True, 10, "deny", "198.18.0.0/24", 80) in entries(acl) and out["halted"] == 1
+
+
+def test_a_failing_nacl_step_is_caught_and_the_halt_flag_is_still_written(env, monkeypatch):
+    from reflex import kill
+    from reflex.aws_io import Aws
+    aws, cfg, acl = setup(env, monkeypatch)
+    monkeypatch.setattr(Aws, "describe_nacl_entries", lambda self, nid: (_ for _ in ()).throw(RuntimeError("ec2 down")))
+    out = kill.kill(aws, cfg, "2026-12-12T10:35:00Z")
+    assert out["halted"] == 1 and out["nacl_removed"] == 0 and any(e.startswith("network ACL entries removed") for e in out["errors"])
+
+
+def test_the_kill_role_may_only_delete_entries_of_the_one_acl_and_read_the_ledger(env):
+    import cfn
+    T = cfn.load()
+    on = {**cfn.defaults(T), "NaclId": "acl-0123456789abcdef0"}
+    sts = {s["Sid"]: s for s in cfn.role_statements(T, "KillRole", on) if "Sid" in s}
+    assert cfn.as_list(sts["NaclEntriesRemoveOnly"]["Action"]) == ["ec2:DeleteNetworkAclEntry"] and sts["NaclEntriesRemoveOnly"]["Resource"].endswith("network-acl/acl-0123456789abcdef0")
+    assert "NaclEntriesRemoveOnly" not in {s.get("Sid") for s in cfn.role_statements(T, "KillRole")}        # absent while the module is off
+    assert sorted(cfn.as_list(sts["NaclLedgerRead"]["Action"])) == ["dynamodb:Query"]
+    assert cfn.as_list(sts["NaclLedgerWrite"]["Action"]) == ["dynamodb:PutItem"] and sts["NaclLedgerWrite"]["Condition"]["ForAllValues:StringLike"]["dynamodb:LeadingKeys"] == ["p-*"]

@@ -1,6 +1,6 @@
 """THE KILL SWITCH: a separate, tiny function with its own role. It does not use the model, the
-queues, the ledger, the policy or any other part of the agent's code path; if the agent is broken,
-this still works. It needs only the firewall objects and two buckets.
+queues, the policy or any other part of the agent's code path; if the agent is broken,
+this still works. It needs only the firewall objects and two buckets (and, only for the optional NACL step, one ledger query).
 
 What it does, in this order (every step leaves the firewall no more able to block than the one before; each step
 is tried on its own, a failure is reported in `errors` and the alert, and the next step still runs):
@@ -8,7 +8,9 @@ is tried on its own, a failure is reported in `errors` and the alert, and the ne
     and turns every rule in the enforce group into a Count rule (from this write on nothing can block);
  2. moves every address in the block set to the watch set and empties the block set;
  3. moves the enforce group's rules (as Count) into the shadow group and empties the enforce group;
- 4. last, writes `halted` to the halt parameter, so promotion refuses until a person changes it.
+ 4. when the optional NACL module is installed, deletes REFLEX's own network ACL entries (only those the ledger records and that still match exactly;
+    this one step reads and writes the ledger, after every WAF step, and a failure of it cannot stop the next);
+ 5. last, writes `halted` to the halt parameter, so promotion refuses until a person changes it.
 If step 3 cannot be done (the shadow group is full, or was edited) the rules stay in the enforce group
 as Count rules: they are still not able to block. A hand edit never stops the kill switch: it re-reads
 and writes again."""
@@ -82,12 +84,23 @@ def nfw_to_alert(aws, cfg, now):
     return [k1, k2], len(lines)
 
 
+def nacl_remove_all(aws, cfg, now):
+    """Every entry of the optional NACL module that is still exactly what the ledger says REFLEX wrote is deleted now, as the roll back does (an entry
+    that is gone or was changed by hand is left alone and marked, never deleted). Returns how many were removed. Taking a deny away is always safe."""
+    from . import nacl
+    live = aws.describe_nacl_entries(cfg.nacl_id)
+    rows = [r for r in aws.query_state(cfg.ledger_table, "promoted", limit=500) if r.get("kind") == "nacl_deny" and r.get("nacl_entry")]
+    owned, drifted = nacl.nacl_reconcile(aws, cfg, live, rows, now)
+    mine = [r for r in rows if r not in drifted]
+    return nacl._nacl_remove(aws, cfg, mine, owned, now, "rolled_back", "the kill switch was pulled", "kill")
+
+
 def kill(aws: Aws, cfg: Config, now, reason="a person pulled the kill switch"):
     """The firewall steps first (every one of them makes the firewall less able to block), the halt flag last. Each step is
     tried on its own: a failure is written down and the next step still runs, so a throttled parameter store or one refused
     write can never leave the other steps undone."""
     n = cfg.names
-    out = {"halted": 0, "rules_to_count": 0, "addresses_moved": 0, "rules_moved": 0, "left_in_enforce": 0, "snapshots": [], "errors": []}
+    out = {"halted": 0, "nacl_removed": 0, "rules_to_count": 0, "addresses_moved": 0, "rules_moved": 0, "left_in_enforce": 0, "snapshots": [], "errors": []}
     before, moved = None, []
 
     def step(label, fn):
@@ -145,6 +158,11 @@ def kill(aws: Aws, cfg: Config, now, reason="a person pulled the kill switch"):
         if r:
             out["snapshots"] += r[0]
             out["nfw_returned"] = r[1]
+    # the optional NACL module: REFLEX's own deny entries are removed now (they used to wait for the NACL function's next run, up to 15 minutes)
+    if cfg.nacl_id:
+        r = step("network ACL entries removed", lambda: nacl_remove_all(aws, cfg, now))
+        if r is not None:
+            out["nacl_removed"] = r
     # the halt flag, last: promotion refuses until a person changes it
     if step("halt parameter written", lambda: aws.put_parameter(cfg.halt_param, "halted") or True):
         out["halted"] = 1

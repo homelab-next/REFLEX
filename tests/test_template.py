@@ -131,7 +131,7 @@ def test_shadow_group_holds_only_count_rules_and_the_acl_forces_count():
 
 
 NFW_ACTIONS = {"network-firewall:DescribeRuleGroup", "network-firewall:UpdateRuleGroup"}
-MODULE_ACTIONS = {"NormaliseRole": {"lambda:InvokeFunction"}, "ApplyRole": NFW_ACTIONS, "KillRole": NFW_ACTIONS}      # added when approval mode B is installed (it may invoke the one mint function)
+MODULE_ACTIONS = {"NormaliseRole": {"lambda:InvokeFunction"}, "ApplyRole": NFW_ACTIONS, "KillRole": NFW_ACTIONS | {"ec2:DeleteNetworkAclEntry", "ec2:DescribeNetworkAcls", "dynamodb:Query", "dynamodb:PutItem"}}      # the kill switch also removes REFLEX's own NACL entries (0.2.1)      # added when approval mode B is installed (it may invoke the one mint function)
 
 
 @pytest.mark.parametrize("role", sorted(ROLES))
