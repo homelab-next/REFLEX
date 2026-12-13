@@ -1,6 +1,6 @@
 # REFLEX: the response ladder (design for the next release)
 
-**A proposal, not yet approved.** Written 2026-12-12 at the owner's request, on version 0.4.2. **Revised 2026-12-13 to the owner's decision that every rung is placed automatically** (section 2 gives his words and what they reverse). **A design only: nothing here is built, no template or product code is changed, and nothing was run against any AWS account.** Every address, account id, fingerprint and name is invented (`203.0.113.0/24`, `111122223333`).
+**A proposal, not yet approved.** Written 2026-12-12 at the owner's request, on version 0.4.2. **Revised 2026-12-13 to the owner's decision that every rung is placed automatically** (section 2 gives his words and what they reverse), **and again that day to his two answers: fully automatic including Cut, easily reversible by people (section 17), and one first release with every rung, after the proofs in a test account (section 12).** **A design only: nothing here is built, no template or product code is changed, and nothing was run against any AWS account.** Every address, account id, fingerprint and name is invented (`203.0.113.0/24`, `111122223333`).
 
 The owner's question: "Is there a way to divert anomalies for aws agentic detection? Like trigger to kill connection once and pass to a forced MFA or to a honeypot or dmz enclave or to some other elevated level of protection?" The answer in outline was yes. This document is the full answer: what AWS really allows, what it does not, and a design that fits REFLEX's existing rules.
 
@@ -17,13 +17,13 @@ Weakest to strongest. **Every rung is placed automatically; none waits for a per
 | Rung | Name | What the visitor meets | Done by | Needs from the installer | Evidence asked (5.2) | Cost if wrong | Release |
 |---|---|---|---|---|---|---|---|
 | 0 | **Watch** | nothing; requests are counted | WAF Count (today) | nothing | none | none | built |
-| 1 | **Challenge** | a silent browser test; a browser passes in about a second, a script gets HTTP 202 and nothing else | WAF Challenge action | a web ACL on CloudFront or an ALB, HTTPS | an open episode | a short pause; **a legitimate non-browser client is refused** | **0.5.0** |
-| 2 | **Puzzle** | a CAPTCHA puzzle (HTTP 405 until solved) | WAF CAPTCHA action | the same | escalated, two independent signals, passed rung 1 and went on | a puzzle; a non-browser client is refused | **0.5.0** |
-| 3 | **Step-up sign-in** | the installer's sign-in page, again, with its second factor | WAF marks the request; an ALB listener rule runs the balancer's authenticate action | an ALB with an HTTPS listener, an identity provider (Cognito or OIDC), an application for signed-in users | two signals in two tactics, passed rung 2 and went on | must sign in again; anonymous parts of the site are closed to them | 0.6.0 |
-| 4 | **Guarded enclave** | the real application, from separate machines, behind tighter limits and full logging | the mark; a listener rule forwards to another target group | an ALB; an enclave target group the installer supplies | three signals; went on | slower, more closely logged, rate limited | 0.7.0 |
-| 5 | **Decoy** | not the real application | the mark; a listener rule forwards to another target group | an ALB; a decoy target group the installer supplies | three signals, one of them strong; went on | a real person is shown a fake and is recorded there | 0.7.0 |
-| 6 | **Block** | HTTP 403 | WAF Block, by a rule of the ladder group | nothing new | three signals with one strong, or four across three tactics; or a named signal (a jump) | refused | **0.5.0** |
-| 7 | **Cut** | an open connection stops | a network ACL entry (the existing optional module) | an ALB reached directly (no CloudFront), the NACL module | on rung 6 and still sending | every machine behind that address loses the site; uses one of very few rule slots | 0.5.1; see 3.3 |
+| 1 | **Challenge** | a silent browser test; a browser passes in about a second, a script gets HTTP 202 and nothing else | WAF Challenge action | a web ACL on CloudFront or an ALB, HTTPS | an open episode | a short pause; **a legitimate non-browser client is refused** | 0.5.0, after the proofs |
+| 2 | **Puzzle** | a CAPTCHA puzzle (HTTP 405 until solved) | WAF CAPTCHA action | the same | escalated, two independent signals, passed rung 1 and went on | a puzzle; a non-browser client is refused | 0.5.0, after the proofs |
+| 3 | **Step-up sign-in** | the installer's sign-in page, again, with its second factor | WAF marks the request; an ALB listener rule runs the balancer's authenticate action | an ALB with an HTTPS listener, an identity provider (Cognito or OIDC), an application for signed-in users | two signals in two tactics, passed rung 2 and went on | must sign in again; anonymous parts of the site are closed to them | 0.5.0, after the proofs |
+| 4 | **Guarded enclave** | the real application, from separate machines, behind tighter limits and full logging | the mark; a listener rule forwards to another target group | an ALB; an enclave target group the installer supplies | three signals; went on | slower, more closely logged, rate limited | 0.5.0, after the proofs |
+| 5 | **Decoy** | not the real application | the mark; a listener rule forwards to another target group | an ALB; a decoy target group the installer supplies | three signals, one of them strong; went on | a real person is shown a fake and is recorded there | 0.5.0, after the proofs |
+| 6 | **Block** | HTTP 403 | WAF Block, by a rule of the ladder group | nothing new | three signals with one strong, or four across three tactics; or a named signal (a jump) | refused | 0.5.0, after the proofs |
+| 7 | **Cut** | an open connection stops | a network ACL entry (the existing optional module) | an ALB reached directly (no CloudFront), the NACL module | on rung 6 and still sending | every machine behind that address loses the site; uses one of very few rule slots | 0.5.0, after the proofs |
 
 Three things in the outline the owner saw are different here, each for a reason given below: **session kill at the identity provider is not a rung** (3.2); **the enclave sits below the decoy**, because a real person wrongly sent to the enclave still gets the real application; and **Network Firewall is not a way to cut a connection** (3.3).
 
@@ -39,7 +39,8 @@ Three things in the outline the owner saw are different here, each for a reason 
 - **The mark cannot be forged or removed by the visitor, for four separate reasons** (section 6): WAF overwrites a header of the same name; a guard rule AWS itself recommends blocks any request that arrives already carrying a header of WAF's prefix; the mark's value is a random secret per install and per destination; and a mark only ever sends a request somewhere more restricted.
 - **What a rung is applied to is a fingerprint combination** (the JA4 TLS fingerprint with the exact user agent). Above rung 2 it is also bound to the addresses the behaviour came from. **The honest limit: a client that changes its fingerprint is a new visitor at rung 0** until the risk scorer joins it to the same actor again.
 - **How fast, honestly.** A named signal (a decoy hit, a planted credential used) reaches Block in the fast lane's own time, expected 2 to 15 seconds plus WAF's propagation. A climb by score takes the scorer's first run (minutes) to rung 1 and then about a minute a rung. All of these are **to prove in a test account**.
-- **The first release goes up to Block:** rungs 1, 2 and 6, automatic, with every safeguard, the overrule and the review queue. They need no load balancer rule, no identity provider and no marker. Step-up, enclave and decoy follow once a test account has shown that the marker reaches the balancer's rules (section 12).
+- **Easily reversible by people** is a requirement of its own (section 17): undo one placement, undo everything, or lift a hold, each in one step from the alert, the command line or the console, in effect in one WAF write (expected under a minute, **to prove**), each recorded and each tested.
+- **One first release, with every rung, after the proofs.** The owner chose to wait for the diversion proof. So 0.5.0 holds rungs 1 to 7, all automatic, and is not cut until the operator has run the proofs of section 15 in a test account, the marker reaching the balancer's rules first (section 12). The repository's own tests make no AWS call.
 - **Honest about what a challenge proves.** It proves a browser that runs scripts. An attacker driving a real browser passes. The cheap rungs sort scripts from browsers at once, and what happens next (solved, not solved, carried on regardless) is evidence the scorer did not have.
 
 ---
@@ -77,7 +78,7 @@ That decision reverses two things, and this section says so plainly.
 
 1. **It reverses this document's first draft,** which let the function place rungs 1 and 2 and required the approval record for rungs 3 to 5. Now every rung is automatic by default. The approval record is kept only for an installer who sets a ceiling (`ladder.person_above`).
 2. **It reverses the 0.4.2 rule that a risk score only proposes.** `docs/risk-design.md` says "a risk score only proposes" and "never blocks by itself". With the ladder in `enforce`, a score, joined by the independent signals of 5.2, places a subject on any rung up to Block and Cut with no person. Outside the ladder that rule stands as written: the scorer's other proposals still wait.
-3. **A network ACL entry may now be made without a person,** for rung 7 only and only where the NACL module is installed. `docs/design.md` says that module always needs a person. The safeguards are in 3.3 and the open point is owner question 3.
+3. **It reverses the NACL module's "always a person", for rung 7.** `docs/design.md` says a network ACL entry always needs a person. The owner confirmed on 2026-12-13 that Cut is automatic like the rest ("it needs to be fully automatic and easily reversible by humans"). So where the NACL module is installed the ladder may ask for an entry with no person, under 3.3's safeguards: only after Block was placed and the address is still sending, at most 4 entries, 60 minutes each. Every other use of that module still needs a person.
 4. **A fingerprint may now be acted on without a person, to rung 2.** `docs/design.md` (question 9) says the product never blocks on a fingerprint alone. That rule is **kept for Block**: above rung 2 a subject must also name the addresses the behaviour came from (5.4, safeguard 6), so a ladder block is "this fingerprint and user agent from these addresses", narrower than today's address block. But a Challenge **is a block for a client that cannot run scripts**, and rungs 1 and 2 take a fingerprint subject with no address, so they take it only when it is rare (4.2) and matched no established client.
 5. **A third rule group.** The enforce group's self-check accepts Block and nothing else; that fence stays. Challenge, CAPTCHA, the marker and the ladder's own Block live in their own group, which the installer can remove from the web ACL without touching the other two.
 
@@ -300,7 +301,7 @@ So, exactly:
 - **The ladder function writes only rows 2….** WAF replaces a rule group's rules as a whole, so the function reads the group, keeps rule 1 and rules a to f byte for byte, and its self-check refuses any write in which they differ from the hash the template stored. It never learns the secrets as values; they are just part of rules it must not alter.
 - **Marks are Count, so evaluation goes on** to anything after the group; and they are ordered weakest to strongest so that, if a request ever carried two labels, the strongest header is the one inserted.
 - **The challenge covers every request from the subject, not only page loads.** AWS's best-practice page advises putting Challenge on `GET` requests for HTML only, because other requests cannot run the script. For a suspect that advice is the wrong way round: a rule scoped to HTML page loads would let a script through untouched by asking for JSON. So the subject is refused everything until its browser has passed on a page load. **What a real person sees:** a moment's pause on the next page load; but a page already open whose scripts call the server gets HTTP 202 answers until the page is reloaded. That is stated on the install page.
-- **Rungs 1, 2 and 6 need no mark** and so no load balancer rule. That is why the first release can go up to Block.
+- **Rungs 1, 2 and 6 need no mark** and so no load balancer rule. An install with no balancer rules still has those three.
 - **The function still writes no Block itself.** Its self-check accepts Count with a ladder label for the rows it writes and nothing else; the Block is the template's rule f acting on label 6, and safeguard 6 means that label is only ever on a bound subject.
 
 ### 6.3 The listener rules, created once by the template
@@ -322,7 +323,7 @@ What AWS documents about these: rules are evaluated lowest number first and the 
 
 **Honest limits of the first routing release.** One application target group behind the step-up rule and one enclave: a listener that routes by path or host to several target groups needs one step-up rule per route, which the installer adds by hand from the guide. The provider's sign-in page is on the provider's own domain and does not pass this web ACL.
 
-**To prove in a test account before any of 6.3 is built:** that a header WAF inserts on an ALB web ACL is visible to that ALB's listener rules. AWS's security blog says a load balancer "can read the headers and route"; the load balancer's own guide does not mention it. Everything from rung 3 up rests on this, and it is the first test of release 0.6.0.
+**To prove in a test account before any of 6.3 is built:** that a header WAF inserts on an ALB web ACL is visible to that ALB's listener rules. AWS's security blog says a load balancer "can read the headers and route"; the load balancer's own guide does not mention it. Rungs 3, 4 and 5 rest on this, and it is the first proof before the first release (section 12).
 
 ### 6.4 With CloudFront in front
 
@@ -475,7 +476,7 @@ Each move is one outbound event (the existing entity-management class, the place
 | **ladder-check** (new, with routing) | describe listeners, rules, target groups, target health, and the instances and security groups behind them | any write anywhere but its own findings |
 | **risk** (changed) | also invoke the ladder function | unchanged |
 | **kill** (changed) | also update the ladder group | unchanged |
-| **nacl-apply** (changed, 0.5.1) | also act on a rung-7 placement row that its validator has recomputed | unchanged: still the one ACL the installer names |
+| **nacl-apply** (changed) | also act on a rung-7 placement row that its validator has recomputed | unchanged: still the one ACL the installer names |
 | **fast** (changed) | its log group gains one subscription filter that calls the ladder function | unchanged |
 
 The existing template test that fails the build when a role gains a forbidden action is extended to these.
@@ -504,7 +505,7 @@ A rule group's capacity is fixed when it is created, so the existing two groups 
 | the enclave rate rule | 3 |
 | **16 subjects and the rest** | **about 96** |
 
-REFLEX's own estimator adds one unit per logical statement and would say about 130. **Default `LadderCapacity`: 150; WAF's CheckCapacity is the authority, as today.** With the existing 650 and 550 that reserves **1350 of the web ACL's included 1500, leaving 150** for the installer's own rules. That is tight: AWS's core rule set alone is 700. An installer who needs room lowers the other two at a fresh install, or accepts the charge below. A bound subject costs 6 and an entity above rung 2 has two rules, so 16 entities all above rung 2 would need about 190: **the cap of 16 counts rules, not entities**, and the function refuses a write CheckCapacity would refuse. The first release needs only the subjects and rules a, b and f, but the capacity is set once, for all the rungs.
+REFLEX's own estimator adds one unit per logical statement and would say about 130. **Default `LadderCapacity`: 150; WAF's CheckCapacity is the authority, as today.** With the existing 650 and 550 that reserves **1350 of the web ACL's included 1500, leaving 150** for the installer's own rules. That is tight: AWS's core rule set alone is 700. An installer who needs room lowers the other two at a fresh install, or accepts the charge below. A bound subject costs 6 and an entity above rung 2 has two rules, so 16 entities all above rung 2 would need about 190: **the cap of 16 counts rules, not entities**, and the function refuses a write CheckCapacity would refuse. The capacity is set once, for all the rungs.
 
 ### 10.2 What it costs
 
@@ -546,24 +547,58 @@ Not REFLEX's costs, but the installer must see them: the decoy's and the enclave
 
 ## 12. Releases (question 10)
 
-Each release is useful alone, off by default, and observe before enforce. **Every rung in every release is automatic**; none is shipped first as "propose only".
+**The owner's answer, 2026-12-13: "We can wait for diversion proof."** So there is one first release, it holds every rung, and it is not cut until the proofs have been run. Off by default; observe before enforce; every rung automatic.
+
+**Two kinds of evidence, kept apart.** The repository's tests make **no AWS call**, ever: they prove REFLEX's own logic against stand-ins (12.2). What AWS really does is proved **by the operator, by hand, in a test account** (12.1), and written into the release notes with the date. Neither replaces the other.
+
+| Step | What | Who |
+|---|---|---|
+| **1. Build, proved offline** | everything in the row below, with the tests of 12.2 green | the build; no AWS call |
+| **2. The proofs** | 12.1, in order. Proof 1 first: if it fails, stop, because rungs 3 to 5 as designed do not exist (the fallback is origin selection at CloudFront, 3.4, a different design) | the operator, in the test account |
+| **3. Release 0.5.0** | cut only when proofs 1 to 9 passed, or the document was changed to what they showed | |
+| **4. Observe, then enforce** | on the real install: `observe` for a week (proof 11 reads it), then `enforce` | the installer |
 
 | Release | What | Needs from the installer |
 |---|---|---|
-| **0.5.0 The ladder to Block: rungs 1, 2 and 6** | the third rule group with the guard and rules a, b and f; the `ladder` section of the policy; the ladder function and role; subjects wide, bound and `addr`; Challenge, CAPTCHA, Block; the evidence table; dwell; the four jumps; caps; the breaker; never-touch; expiry and renewal; the fast path; the alert on every move; the overrule and its hold; the review queue; observe and enforce; the review; kill switch; report lines; the `challenge_unsolved` observation | `Ladder=true` at install; a web ACL on CloudFront or an ALB; an approved risk baseline before `enforce` by score; `FastLane=true` for the fast path; the never-touch addresses |
-| **0.5.1 Rung 7, Cut** | the rung-7 placement row; `nacl-apply` accepting it; the "still sending" test; the ladder's 4 slots | the NACL module, an ALB reached directly |
-| **the test account** | section 15, item 1 first: the marker reaches the listener rules. **A gate for everything below** | an account that holds nothing else, an afternoon |
-| **0.6.0 Rung 3, Step-up** | the marker rules c; the secrets; the step-up listener rule; the routing check as a gate | an ALB HTTPS listener, an identity provider, a single application target group |
-| **0.7.0 Rungs 4 and 5** | the enclave and decoy marker and listener rules; the enclave rate rule; the isolation checks as a gate; the acknowledgement; `jump_to: 5` allowed | the target groups |
+| **0.5.0 The whole ladder, rungs 1 to 7** | the third rule group with the guard and rules a to f; the secrets; the three listener rules; the `ladder` section of the policy; the ladder function and role; the routing and isolation checks as gates; subjects wide, bound and `addr`; Challenge, CAPTCHA, step-up, enclave, decoy, Block, Cut through `nacl-apply`; the evidence table; dwell; the four jumps; caps; the breaker; never-touch; expiry and renewal; the fast path; the alert on every move with its undo; the three undos of section 17; the review queue; observe and enforce; the review; kill switch; report lines | `Ladder=true`; a web ACL on CloudFront or an ALB; an approved risk baseline before `enforce` by score; `FastLane=true` for the fast path; the never-touch addresses. **Each further rung only if its part is there**: an HTTPS listener and an identity provider (3); the enclave and decoy target groups and the acknowledgement (4, 5); the NACL module and a balancer reached directly (7). A rung whose part is missing is skipped |
 | **later** | origin selection at CloudFront; per-route step-up rules; a token-keyed rate rule; subjects from the token label for installs that run the managed bot groups | |
 
-**Can step-up, enclave and decoy be in the first release? No, and the reason is one fact.** All three rest on a header that WAF inserts being visible to the balancer's listener rules. AWS says so in a blog post and not in the load balancer's guide (6.3). If it were not so, a "diverted" attacker would simply reach the real application: the failure is silent and open. Under the first draft a person stood between that doubt and a real visitor; now nothing does, so the proof must come first. It is small: one test, in an account that holds nothing else. **If the owner runs it before 0.5.0 is cut and it passes, rung 3 can move into 0.5.0**, because the step-up needs nothing else unproven except the provider's behaviour (section 15, item 2). Rungs 4 and 5 should still wait a release: they also need the isolation checks, and the cost of being wrong there is the highest on the ladder.
+**Said plainly: this is a large first release**, against the habit of small ones. It is the owner's choice, and the mitigation is the order inside it: the build can still be made rung by rung behind the offline tests, and `observe` on real traffic comes before any rung acts.
 
-**Why this first release.** It is the whole mechanism (records, evidence, dwell, jumps, caps, breaker, expiry, overrule, queue, observe) on the three rungs that need nothing from the installer but a web ACL, and it already answers the owner's point: a scripted or agent-driven attacker is tested in seconds and refused without anyone awake. Everything later adds a destination, not a mechanism.
+### 12.1 The proofs, in the order to run them
 
-**Why Cut is second and not first.** Block already stops every HTTP request (3.3); Cut adds only the open WebSocket and the transfer in progress, and it is the one automatic write to something that is not REFLEX's own object.
+Each line names the items of section 15 it covers. A proof passes when what the operator saw matches the design, or the design was changed to match.
 
-### 12.1 Proved offline (the repository's tests make no AWS call)
+| # | Proof | Section 15 items | If it fails |
+|---|---|---|---|
+| 1 | **The marker reaches the balancer's listener rules**, for a forward and for an authenticate action | 1 | **stop.** Rungs 3 to 5 need another design |
+| 2 | The mark cannot be forged: the guard blocks a client's own header; two marker rules; the Count override still inserts | 3, 4, 5 | the guard or the manual stop is reworked |
+| 3 | Challenge, CAPTCHA and the ladder's Block on a fingerprint subject; the JA4 exact match; what the log shows for a solve | 6, 7, 18 | the "solved and went on" gate is reworked |
+| 4 | Capacity, and how long WAF takes to apply a rule group write; the 30-second dwell against it | 8, 9, 16 | `LadderCapacity` or the dwell changes |
+| 5 | The fast path: the third subscription filter, and its seconds | 17 | the ladder runs at the scorer's pace and says so |
+| 6 | Step-up with a real provider: the redirect back, `prompt=login`, expiry halfway, the provider down | 2 | rung 3's install page changes, or rung 3 is held back |
+| 7 | Enclave and decoy: the forwards, no healthy target, the access-log field, the describe permissions | 14, 15 | the checks or 7.3's table change |
+| 8 | Cut: a network ACL entry from a placement ends an open WebSocket and nothing else; removal restores it | 13, 19 | rung 7 is held back |
+| 9 | **The three undos, timed** (section 17): from the command to the visitor's next request reaching the application | 21 | the times in section 17 are corrected before release |
+| 10 | Only for those install shapes: CloudFront in front (B and C); log redaction of the inserted header | 10, 11, 12 | that shape is not offered |
+| 11 | The breaker's measures over a quiet week in `observe`, on the real install | 20 | **not a gate for the release; a gate for `enforce`** |
+
+**What the operator needs for the test account.**
+
+- **An account that holds nothing else**, with a billing alarm; one Region. No real data, no real users, no link to any other network.
+- **A balancer that can do all of it:** an Application Load Balancer with an HTTPS listener (so a certificate for a name the operator controls), reached directly, in a VPC of its own with the one network ACL the NACL module is given.
+- **Three target groups, each answering with its own name** ("application", "enclave", "decoy"), so that which one answered is plain in the response. The application one must also hold a WebSocket open for proof 8.
+- **An identity provider:** a Cognito user pool with one test user and a second factor switched on.
+- **A web ACL on the balancer with logging**, and the REFLEX stack with `Ladder`, `FastLane`, `LadderRouting` and the NACL module on, in `enforce`, with a baseline approved for the test.
+- **Clients:** a browser, a command-line client with a fingerprint of its own, something that can hold a WebSocket, and a second address to play "another client".
+- **A stopwatch and the WAF log**: most proofs are "send this, see which target answered, read the log record".
+- **Cost:** balancer hours (about $0.54 a day at list price), the WAF charges of 10.2 pro rata, and three small targets. Delete the stack and the account's resources when done.
+
+REFLEX's rule that it is never run against an account by the build stands: the operator runs these, by hand, and nothing in the repository calls AWS.
+
+### 12.2 Proved offline (the repository's tests make no AWS call)
+
+These are run by the build. They never reach AWS and never will; what AWS itself does is 12.1.
 
 | Test | Holds |
 |---|---|
@@ -586,13 +621,17 @@ Each release is useful alone, off by default, and observe before enforce. **Ever
 | IAM, from the template | the ladder role names one rule group and its address sets; no role has a load balancer, identity, CloudFront or secret action; the ladder role cannot write the approvals table or any network ACL |
 | observe | no WAF write; one "would have" row per decision |
 | kill | the group returns to guard and label rules only, holds included |
+| undo one | from each rung: one call puts the subject at rung 0 in one write, with a hold; the record, the ledger event and the outbound event exist; the function does not place it again while the hold lasts; the event lists what the visitor met |
+| undo everything | one call empties the group and asks for the ladder's network ACL entries to be removed; it works with the ladder function switched off; the ladder stays in `observe` until a person resumes it |
+| lift a hold | one call ends the hold; the entity can be moved again at the next run and not before; lifting a hold that does not exist changes nothing and says so |
+| the alert carries its undo | every upward move's event holds the placement id and the exact undo command; with the approval link on, a link that undoes that placement and nothing else |
 | the lab | the existing loopback stand-in for WAF learns Challenge (202 until a token), CAPTCHA, the label and the ladder's Block; the harmless actors (browser, monitor, crawler, backup job, command-line client) are never placed, **and the test states which of them a wrong rung 1 would refuse**; a scripted attacker that takes a hint path is blocked in one step |
-| cut (0.5.1) | no rung-7 row for a proxy or shared address, for an entity of several addresses, or before the "still sending" count; never more than 4 |
-| routing (0.6.0 on) | the template's listener rules, read as text: conditions, action order, cookie name, priorities; the routing check against a fake describe answer for each failure in 7.3; a rung whose check is red takes no placement |
+| cut | no rung-7 row for a proxy or shared address, for an entity of several addresses, or before the "still sending" count; never more than 4 |
+| routing | the template's listener rules, read as text: conditions, action order, cookie name, priorities; the routing check against a fake describe answer for each failure in 7.3; a rung whose check is red takes no placement |
 
-### 12.2 Out, explicitly
+### 12.3 Out, explicitly
 
-Session revocation at the identity provider by REFLEX. Network Firewall as a rung. Any placement the function cannot expire. Any jump on a score. A wide fingerprint subject above rung 2. Any step-up, enclave or decoy before the marker is proved in a test account. Building, supplying or naming a decoy. Anything on API Gateway, AppSync or App Runner beyond address subjects at rung 1. Subjects keyed on a cookie. A model anywhere in the decision. Per-visitor notices on a decoy. IPv6 for `addr` subjects in the first release (fingerprint subjects do not care which protocol carried them).
+Session revocation at the identity provider by REFLEX. Network Firewall as a rung. Any placement the function cannot expire. Any jump on a score. A wide fingerprint subject above rung 2. Any release before the proofs of 12.1. A placement that cannot be undone in one step. Building, supplying or naming a decoy. Anything on API Gateway, AppSync or App Runner beyond address subjects at rung 1. Subjects keyed on a cookie. A model anywhere in the decision. Per-visitor notices on a decoy. IPv6 for `addr` subjects in the first release (fingerprint subjects do not care which protocol carried them).
 
 ---
 
@@ -707,7 +746,7 @@ Confirmed as the outline had it: WAF can mark with an inserted header; a listene
 
 ## 15. To prove in a test account
 
-By the operator, in an account that holds nothing else. None of these is settled by a page read here. **The first is a gate: no rung above 2 that diverts (3, 4, 5) is built until it passes**, and with automatic placement nothing else stands between that doubt and a real visitor.
+By the operator, in an account that holds nothing else. None of these is settled by a page read here. **They are the gate for the first release** (the owner, 2026-12-13: "We can wait for diversion proof"); section 12.1 gives the order to run them in and what the test account needs. The first, the marker reaching the listener rules, comes first because rungs 3 to 5 do not exist without it.
 
 1. **A header WAF inserts on an ALB web ACL is seen by that ALB's listener rules**, for forward and for authenticate. (Stated only in an AWS blog post.)
 2. With the step-up rule: the provider's redirect back to `/oauth2/idpresponse` is handled when the mark is the rule's only condition; `prompt=login` really asks again; what the visitor gets if his placement expires halfway through signing in; the error codes when the provider is down.
@@ -727,30 +766,78 @@ By the operator, in an account that holds nothing else. None of these is settled
 16. Every time in the example history: from the behaviour to rung 1 by score (expected 2 to 6 minutes, the risk design's budget for WAF-log signals plus WAF's propagation); from a named signal to Block by the fast path (expected 2 to 15 seconds plus propagation); and whether a 30-second dwell is longer than WAF takes to apply the previous write (item 9), since a dwell shorter than propagation would be a dwell on a rung not yet in force.
 17. The fast path: a third subscription filter on the fast lane's log group matching the ladder's labels; that a record's `challengeResponse` or `captchaResponse` arrives in it soon enough to count as "solved".
 18. The ladder's Block: a label-matched Block in the ladder group refuses the request when the group sits where the install page puts it, and the existing circuit breaker's metric can count it.
-19. Rung 7 (0.5.1): a network ACL entry made from a placement row ends an open WebSocket from that address and nothing else; removal at expiry restores it.
+19. Rung 7: a network ACL entry made from a placement row ends an open WebSocket from that address and nothing else; removal at expiry restores it.
 20. The breaker's measures on real traffic in `observe`: how often each would have tripped in a quiet week. The defaults are guesses until then.
+21. The three undos of section 17, timed from the command to the visitor's next request reaching the application: undo one from each rung; undo everything; lift a hold. And for Cut: how long after the entry is removed the address can connect again.
 
 ---
 
 ## 16. Questions only the owner can answer
 
-**Answered by the owner's decision of 2026-12-13 and dropped from this list:** whether a score may act with no person (yes, to the top); the automatic ceiling (none by default); whether a person may jump several rungs (anyone may overrule to any rung); whether an approved rung renews (there are no approved rungs by default); rung 1 alone or with rung 2 (both, and Block). Recommendations of the first draft that nothing has changed are kept as decided unless the owner says otherwise: enclave below decoy; session revocation as a prepared command only; no Network Firewall rung; the template creates the listener rules; the read-only routing check; origin selection and token-label subjects later; the note to AWS Support in the deploy guide.
+**Answered 2026-12-13, first:** "I feel like reflex needs another rung up before it requires human ... I think it should go all the way to top." Every rung is automatic; no ceiling by default; anyone may overrule to any rung.
 
-What remains. **F** marks those that shape the first release (0.5.0).
+**Answered 2026-12-13, second:** "I think it needs to be fully automatic and easily reversible by humans. We can wait for diversion proof." This settles two questions that were open here and they are removed from the list:
 
-| # | | Question | Recommendation |
-|---|---|---|---|
-| 1 | **F** | First release: rungs 1, 2 and 6 now, and step-up only after the test-account proof? Or hold 0.5.0 until the proof is run so that step-up ships with it? | **Ship 1, 2 and 6 first.** They need nothing unproven. Run the one test (section 15, item 1) meanwhile; if it passes before the release is cut, add rung 3 |
-| 2 | **F** | The evidence asked per rung (5.2): two signals for the puzzle and step-up, three for the enclave, three with one strong for decoy and Block (or four across three tactics). Too strict, too loose? | **Start there, in `observe` on real traffic for a week**, and move the numbers from what would have happened. They are settings |
-| 3 | | Cut with no person. It is the one automatic write to an object that is not REFLEX's own (IAM can name only the whole ACL), it keys on an address, and Block already stops HTTP. All the way to the top includes it; is that meant? | **Yes, but second (0.5.1), opt-in by installing the NACL module, 4 slots, 60 minutes.** If the owner would rather keep one rung for people, this is the one |
-| 4 | **F** | A jump goes to Block by default. Should it go to the decoy where one is installed, so that a scripted attacker (who never passes rung 1) can be studied? | **Block by default; `jump_to: 5` as the installer's choice** from 0.7.0. A decoy by jump is the most automatic deception on the ladder |
-| 5 | **F** | The breaker drops everything to rung 1 and re-arms by itself after its recorded term (30 minutes, doubling). Should a second trip instead stay down until a person re-arms? | **Re-arm by itself.** Staying down would make a person the bottleneck again, and an attacker could arrange it. Every trip is a High alert and a person may hold it |
-| 6 | **F** | May a fingerprint combination be challenged and puzzled automatically with no address (the wide subject), given that a challenge refuses a non-browser client? | **Yes, to rung 2 only, with the 4.2 tests.** Without it a client that hops address starts from nothing each time |
-| 7 | **F** | Bound above rung 2: an attacker who changes address falls back to the puzzle until the scorer has behaviour from the new address. Accept that, to stop the ladder being turned on a victim who shares a fingerprint? | **Yes.** It is the main defence against steering now that no person checks |
-| 8 | **F** | Should an established client ever be blocked or diverted automatically? | **Yes, on one more signal and a strong one** (5.2). A taken-over partner machine is a real case; the never-touch list is for those who must never be touched |
-| 9 | **F** | The terms: 60 minutes for rungs 1, 2 and 7; 4 hours for 3 to 5; 24 hours for Block; "never" refused on the ladder. | **Yes.** Nobody chose these placements, so each should end by itself; renewal needs new evidence |
-| 10 | **F** | A hold by overrule: may a hold downwards be "until I lift it"? | **Yes downwards, never upwards.** A person who says "leave this one alone" should not have to say it again; the alert suggests the never-touch list instead |
-| 11 | **F** | A third rule group of 150 WCU, leaving 150 of 1500 for the installer's own rules; and with bound subjects the 16 places are rules, not entities. | **Yes**, created only with `Ladder=true`; say the squeeze plainly at install. Revisit when AWS's 2,500 included arrives |
-| 12 | **F** | Should Challenge cover every request from a subject, or page loads only as AWS advises? | **Every request.** Page-loads-only lets a script through by asking for JSON. The price is a broken open page until reload |
-| 13 | | The fast path needs the fast lane installed. Should `Ladder=true` require `FastLane=true`? | **No, but say what is lost**: without it only the scorer's pace, minutes. The owner's reason for this revision is speed, so the install page should recommend both |
-| 14 | | The acknowledgement before rungs 4 and 5 (`ladder.diversion_acknowledged`), now that nobody looks before a visitor is diverted? | **Yes, and worded for that**: the installer confirms, once, that fixed rules may divert a visitor with no person involved |
+- **Cut with no person? Yes.** Rung 7 is automatic like the rest, with its safeguards (section 2, point 3; 3.3). It also adds a requirement, section 17.
+- **First release up to Block now, or wait for the proof? Wait.** One first release with every rung, after the proofs (section 12).
+
+Recommendations of the first draft that nothing has changed are kept as decided unless the owner says otherwise: enclave below decoy; session revocation as a prepared command only; no Network Firewall rung; the template creates the listener rules; the read-only routing check; origin selection and token-label subjects later; the note to AWS Support in the deploy guide.
+
+What remains. All of it shapes the first release, since there is now one.
+
+| # | Question | Recommendation |
+|---|---|---|
+| 1 | The evidence asked per rung (5.2): two signals for the puzzle and step-up, three for the enclave, three with one strong for decoy and Block (or four across three tactics). Too strict, too loose? | **Start there, in `observe` on real traffic for a week**, and move the numbers from what would have happened. They are settings |
+| 2 | A jump goes to Block by default. Should it go to the decoy where one is installed, so that a scripted attacker (who never passes rung 1) can be studied? | **Block by default; `jump_to: 5` as the installer's choice** where a decoy is installed. A decoy by jump is the most automatic deception on the ladder |
+| 3 | The breaker drops everything to rung 1 and re-arms by itself after its recorded term (30 minutes, doubling). Should a second trip instead stay down until a person re-arms? | **Re-arm by itself.** Staying down would make a person the bottleneck again, and an attacker could arrange it. Every trip is a High alert and a person may hold it |
+| 4 | May a fingerprint combination be challenged and puzzled automatically with no address (the wide subject), given that a challenge refuses a non-browser client? | **Yes, to rung 2 only, with the 4.2 tests.** Without it a client that hops address starts from nothing each time |
+| 5 | Bound above rung 2: an attacker who changes address falls back to the puzzle until the scorer has behaviour from the new address. Accept that, to stop the ladder being turned on a victim who shares a fingerprint? | **Yes.** It is the main defence against steering now that no person checks |
+| 6 | Should an established client ever be blocked or diverted automatically? | **Yes, on one more signal and a strong one** (5.2). A taken-over partner machine is a real case; the never-touch list is for those who must never be touched |
+| 7 | The terms: 60 minutes for rungs 1, 2 and 7; 4 hours for 3 to 5; 24 hours for Block; "never" refused on the ladder. | **Yes.** Nobody chose these placements, so each should end by itself; renewal needs new evidence |
+| 8 | A hold by overrule: may a hold downwards be "until I lift it"? | **Yes downwards, never upwards.** A person who says "leave this one alone" should not have to say it again; the alert suggests the never-touch list instead |
+| 9 | A third rule group of 150 WCU, leaving 150 of 1500 for the installer's own rules; and with bound subjects the 16 places are rules, not entities. | **Yes**, created only with `Ladder=true`; say the squeeze plainly at install. Revisit when AWS's 2,500 included arrives |
+| 10 | Should Challenge cover every request from a subject, or page loads only as AWS advises? | **Every request.** Page-loads-only lets a script through by asking for JSON. The price is a broken open page until reload |
+| 11 | The fast path needs the fast lane installed. Should `Ladder=true` require `FastLane=true`? | **No, but say what is lost**: without it only the scorer's pace, minutes. The owner's reason for this revision is speed, so the install page should recommend both |
+| 12 | The acknowledgement before rungs 4 and 5 (`ladder.diversion_acknowledged`), now that nobody looks before a visitor is diverted? | **Yes, and worded for that**: the installer confirms, once, that fixed rules may divert a visitor with no person involved |
+| 13 | Undo from the alert: a link that undoes one placement in one click needs the optional approval link, which is an inbound door. Without it the alert carries the command as text. Is the command enough by default? | **Yes by default; the link where the installer already has the approval link on.** Do not open a door only for this |
+| 14 | After "undo everything", the ladder stays in `observe` until a person resumes it. Or should it resume by itself after a recorded term, like the breaker? | **Stay in `observe`.** A person who pulled everything back meant it; the breaker is the automatic one |
+
+---
+
+## 17. Undo: easily reversible by people
+
+**The owner's requirement, 2026-12-13: "fully automatic and easily reversible by humans."** The ladder acts with no person; so a person must be able to take any of it back in one step, from wherever they already are, without knowing how the ladder works. This section is that requirement. It adds no new power: each undo is the overrule of 5.5 or the kill switch of 7.4, given a short name and put where the person is.
+
+### 17.1 The three undos
+
+| Undo | One step, from each place a person already is | What it does | In effect after | What is recorded |
+|---|---|---|---|---|
+| **One placement** | **The alert**: every upward move's event carries the placement id and the exact command; with the approval link on, also a link that undoes that placement and nothing else. **The command line**: `reflex ladder undo <placement>`. **The console**: the approve function, called with the placement id (the existing mode A) | the entity goes to rung 0 in one WAF write, both its rules removed, and is held there (24 hours unless the person says otherwise, or "until I lift it") | the call (seconds) plus WAF's time to apply a rule group write: expected under a minute, **to prove** (section 15, items 9 and 21). For rung 7 also the removal of the network ACL entry by `nacl-apply`, expected at once (**to prove**) | a record in the approvals table (who, when, from which rung, the reason if given, the hold's expiry); a ledger event on the placement; an outbound event, so the undo is as visible as the placement was |
+| **Everything** | **The alert**: every High event carries this command too. **The command line**: `reflex ladder undo --all`. **The console**: the existing kill action | the ladder group is written back to its template rules (every subject at rung 0, holds cleared), the ladder's network ACL entries are removed, and `ladder.mode` goes to `observe`: decisions are still recorded as "would have", nothing is placed until a person resumes | the same single WAF write; the NACL removals beside it | who and when; the group's hash before and after and the snapshot; one High outbound event; the list of placements that were live |
+| **Lift a hold** | **The alert** that announced the overrule carries it. **The command line**: `reflex ladder lift <placement>`. **The console**: the approve function | ends a person's hold now instead of at its recorded time. Nothing is written to WAF: the entity is simply an ordinary visitor again, and is placed again only if the evidence asks | at once for the record; the function sees it on its next run, within a minute | the record is closed in the approvals table with who and when; a ledger event; an outbound event |
+
+Rules that hold for all three:
+
+- **One person, one step, no second approval.** Undoing is always toward less restriction, so it never needs the wide-action rule.
+- **Undo everything does not depend on the ladder function.** It is the kill function, which is separate. If the ladder function is down, undoing one placement is not available and the alert says "use undo --all". With no product at all, the manual stop of 7.3 stands: remove the ladder group's reference from the web ACL.
+- **An undo is itself reversible.** It is an overrule; lifting its hold, or an overrule back up through the approve function, takes it back. `reflex ladder resume` puts the mode back after undo --all.
+- **The function cannot undo an undo.** While the hold lasts no score, jump or breaker moves the entity (5.5).
+- **Undoing teaches.** The pair is treated as an established client for 30 days, the alert suggests the never-touch list, and two undos in an hour trip the breaker (5.4).
+
+### 17.2 What cannot be taken back, and how that is shown
+
+Undo stops what happens next. It does not change what already happened.
+
+| Already happened | Why it cannot be undone | How it is shown |
+|---|---|---|
+| **He saw the decoy**, and whatever he typed there was received by it | the responses were sent; the decoy's own logs are the installer's | the undo's event and the queue entry say **"met the decoy: N requests, first at, last at"**, counted from the WAF log's labels, so the installer can decide what he is told and what is deleted |
+| **Requests were refused** (202, 405, 403) and whatever they would have done did not happen | WAF does not replay a request | the same event: refused N, by rung. A page left open stays broken until reloaded |
+| **He was made to sign in again**, and the provider recorded it | the sign-in happened at the provider | "step-up: from, to". The extra session cookie simply stops being asked for |
+| **A connection was cut** | removing the network ACL entry lets him connect again; it does not restore the connection | "cut: from, to", and that others behind the address were cut too |
+| **Requests in the gap** between the command and WAF applying it | propagation | the event gives both times: asked, and write done |
+| **CAPTCHA attempts were charged** | AWS's charge | in the weekly report's cost line |
+| **A person waited** while nobody had yet read the alert | the ladder does not wait for people, in either direction | the queue shows how long each placement stood before a person looked |
+
+### 17.3 How it is proved
+
+Offline, by the build (12.2: "undo one", "undo everything", "lift a hold", "the alert carries its undo"). In the test account, by the operator, with a stopwatch (12.1, proof 9; section 15, item 21): from each rung, undo, and time until the visitor's next request reaches the application; undo everything with twelve subjects placed; lift a hold and see the next placement happen. **The times in 17.1 are expectations until then.**
