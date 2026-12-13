@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>REFLEX: the response ladder (design mock-up)</title>
+<style>
+  :root { --ink:#1b1f24; --dim:#57606a; --line:#8c959f; --soft:#d0d7de; --bg:#ffffff; --panel:#f6f8fa;
+          --auto:#0b5cad; --person:#9a3c00; --stop:#a40e26; --ok:#1a6b2f; }
+  html { background:var(--bg); color:var(--ink); font:14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  body { max-width:1240px; margin:0 auto; padding:16px 20px 40px; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  h2 { font-size:16px; margin:28px 0 6px; border-bottom:1px solid var(--soft); padding-bottom:3px; }
+  p { margin:6px 0; max-width:100ch; }
+  .note { color:var(--dim); }
+  table { border-collapse:collapse; width:100%; margin:8px 0; font-size:13px; }
+  th, td { border:1px solid var(--soft); padding:4px 7px; text-align:left; vertical-align:top; }
+  th { background:var(--panel); font-weight:600; }
+  td.n, th.n { text-align:center; white-space:nowrap; }
+  .auto { color:var(--auto); font-weight:600; }
+  .person { color:var(--person); font-weight:600; }
+  .fig { border:1px solid var(--soft); background:var(--bg); margin:8px 0; overflow-x:auto; }
+  svg { display:block; min-width:1000px; width:100%; height:auto; font-family:system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  svg text { fill:var(--ink); font-size:11.5px; }
+  svg .h { font-weight:700; font-size:12.5px; }
+  svg .d { fill:var(--dim); }
+  svg .box { fill:var(--panel); stroke:var(--line); }
+  svg .row { fill:#fff; stroke:var(--soft); }
+  svg .rowa { fill:#eaf2fb; stroke:var(--auto); }
+  svg .rowp { fill:#fdf0e6; stroke:var(--person); }
+  svg .rows { fill:#fbeaec; stroke:var(--stop); }
+  svg .rowg { fill:#eaf5ec; stroke:var(--ok); }
+  svg .arr { stroke:var(--ink); stroke-width:1.3; fill:none; marker-end:url(#a); }
+  svg .arrp { stroke:var(--person); stroke-width:1.3; fill:none; marker-end:url(#ap); }
+  svg .grid { stroke:var(--soft); stroke-width:1; }
+  code { font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size:12px; }
+</style>
+</head>
+<body>
+
+<h1>REFLEX: the response ladder</h1>
+<p class="note">A mock-up for <code>docs/response-ladder-design.md</code>. Nothing here is built. Every fingerprint, score, time and name is invented. No script, no network: the drawings are inline and each is repeated as a table.</p>
+
+<h2>1. The rungs</h2>
+<table>
+  <tr><th class="n">Rung</th><th>Name</th><th>What the visitor meets</th><th>Done by</th><th>Placed by</th><th>Cost if REFLEX is wrong</th></tr>
+  <tr><td class="n">0</td><td>Watch</td><td>nothing</td><td>WAF Count</td><td class="auto">automatic (today)</td><td>none</td></tr>
+  <tr><td class="n">1</td><td>Challenge</td><td>a silent browser test (HTTP 202 and a script)</td><td>WAF Challenge</td><td class="auto">automatic</td><td>a pause; a non-browser client is refused</td></tr>
+  <tr><td class="n">2</td><td>Puzzle</td><td>a CAPTCHA (HTTP 405 until solved)</td><td>WAF CAPTCHA</td><td class="auto">automatic, one rung at a time</td><td>a puzzle</td></tr>
+  <tr><td class="n">3</td><td>Step-up sign-in</td><td>the installer's sign-in page, again</td><td>mark, then the balancer's authenticate action</td><td class="person">a person (automatic only if the installer raises the ceiling to 3)</td><td>one more sign-in</td></tr>
+  <tr><td class="n">4</td><td>Guarded enclave</td><td>the real application, from separate machines, rate limited, fully logged</td><td>mark, then a forward to the enclave target group</td><td class="person">a person, always</td><td>slower, closely logged</td></tr>
+  <tr><td class="n">5</td><td>Decoy</td><td>not the real application</td><td>mark, then a forward to the decoy target group</td><td class="person">a person, always</td><td>a real person is shown a fake</td></tr>
+  <tr><td class="n">6</td><td>Block</td><td>HTTP 403</td><td>WAF Block (the enforce group, today)</td><td>as today</td><td>refused</td></tr>
+  <tr><td class="n">7</td><td>Cut</td><td>an open connection stops</td><td>a network ACL entry (the existing optional module)</td><td class="person">a person (today's rule)</td><td>everyone behind that address is cut off</td></tr>
+</table>
+
+<h2>2. One request's path</h2>
+<p>WAF decides and marks. The balancer routes on the mark. No REFLEX function is in the path. The visitor never holds the mark: WAF adds it after inspecting his request.</p>
+
+<div class="fig">
+<svg viewBox="0 0 1200 640" role="img" aria-labelledby="t1 d1">
+  <title id="t1">A request's path through the web ACL, the marker and the listener rules</title>
+  <desc id="d1">A visitor's request passes the front, then the WAF web ACL: the installer's own rules, the shadow group, the enforce group and the ladder group. In the ladder group a guard blocks forged marker headers, subject rules label the request with a rung, and label rules either challenge, show a puzzle, or insert a secret marker header. The balancer's listener rules, created once by the template, send a marked request to the decoy target group, the enclave target group, or through the authenticate action to the application; an unmarked request follows the installer's own rules to the application.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1b1f24"/></marker>
+    <marker id="ap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#9a3c00"/></marker>
+  </defs>
+
+  <!-- visitor -->
+  <rect class="box" x="10" y="150" width="105" height="64" rx="4"/>
+  <text class="h" x="62" y="176" text-anchor="middle">Visitor</text>
+  <text class="d" x="62" y="194" text-anchor="middle">browser or script</text>
+  <path class="arr" d="M115,182 H138"/>
+
+  <!-- front -->
+  <rect class="box" x="140" y="150" width="112" height="64" rx="4"/>
+  <text class="h" x="196" y="172" text-anchor="middle">Front (HTTPS)</text>
+  <text class="d" x="196" y="188" text-anchor="middle">an ALB, or</text>
+  <text class="d" x="196" y="202" text-anchor="middle">CloudFront + ALB</text>
+  <path class="arr" d="M252,182 H278"/>
+
+  <!-- answers from WAF -->
+  <rect class="row" x="10" y="250" width="242" height="150" rx="4"/>
+  <text class="h" x="20" y="270">Answered by WAF itself</text>
+  <text class="d" x="20" y="287">(the request goes no further)</text>
+  <text x="20" y="308">guard: 403</text>
+  <text x="20" y="325">Challenge, no valid token: 202 + script</text>
+  <text x="20" y="342">CAPTCHA, no valid token: 405 + puzzle</text>
+  <text x="20" y="359">Block: 403 (or a fixed decoy answer)</text>
+  <text class="d" x="20" y="379">A browser that passes holds the cookie</text>
+  <text class="d" x="20" y="393">aws-waf-token and is sent on.</text>
+  <path class="arr" d="M280,330 H254"/>
+
+  <!-- web ACL -->
+  <rect class="box" x="280" y="20" width="450" height="470" rx="4"/>
+  <text class="h" x="292" y="40">AWS WAF web ACL (the installer's)</text>
+
+  <rect class="row" x="292" y="50" width="426" height="28"/>
+  <text x="300" y="69">the installer's own rules: never touched</text>
+  <rect class="row" x="292" y="82" width="426" height="28"/>
+  <text x="300" y="101">shadow group: Count only (rung 0, watch)</text>
+  <rect class="rows" x="292" y="114" width="426" height="28"/>
+  <text x="300" y="133">enforce group: Block (rung 6), as today</text>
+
+  <rect x="286" y="152" width="438" height="330" rx="4" fill="none" stroke="#1b1f24" stroke-dasharray="4 3"/>
+  <text class="h" x="296" y="170">ladder group (new, third group)</text>
+
+  <rect class="rows" x="296" y="178" width="418" height="40"/>
+  <text x="304" y="194">guard: any header name starts with x-amzn-waf-  &#8594; Block</text>
+  <text class="d" x="304" y="210">(written by the template; AWS's own recommended rule)</text>
+
+  <rect class="rowg" x="296" y="224" width="418" height="56"/>
+  <text x="304" y="240">subject rules, one per subject on the ladder:</text>
+  <text x="304" y="256">JA4 exact AND user agent exact AND NOT never-block</text>
+  <text x="304" y="272">&#8594; Count + label reflex:ladder:n   (written by the ladder function)</text>
+
+  <rect class="rowa" x="296" y="288" width="418" height="26"/>
+  <text x="304" y="305">label :1  &#8594; Challenge, immunity 300 s              rung 1</text>
+  <rect class="rowa" x="296" y="318" width="418" height="26"/>
+  <text x="304" y="335">label :2  &#8594; CAPTCHA, immunity 300 s                rung 2</text>
+  <rect class="rowp" x="296" y="352" width="418" height="26"/>
+  <text x="304" y="369">label :3  &#8594; Count + insert reflex-rung = secret 3   rung 3</text>
+  <rect class="rowp" x="296" y="382" width="418" height="26"/>
+  <text x="304" y="399">label :4  &#8594; Count + insert reflex-rung = secret 4   rung 4</text>
+  <rect class="rowp" x="296" y="412" width="418" height="26"/>
+  <text x="304" y="429">label :5  &#8594; Count + insert reflex-rung = secret 5   rung 5</text>
+  <text class="d" x="304" y="456">WAF sends the header as x-amzn-waf-reflex-rung, overwrites any the</text>
+  <text class="d" x="304" y="470">client sent, and adds it only after inspection is finished.</text>
+
+  <!-- to listener -->
+  <path class="arr" d="M730,395 H758"/>
+
+  <!-- listener rules -->
+  <rect class="box" x="760" y="150" width="232" height="340" rx="4"/>
+  <text class="h" x="770" y="170">ALB listener rules (HTTPS)</text>
+  <text class="d" x="770" y="185">created once by the template</text>
+
+  <rect class="rowp" x="770" y="196" width="212" height="44"/>
+  <text x="778" y="213">p1  header = secret 5</text>
+  <text x="778" y="230">&#8594; forward</text>
+  <rect class="rowp" x="770" y="248" width="212" height="44"/>
+  <text x="778" y="265">p2  header = secret 4</text>
+  <text x="778" y="282">&#8594; forward</text>
+  <rect class="rowp" x="770" y="300" width="212" height="74"/>
+  <text x="778" y="317">p3  header = secret 3</text>
+  <text x="778" y="334">&#8594; authenticate: its own cookie</text>
+  <text x="778" y="350">name, prompt=login</text>
+  <text x="778" y="366">&#8594; then forward</text>
+  <rect class="row" x="770" y="382" width="212" height="58"/>
+  <text x="778" y="399">the installer's own rules and</text>
+  <text x="778" y="415">the default rule (unmarked</text>
+  <text x="778" y="431">requests; rungs 0, 1, 2)</text>
+  <text class="d" x="770" y="462">REFLEX's three rules come first.</text>
+  <text class="d" x="770" y="476">No REFLEX role can change them.</text>
+
+  <!-- destinations -->
+  <rect class="rowp" x="1020" y="190" width="170" height="52" rx="4"/>
+  <text class="h" x="1030" y="210">Decoy target group</text>
+  <text class="d" x="1030" y="226">installer's; isolated subnet</text>
+  <path class="arrp" d="M982,218 H1018"/>
+
+  <rect class="rowp" x="1020" y="250" width="170" height="52" rx="4"/>
+  <text class="h" x="1030" y="270">Enclave target group</text>
+  <text class="d" x="1030" y="286">real app; rate limit; logs</text>
+  <path class="arrp" d="M982,270 H1018"/>
+
+  <rect class="rowp" x="1020" y="60" width="170" height="64" rx="4"/>
+  <text class="h" x="1030" y="80">Identity provider</text>
+  <text class="d" x="1030" y="96">Cognito or OIDC. A second</text>
+  <text class="d" x="1030" y="110">factor is its own setting</text>
+  <path class="arrp" d="M990,318 C1010,318 1004,170 1056,126"/>
+  <text class="d" x="1000" y="146" text-anchor="end">sign-in redirect</text>
+
+  <rect class="box" x="1020" y="366" width="170" height="74" rx="4"/>
+  <text class="h" x="1030" y="386">Application targets</text>
+  <text class="d" x="1030" y="402">everyone unmarked; and a</text>
+  <text class="d" x="1030" y="416">step-up visitor after sign-in</text>
+  <path class="arr" d="M982,411 H1018"/>
+  <path class="arrp" d="M982,358 C1002,358 1000,384 1018,386"/>
+
+  <!-- who writes what -->
+  <text class="h" x="10" y="520">Who writes what</text>
+  <rect class="rowg" x="10" y="530" width="380" height="96" rx="4"/>
+  <text class="h" x="20" y="550">The ladder function (REFLEX, automatic)</text>
+  <text x="20" y="568">the subject rules in the ladder group, and nothing else.</text>
+  <text x="20" y="584">Rungs 1 and 2 by itself, one rung at a time;</text>
+  <text x="20" y="600">rungs 3 to 5 only with a record in the approvals table.</text>
+  <text class="d" x="20" y="616">No load balancer, identity, CloudFront or secret permission.</text>
+
+  <rect class="row" x="405" y="530" width="390" height="96" rx="4"/>
+  <text class="h" x="415" y="550">The template (run once by the installer)</text>
+  <text x="415" y="568">the ladder group, the guard, the five label rules,</text>
+  <text x="415" y="584">the three secrets, the three listener rules.</text>
+  <text x="415" y="600">The function carries these rules through unchanged;</text>
+  <text x="415" y="616">a write that would alter them is refused.</text>
+
+  <rect class="rowp" x="810" y="530" width="380" height="96" rx="4"/>
+  <text class="h" x="820" y="550">People</text>
+  <text x="820" y="568">The installer: the decoy and enclave target groups,</text>
+  <text x="820" y="584">the identity provider, the policy and the ceiling.</text>
+  <text x="820" y="600">The approver: every move to rung 3, 4 or 5.</text>
+  <text x="820" y="616">Anyone with the operator role: any move down.</text>
+</svg>
+</div>
+
+<table>
+  <tr><th>Step</th><th>What happens</th><th>Who wrote the rule</th></tr>
+  <tr><td>1</td><td>The request reaches the front and is handed to the WAF web ACL. The installer's rules, the shadow group and the enforce group run as today.</td><td>the installer; REFLEX's existing functions</td></tr>
+  <tr><td>2</td><td>Guard: a request that arrives already carrying any header whose name starts with <code>x-amzn-waf-</code> is blocked. This stops a visitor sending a mark of his own.</td><td>the template</td></tr>
+  <tr><td>3</td><td>Subject rules: a request whose JA4 fingerprint and user agent match a subject, and whose address is not on the never-block list, gets the label of that subject's rung. Count only.</td><td>the ladder function</td></tr>
+  <tr><td>4</td><td>Label 1: Challenge. Label 2: CAPTCHA. Without a valid token WAF answers and the request stops here. With one, it goes on.</td><td>the template</td></tr>
+  <tr><td>5</td><td>Label 3, 4 or 5: WAF inserts <code>x-amzn-waf-reflex-rung</code> with that destination's secret value, overwriting any header of that name, after inspection has finished.</td><td>the template</td></tr>
+  <tr><td>6</td><td>Listener rules, lowest number first: secret 5 forwards to the decoy; secret 4 forwards to the enclave; secret 3 runs the authenticate action (its own cookie name, so the visitor must sign in) and then forwards to the application. Anything else follows the installer's own rules.</td><td>the template</td></tr>
+  <tr><td>7</td><td>If a listener rule is missing, a marked request falls through to the application (the routing check notices and steps the subject down). If the decoy has no healthy target, that visitor gets an error.</td><td></td></tr>
+</table>
+
+<p><b>Why the visitor cannot forge or remove the mark.</b> He never holds it. WAF overwrites a header of the same name. The guard blocks a client that sends the prefix. Each value is a random secret per install and per destination. And a mark only ever sends a request somewhere more restricted: an unmarked request gets the real application by the installer's own rules. <b>The one thing still to prove in a test account:</b> that a header WAF inserts on a balancer's web ACL is seen by that balancer's listener rules (stated in an AWS blog post, not in the load balancer's guide).</p>
+
+<h2>3. One visitor's history</h2>
+<p>Subject: fingerprint <code>t13d1012h2_3f1a9c0d7e55_b84c2a6d1f07</code> with user agent <code>example-client/2.1</code>, first seen from <code>203.0.113.40</code>. Thresholds from the approved baseline: open 45, escalate 70; a rung is held at 80% of its entry mark. Automatic ceiling 2. Dwell 10 minutes.</p>
+
+<div class="fig">
+<svg viewBox="0 0 1200 400" role="img" aria-labelledby="t2 d2">
+  <title id="t2">The example visitor's rung over time</title>
+  <desc id="d2">A step line. Rung 0 until 14:02, rung 1 until 14:14, rung 2 until 14:41, rung 5 (the decoy) until 18:41, rung 1 until 19:41, then rung 0. The time axis is stretched for the first hour.</desc>
+
+  <!-- grid -->
+  <g class="grid">
+    <line x1="100" y1="300" x2="1090" y2="300"/><line x1="100" y1="252" x2="1090" y2="252"/>
+    <line x1="100" y1="204" x2="1090" y2="204"/><line x1="100" y1="156" x2="1090" y2="156"/>
+    <line x1="100" y1="108" x2="1090" y2="108"/><line x1="100" y1="60" x2="1090" y2="60"/>
+  </g>
+  <text x="92" y="304" text-anchor="end">0 watch</text>
+  <text x="92" y="256" text-anchor="end">1 challenge</text>
+  <text x="92" y="208" text-anchor="end">2 puzzle</text>
+  <text x="92" y="160" text-anchor="end">3 step-up</text>
+  <text x="92" y="112" text-anchor="end">4 enclave</text>
+  <text x="92" y="64" text-anchor="end">5 decoy</text>
+
+  <!-- ceiling -->
+  <line x1="100" y1="180" x2="1090" y2="180" stroke="#9a3c00" stroke-dasharray="6 4"/>
+  <text x="1094" y="176" fill="#9a3c00" style="fill:#9a3c00">above: a person</text>
+  <text x="1094" y="194" fill="#0b5cad" style="fill:#0b5cad">below: automatic</text>
+
+  <!-- axis -->
+  <line x1="100" y1="320" x2="1090" y2="320" stroke="#1b1f24"/>
+  <g class="d">
+    <line x1="100" y1="320" x2="100" y2="326" stroke="#1b1f24"/><text x="100" y="340" text-anchor="middle">14:00</text>
+    <line x1="180" y1="320" x2="180" y2="326" stroke="#1b1f24"/><text x="180" y="340" text-anchor="middle">14:10</text>
+    <line x1="260" y1="320" x2="260" y2="326" stroke="#1b1f24"/><text x="260" y="340" text-anchor="middle">14:20</text>
+    <line x1="340" y1="320" x2="340" y2="326" stroke="#1b1f24"/><text x="340" y="340" text-anchor="middle">14:30</text>
+    <line x1="420" y1="320" x2="420" y2="326" stroke="#1b1f24"/><text x="420" y="340" text-anchor="middle">14:40</text>
+    <line x1="500" y1="320" x2="500" y2="326" stroke="#1b1f24"/><text x="500" y="340" text-anchor="middle">14:50</text>
+    <line x1="580" y1="320" x2="580" y2="326" stroke="#1b1f24"/><text x="580" y="340" text-anchor="middle">15:00</text>
+    <line x1="680" y1="320" x2="680" y2="326" stroke="#1b1f24"/><text x="680" y="340" text-anchor="middle">16:00</text>
+    <line x1="780" y1="320" x2="780" y2="326" stroke="#1b1f24"/><text x="780" y="340" text-anchor="middle">17:00</text>
+    <line x1="880" y1="320" x2="880" y2="326" stroke="#1b1f24"/><text x="880" y="340" text-anchor="middle">18:00</text>
+    <line x1="980" y1="320" x2="980" y2="326" stroke="#1b1f24"/><text x="980" y="340" text-anchor="middle">19:00</text>
+    <line x1="1080" y1="320" x2="1080" y2="326" stroke="#1b1f24"/><text x="1080" y="340" text-anchor="middle">20:00</text>
+  </g>
+  <line x1="580" y1="40" x2="580" y2="320" stroke="#8c959f" stroke-dasharray="2 4"/>
+  <text class="d" x="574" y="372" text-anchor="end">first hour: 10 minutes a division</text>
+  <text class="d" x="586" y="372">after 15:00: one hour a division</text>
+
+  <!-- the step line -->
+  <path d="M100,300 H116 V252 H212 V204 H428 V60 H948.3 V252 H1048.3 V300 H1090" fill="none" stroke="#1b1f24" stroke-width="2.4"/>
+
+  <!-- markers -->
+  <g>
+    <circle cx="116" cy="252" r="9" fill="#0b5cad"/><text x="116" y="256" text-anchor="middle" style="fill:#fff;font-weight:700">1</text>
+    <circle cx="124" cy="236" r="9" fill="#fff" stroke="#57606a"/><text x="124" y="240" text-anchor="middle">2</text>
+    <circle cx="212" cy="204" r="9" fill="#0b5cad"/><text x="212" y="208" text-anchor="middle" style="fill:#fff;font-weight:700">3</text>
+    <circle cx="252" cy="188" r="9" fill="#fff" stroke="#57606a"/><text x="252" y="192" text-anchor="middle">4</text>
+    <circle cx="276" cy="188" r="9" fill="#fff" stroke="#9a3c00"/><text x="276" y="192" text-anchor="middle">5</text>
+    <circle cx="428" cy="60" r="9" fill="#9a3c00"/><text x="428" y="64" text-anchor="middle" style="fill:#fff;font-weight:700">6</text>
+    <circle cx="696.7" cy="44" r="9" fill="#fff" stroke="#57606a"/><text x="696.7" y="48" text-anchor="middle">7</text>
+    <circle cx="948.3" cy="252" r="9" fill="#1a6b2f"/><text x="948.3" y="256" text-anchor="middle" style="fill:#fff;font-weight:700">8</text>
+    <circle cx="1048.3" cy="300" r="9" fill="#1a6b2f"/><text x="1048.3" y="304" text-anchor="middle" style="fill:#fff;font-weight:700">9</text>
+  </g>
+
+  <!-- short captions -->
+  <text class="d" x="134" y="270">automatic</text>
+  <text class="d" x="226" y="222">automatic, one rung</text>
+  <text x="290" y="192" style="fill:#9a3c00">proposal waits for a person (21 min)</text>
+  <text x="442" y="54" style="fill:#9a3c00">approved by a person; expires 18:41</text>
+  <text class="d" x="712" y="48">review: kept</text>
+  <text class="d" x="962" y="246" >own expiry; not renewed</text>
+  <text class="d" x="1010" y="290" text-anchor="end">expiry</text>
+
+  <!-- legend -->
+  <circle cx="110" cy="388" r="6" fill="#0b5cad"/><text x="122" y="392">automatic move up</text>
+  <circle cx="250" cy="388" r="6" fill="#9a3c00"/><text x="262" y="392">move up approved by a person</text>
+  <circle cx="460" cy="388" r="6" fill="#1a6b2f"/><text x="472" y="392">move down (never needs approval)</text>
+  <circle cx="690" cy="388" r="6" fill="#fff" stroke="#57606a"/><text x="702" y="392">evidence or event, no move</text>
+</svg>
+</div>
+
+<table>
+  <tr><th class="n">#</th><th class="n">Time</th><th class="n">Rung</th><th>What triggered it</th><th>Who or what decided</th><th>Recorded expiry</th></tr>
+  <tr><td class="n">1</td><td class="n">14:02</td><td class="n">0 &#8594; 1</td><td>An episode opened: the 10-minute score reached 52 against open 45 (a request for a decoy path, then a fast run of small path edits). The subject passed the rarity tests: no established client shares this fingerprint and user agent.</td><td class="auto">the ladder function, automatic</td><td class="n">15:02</td></tr>
+  <tr><td class="n">2</td><td class="n">14:03</td><td class="n">1</td><td>The challenge was solved (the log's <code>challengeResponse</code> has a solve time): the client runs scripts. Its requests went on as before.</td><td>evidence only</td><td class="n">15:02</td></tr>
+  <tr><td class="n">3</td><td class="n">14:14</td><td class="n">1 &#8594; 2</td><td>The episode escalated: score 78 against escalate 70. Solved and went on. The 10-minute dwell on rung 1 had passed (earliest 14:12). One rung only.</td><td class="auto">the ladder function, automatic</td><td class="n">15:14</td></tr>
+  <tr><td class="n">4</td><td class="n">14:19</td><td class="n">2</td><td>The puzzle was solved. At 14:20 an exploit attempt followed; score 96.</td><td>evidence only</td><td class="n">15:14</td></tr>
+  <tr><td class="n">5</td><td class="n">14:20</td><td class="n">2</td><td>The ceiling is 2, so the function may go no higher. It wrote a proposal, <code>ladder_move</code> from 2 to 5 for 4 hours, and a High alert went out with the code-rendered rule and the score's receipt.</td><td class="person">waiting for a person</td><td class="n">15:14</td></tr>
+  <tr><td class="n">6</td><td class="n">14:41</td><td class="n">2 &#8594; 5</td><td>The proposal was approved.</td><td class="person">a person: the approver role, through AWS (mode A). The record is in the approvals table with the proposal's content hash; the ledger names it. No product role could have written it.</td><td class="n">18:41</td></tr>
+  <tr><td class="n">7</td><td class="n">16:10</td><td class="n">5</td><td>The slow lane's review, as on every score run: kept. No established client and no known-good address matched the subject; one address outside the entity.</td><td>the review, fixed code</td><td class="n">18:41</td></tr>
+  <tr><td class="n">8</td><td class="n">18:41</td><td class="n">5 &#8594; 1</td><td>The placement's own recorded expiry. A rung a person approved is never renewed by the function. The episode was still open with score 41: enough to hold rung 1 (hold mark 36), not rung 2 (hold mark 56).</td><td>expiry, then the ladder function</td><td class="n">19:41</td></tr>
+  <tr><td class="n">9</td><td class="n">19:41</td><td class="n">1 &#8594; 0</td><td>Expiry. Score 20, below the hold mark; not renewed. The episode closes after its quiet period, as the risk design says.</td><td>expiry</td><td class="n">none</td></tr>
+</table>
+
+<p class="note">What a reviewer reads later to check this: the ledger's placement item and its events (each row above is one event, with the hash of the score's receipt); the approvals table's record for row 6; the WAF log, where every request of the subject carries the label of its rung, the challenge or puzzle result and the inserted header; the snapshot of the ladder group before and after each write.</p>
+
+<h2>4. What this drawing leaves out</h2>
+<p>An attacker who changes his user agent or TLS fingerprint is a new visitor at rung 0 until the risk scorer joins him to the same entity (minutes), or for good if it cannot. The ladder raises his cost and sorts scripts from browsers. It does not hold a determined attacker, and the design says so.</p>
+
+</body>
+</html>
